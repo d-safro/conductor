@@ -680,7 +680,13 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
 /// Ask for this Deezer track. False when Deezer doesn't know it (or, on trial, today's trials are used up).
 /// trial: you played / queued it; it goes to the Trial folder and is deleted unless you keep it.
 pub async fn ask(st: &AppState, key: &str, user_id: &str, star: bool, playlist: Option<&str>, trial: bool) -> Result<bool> {
-    ask_into(st, key, user_id, star, playlist, trial, By::Someone).await
+    ask_into(st, key, user_id, Want { star, album: false }, playlist, trial, By::Someone).await
+}
+
+/// Ask for a song of an album you hearted (Spotify's "save album"): it's downloaded and kept like a hearted one,
+/// but once it's here the heart goes on the album it lands on, not on the song (it doesn't fill Liked songs).
+pub async fn ask_for_album(st: &AppState, key: &str, user_id: &str) -> Result<bool> {
+    ask_into(st, key, user_id, Want { star: false, album: true }, None, false, By::Someone).await
 }
 
 /// `ask` for a sync that runs by itself (Spotify, ListenBrainz). A new request is filed into `folder` (Discovery/)
@@ -695,7 +701,14 @@ pub async fn ask_synced(
     playlist: Option<&str>,
     folder: Option<&str>,
 ) -> Result<bool> {
-    ask_into(st, key, user_id, star, playlist, false, By::Sync(folder)).await
+    ask_into(st, key, user_id, Want { star, album: false }, playlist, false, By::Sync(folder)).await
+}
+
+/// What to do for you once the song is here: heart it, and/or heart the album it lands on.
+#[derive(Clone, Copy)]
+struct Want {
+    star: bool,
+    album: bool,
 }
 
 /// Who asks: someone now (a heart, a play, an import), or a sync (with the folder for what it brings).
@@ -709,7 +722,7 @@ async fn ask_into(
     st: &AppState,
     key: &str,
     user_id: &str,
-    star: bool,
+    want: Want,
     playlist: Option<&str>,
     trial: bool,
     by: By<'_>,
@@ -736,7 +749,7 @@ async fn ask_into(
             .execute(&st.db)
             .await?;
     }
-    if (star || playlist.is_some()) && !trial {
+    if (want.star || want.album || playlist.is_some()) && !trial {
         // kept before or after it arrived: not arrived yet, it's filed in Songs; arrived, the trial check moves it there
         sqlx::query("UPDATE request SET keep = 1 WHERE key = ? AND trial = 1 AND rel IS NOT NULL")
             .bind(key)
@@ -749,19 +762,22 @@ async fn ask_into(
                 .execute(&st.db)
                 .await?;
         }
-        sqlx::query("INSERT OR IGNORE INTO request_want (key, user_id, star, playlist_id) VALUES (?, ?, ?, ?)")
-            .bind(key)
-            .bind(user_id)
-            .bind(star)
-            .bind(playlist.unwrap_or(""))
-            .execute(&st.db)
-            .await?;
-        sqlx::query("UPDATE request_want SET done = 0 WHERE key = ? AND user_id = ? AND playlist_id = ?")
-            .bind(key)
-            .bind(user_id)
-            .bind(playlist.unwrap_or(""))
-            .execute(&st.db)
-            .await?;
+        // asked again: what was done already (done = 1) isn't done twice, only what's asked now (hearting the
+        // album doesn't heart again a song you unhearted since it arrived)
+        sqlx::query(
+            "INSERT INTO request_want (key, user_id, star, album, playlist_id) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (key, user_id, playlist_id) DO UPDATE SET
+               star = CASE WHEN done THEN excluded.star ELSE (star OR excluded.star) END,
+               album = CASE WHEN done THEN excluded.album ELSE (album OR excluded.album) END,
+               done = 0",
+        )
+        .bind(key)
+        .bind(user_id)
+        .bind(want.star)
+        .bind(want.album)
+        .bind(playlist.unwrap_or(""))
+        .execute(&st.db)
+        .await?;
     }
     st.acquire_wake.notify_one();
     if let Some(local) =
@@ -776,7 +792,25 @@ async fn ask_into(
 /// after `trial_hours` like the rest); one you only hearted is cancelled if nobody else wants it.
 /// Returns your copy's id, if it has arrived.
 pub async fn unheart(st: &AppState, key: &str, user_id: &str) -> Result<Option<String>> {
-    sqlx::query("DELETE FROM request_want WHERE key = ? AND user_id = ? AND playlist_id = '' AND star = 1")
+    unwant(st, key, user_id, false).await
+}
+
+/// Unheart the album a ⬇ song is on: like `unheart`, for the heart the album would get. Your copy's id, if it's here.
+pub async fn unheart_album_song(st: &AppState, key: &str, user_id: &str) -> Result<Option<String>> {
+    unwant(st, key, user_id, true).await
+}
+
+async fn unwant(st: &AppState, key: &str, user_id: &str, album: bool) -> Result<Option<String>> {
+    sqlx::query(
+        "UPDATE request_want SET star = CASE WHEN ?1 THEN star ELSE 0 END, album = CASE WHEN ?1 THEN 0 ELSE album END
+         WHERE key = ?2 AND user_id = ?3 AND playlist_id = ''",
+    )
+    .bind(album)
+    .bind(key)
+    .bind(user_id)
+    .execute(&st.db)
+    .await?;
+    sqlx::query("DELETE FROM request_want WHERE key = ? AND user_id = ? AND playlist_id = '' AND star = 0 AND album = 0")
         .bind(key)
         .bind(user_id)
         .execute(&st.db)
@@ -787,6 +821,14 @@ pub async fn unheart(st: &AppState, key: &str, user_id: &str) -> Result<Option<S
         .fetch_optional(&st.db)
         .await?;
     let Some((status, local, trial_at, kept_at, rel)) = row else { return Ok(None) };
+    let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ? AND user_id = ? AND playlist_id = ''")
+        .bind(key)
+        .bind(user_id)
+        .fetch_one(&st.db)
+        .await?;
+    if still > 0 {
+        return Ok(local); // you still heart the song (or its album): it stays as it is
+    }
     let in_trial = rel.as_deref().is_none_or(|r| r.starts_with("Trial/"));
     if trial_at.is_some() && kept_at.is_none() && in_trial {
         // played before: back on trial (if it hasn't arrived yet, it lands in Trial again)

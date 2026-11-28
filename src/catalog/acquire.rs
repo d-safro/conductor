@@ -562,12 +562,25 @@ pub(crate) async fn move_into(src: &Path, dst: &Path) -> Result<()> {
 
 /// Heart it / add it to playlists for whoever asked, now that it's in the library.
 pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
-    let wants: Vec<(String, bool, String)> =
-        sqlx::query_as("SELECT user_id, star, playlist_id FROM request_want WHERE key = ? AND done = 0")
+    let wants: Vec<(String, bool, bool, String)> =
+        sqlx::query_as("SELECT user_id, star, album, playlist_id FROM request_want WHERE key = ? AND done = 0")
             .bind(key)
             .fetch_all(&st.db)
             .await?;
-    for (user, star, pid) in wants {
+    for (user, star, album, pid) in wants {
+        if album {
+            // you hearted its album: the heart goes on the album the song landed on, not on the song
+            let al: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(local).fetch_optional(&st.db).await?;
+            if let Some(al) = al.filter(|a| !a.is_empty()) {
+                sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'album', ?)")
+                    .bind(&user)
+                    .bind(&al)
+                    .execute(&st.db)
+                    .await?;
+                sqlx::query("UPDATE annotation SET starred_at = COALESCE(starred_at, ?) WHERE user_id = ? AND item_kind = 'album' AND item_id = ?")
+                    .bind(now()).bind(&user).bind(&al).execute(&st.db).await?;
+            }
+        }
         if star {
             sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                 .bind(&user)
