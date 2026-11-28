@@ -336,6 +336,17 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
         }
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&mut *tx).await?;
         if name == LIKED {
+            // songs liked in the same second (an album's, together) would tie, and a tie has no order: each one
+            // gets a second before the one above it, so the hearts run newest first exactly as Spotify lists them
+            let mut above: Option<i64> = None;
+            for at in liked_at.iter_mut() {
+                if let (Some(a), Some(p)) = (*at, above)
+                    && a >= p
+                {
+                    *at = Some(p - 1);
+                }
+                above = at.or(above);
+            }
             for (id, at) in ids.iter().zip(&liked_at) {
                 sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                     .bind(&owner)
