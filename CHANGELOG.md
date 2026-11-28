@@ -4,6 +4,13 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.7.3 (2026-11-28)
+
+### Fixed
+- **Liked songs liked in the same second keep Spotify's order:** songs liked together (an album's) have the same
+  time on Spotify, so their hearts tied and they could come out in any order. Each one is now hearted a second
+  below the one above it in Spotify's list, so the order is exact (the times differ by seconds at most).
+
 ## 1.7.2 (2026-11-28)
 
 ### Fixed
