@@ -266,7 +266,8 @@ async fn discovery_and_spotify_playlists_tell_their_owner() {
     assert!(s.heard(&s.other).is_empty(), "nobody else hears");
 }
 
-/// Spotify for the liked-order test: three liked songs, newest first, each with when it was liked.
+/// Spotify for the liked-order test: four liked songs, newest first, each with when it was liked (two in the
+/// same second, as an album's liked together).
 async fn liked_stand_in() -> String {
     use axum::{extract::Request, response::IntoResponse};
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,6 +279,7 @@ async fn liked_stand_in() -> String {
             "/sp/v1/me/tracks" => json!({ "items": [
                 { "added_at": "2026-11-20T10:00:00Z", "track": t("sp-3", "Three") },
                 { "added_at": "2025-01-01T00:00:00Z", "track": t("sp-1", "One") },
+                { "added_at": "2025-01-01T00:00:00Z", "track": t("sp-5", "Five") },
                 { "added_at": "2024-06-01T12:00:00Z", "track": t("sp-2", "Two") },
             ], "next": null }),
             "/sp/v1/me/playlists" => json!({ "items": [], "next": null }),
@@ -296,7 +298,7 @@ async fn spotify_liked_songs_are_hearted_in_spotifys_order() {
         return;
     }
     let base = liked_stand_in().await;
-    let s = state(&["One", "Two", "Three", "Four"], |c| {
+    let s = state(&["One", "Two", "Three", "Four", "Five"], |c| {
         c.listenbrainz_user = Some("lbuser".into());
         c.spotify_api_url = format!("{base}/sp/v1");
         c.spotify_accounts_url = format!("{base}/sp");
@@ -331,6 +333,7 @@ async fn spotify_liked_songs_are_hearted_in_spotifys_order() {
     // each Spotify-liked song carries the time it was liked there; the one hearted only here keeps its own
     assert_eq!(at("Three").await, db::parse_iso("2026-11-20T10:00:00Z"));
     assert_eq!(at("One").await, db::parse_iso("2025-01-01T00:00:00Z"));
+    assert_eq!(at("Five").await, db::parse_iso("2025-01-01T00:00:00Z").map(|t| t - 1), "liked in the same second: just below");
     assert_eq!(at("Two").await, db::parse_iso("2024-06-01T12:00:00Z"), "an earlier sync's time is corrected");
     assert_eq!(at("Four").await, Some(now));
     // so the hearted list (newest heart first, as getStarred2 lists it) is Spotify's order
@@ -342,5 +345,5 @@ async fn spotify_liked_songs_are_hearted_in_spotifys_order() {
     .fetch_all(&s.st.db)
     .await
     .unwrap();
-    assert_eq!(titles, ["Four", "Three", "One", "Two"]);
+    assert_eq!(titles, ["Four", "Three", "One", "Five", "Two"]);
 }
