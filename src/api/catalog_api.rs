@@ -146,7 +146,39 @@ async fn dz_album(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
             local.unwrap_or_else(|| catalog::ss_song(t, stat.get(&format!("dz-t-{}", t["id"])), Some(&a), Some(id), None, None)),
         );
     }
-    ok(json!({ "album": catalog::ss_album(&a, None, Some(songs)) }))
+    let mut al = catalog::ss_album(&a, None, Some(songs));
+    if let Some(at) = hearted_album(c, &a, &track_keys(&plan.iter().map(|p| p.0.clone()).collect::<Vec<_>>())).await? {
+        al["starred"] = crate::db::iso(at).into();
+    }
+    ok(json!({ "album": al }))
+}
+
+/// When you hearted this ⬇ album: you have it and it's hearted, or (none of it here yet) its songs are on their way for it.
+async fn hearted_album(c: &Ctx, a: &Value, keys: &[String]) -> Result<Option<i64>, ApiError> {
+    if let Some(mine) = catalog::library_album(&c.st, sv(&a["artist"], "name"), sv(a, "title")).await {
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT starred_at FROM annotation WHERE user_id = ? AND item_kind = 'album' AND item_id = ? AND starred_at IS NOT NULL",
+        )
+        .bind(&c.user.id)
+        .bind(&mine)
+        .fetch_optional(&c.st.db)
+        .await?;
+        return Ok(at); // you have it: its own heart
+    }
+    for k in keys {
+        let at: Option<i64> = sqlx::query_scalar(
+            "SELECT r.asked_at FROM request_want w JOIN request r ON r.key = w.key
+             WHERE w.key = ? AND w.user_id = ? AND w.album = 1",
+        )
+        .bind(k)
+        .bind(&c.user.id)
+        .fetch_optional(&c.st.db)
+        .await?;
+        if at.is_some() {
+            return Ok(at);
+        }
+    }
+    Ok(None)
 }
 
 async fn complete_album(c: &Ctx, v: &mut Value) {
@@ -338,6 +370,7 @@ async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
 
 async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
+    let mut albums: Vec<String> = vec![];
     for (k, v) in &c.p.0 {
         let is_item = ["id", "albumId", "artistId"].contains(&k.as_str());
         if !(is_item && is_dz(v)) {
@@ -351,24 +384,38 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
                 rest.0.push(("id".into(), local)); // it has arrived: unheart your copy as well
             }
         } else if let Some(a) = dz_id(v, 'a') {
-            // a whole ⬇ album: every song on it you don't have
+            // a whole ⬇ album, like Spotify's "save album": every song on it you don't have is downloaded, and the
+            // heart goes on the album (with your liked albums), not on each song (Liked songs stays yours)
             for t in catalog::album_tracks(&c.st, a).await {
-                if catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await.is_some() {
+                let k = format!("dz-t-{}", t["id"]);
+                if !on {
+                    if let Some(local) = catalog::unheart_album_song(&c.st, &k, &c.user.id).await? {
+                        albums.extend(album_of(c, &local).await?); // the album it landed on
+                    }
                     continue;
                 }
-                let k = format!("dz-t-{}", t["id"]);
-                if on {
-                    catalog::ask(&c.st, &k, &c.user.id, true, None, false).await?;
-                } else {
-                    catalog::unheart(&c.st, &k, &c.user.id).await?;
+                if catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await.is_none() {
+                    catalog::ask_for_album(&c.st, &k, &c.user.id).await?;
                 }
             }
+            // the album as you have it, if you have some of it already
+            let al = c.st.catalog.dz.get(&format!("album/{a}"), &[]).await;
+            albums.extend(catalog::library_album(&c.st, sv(&al["artist"], "name"), sv(&al, "title")).await);
         }
     }
+    albums.sort();
+    albums.dedup();
+    rest.0.extend(albums.into_iter().map(|id| ("albumId".to_string(), id)));
     if rest.0.iter().any(|(k, _)| ["id", "albumId", "artistId"].contains(&k.as_str())) {
         return super::userdata::star(&sub(c, rest), on).await;
     }
     super::empty()
+}
+
+/// The library album this song of yours is on.
+async fn album_of(c: &Ctx, track: &str) -> Result<Option<String>, ApiError> {
+    let al: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(track).fetch_optional(&c.st.db).await?;
+    Ok(al.filter(|a| !a.is_empty()))
 }
 
 async fn create_playlist(c: &Ctx) -> Result<Reply, ApiError> {

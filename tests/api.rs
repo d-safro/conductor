@@ -1123,6 +1123,48 @@ async fn a_download_never_replaces_a_file_you_have() {
     assert_eq!(names.len(), 2, "{names:?}");
 }
 
+#[tokio::test]
+async fn hearting_a_lookup_album_hearts_the_album_not_its_songs() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (s, _tmp) = trial_server(|_| {}).await;
+    // like Spotify's "save album": its songs are downloaded, and the album shows with your liked albums
+    s.ok("star", &[("albumId", "dz-a-50")]).await;
+    assert!(s.ok("getAlbum", &[("id", "dz-a-50")]).await["album"]["starred"].is_string(), "hearted while it's on its way");
+    let mut local = None;
+    for _ in 0..100 {
+        let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+        if r["lookupSongs"]["song"][0]["status"] == "ready" {
+            local = r["lookupSongs"]["song"][0]["songId"].as_str().map(String::from);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let local = local.expect("the song never arrived");
+    let album = s.ok("getSong", &[("id", &local)]).await["song"]["albumId"].as_str().unwrap().to_string();
+    let st = s.ok("getStarred2", &[]).await;
+    assert!(st["starred2"]["song"].as_array().is_none_or(|a| a.is_empty()), "Liked songs stays as it was: {st}");
+    let albums: Vec<&str> = st["starred2"]["album"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(albums, [album.as_str()]);
+    assert!(s.ok("getAlbum", &[("id", "dz-a-50")]).await["album"]["starred"].is_string());
+    // the song is kept like a hearted one (its heart is the album's)
+    let (trial, folder): (bool, String) =
+        sqlx::query_as("SELECT trial, folder FROM request WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap();
+    assert!(!trial && folder == "Songs", "{trial} {folder}");
+
+    // heart the song too, then unheart the album: the song stays liked, the album isn't
+    s.ok("star", &[("id", &local)]).await;
+    s.ok("unstar", &[("albumId", "dz-a-50")]).await;
+    let st = s.ok("getStarred2", &[]).await;
+    assert!(st["starred2"]["album"].as_array().is_none_or(|a| a.is_empty()), "{st}");
+    assert_eq!(st["starred2"]["song"][0]["id"], local.as_str());
+    assert!(s.ok("getAlbum", &[("id", "dz-a-50")]).await["album"]["starred"].is_null());
+    // the album's song that hasn't come isn't asked for any more
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = 'dz-t-901'").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(left, 0);
+}
+
 async fn trial_server(tune: impl FnOnce(&mut Config)) -> (Arc<Server>, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let downloads = tmp.path().join("complete");

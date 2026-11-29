@@ -338,9 +338,9 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
     }
     let names: HashMap<String, String> =
         sqlx::query_as("SELECT id, name FROM user").fetch_all(&st.db).await?.into_iter().collect();
-    // who wants each song (hearted, in a playlist)
+    // who wants each song (hearted, or its album; in a playlist)
     let mut wants: HashMap<String, Vec<(String, bool, String)>> = HashMap::new();
-    for (key, uid, star, pl) in sqlx::query_as::<_, (String, String, bool, String)>("SELECT key, user_id, star, playlist_id FROM request_want")
+    for (key, uid, star, pl) in sqlx::query_as::<_, (String, String, bool, String)>("SELECT key, user_id, (star OR album), playlist_id FROM request_want")
         .fetch_all(&st.db)
         .await?
     {
@@ -512,7 +512,7 @@ pub async fn fingerprints(st: &AppState) -> Result<HashMap<String, u64>> {
     .await?;
     let albums: Vec<(i64, String)> = sqlx::query_as("SELECT album_id, status FROM lidarr_grab").fetch_all(&st.db).await?;
     let mut wants: HashMap<String, Vec<(String, bool, String)>> = HashMap::new();
-    for (key, uid, star, pl) in sqlx::query_as::<_, (String, String, bool, String)>("SELECT key, user_id, star, playlist_id FROM request_want")
+    for (key, uid, star, pl) in sqlx::query_as::<_, (String, String, bool, String)>("SELECT key, user_id, (star OR album), playlist_id FROM request_want")
         .fetch_all(&st.db)
         .await?
     {

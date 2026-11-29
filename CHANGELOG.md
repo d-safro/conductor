@@ -4,6 +4,16 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.8.0 (2026-11-28)
+
+### Changed
+- **Hearting an album is like Spotify's "save album":** hearting a ⬇ album (one you don't have yet) asked for each
+  of its songs as a hearted song, so every one landed in Liked songs and the album itself wasn't hearted. Its songs
+  are still downloaded and kept, but once they're here the heart goes on the album, which shows with your liked
+  albums; Liked songs keeps only the songs you hearted. The ⬇ album shows as hearted while its songs are on their
+  way. Unhearting it takes the heart off the album and stops asking for its songs that haven't come; a song you
+  hearted yourself stays hearted. Albums already in your library were never affected.
+
 ## 1.7.3 (2026-11-28)
 
 ### Fixed
