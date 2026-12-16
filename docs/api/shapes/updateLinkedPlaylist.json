@@ -1,0 +1,125 @@
+{
+  "import": [
+    "object"
+  ],
+  "import.auto": [
+    "boolean"
+  ],
+  "import.created": [
+    "number"
+  ],
+  "import.done": [
+    "null"
+  ],
+  "import.error": [
+    "null"
+  ],
+  "import.from": [
+    "string"
+  ],
+  "import.id": [
+    "string"
+  ],
+  "import.link": [
+    "string"
+  ],
+  "import.options": [
+    "object"
+  ],
+  "import.options.albums": [
+    "boolean"
+  ],
+  "import.options.artists": [
+    "boolean"
+  ],
+  "import.options.askMissing": [
+    "number"
+  ],
+  "import.options.auto": [
+    "boolean"
+  ],
+  "import.options.counts": [
+    "boolean"
+  ],
+  "import.options.keepSynced": [
+    "null"
+  ],
+  "import.options.liked": [
+    "boolean"
+  ],
+  "import.options.playlists": [
+    "boolean"
+  ],
+  "import.options.plays": [
+    "boolean"
+  ],
+  "import.options.podcasts": [
+    "boolean"
+  ],
+  "import.options.ratings": [
+    "boolean"
+  ],
+  "import.progress": [
+    "number"
+  ],
+  "import.report": [
+    "object"
+  ],
+  "import.source": [
+    "string"
+  ],
+  "import.status": [
+    "string"
+  ],
+  "import.userId": [
+    "string"
+  ],
+  "linkedPlaylist": [
+    "object"
+  ],
+  "linkedPlaylist.askMissing": [
+    "boolean"
+  ],
+  "linkedPlaylist.error": [
+    "null"
+  ],
+  "linkedPlaylist.have": [
+    "number"
+  ],
+  "linkedPlaylist.keepSynced": [
+    "boolean"
+  ],
+  "linkedPlaylist.name": [
+    "string"
+  ],
+  "linkedPlaylist.notFound": [
+    "number"
+  ],
+  "linkedPlaylist.playlistId": [
+    "string"
+  ],
+  "linkedPlaylist.service": [
+    "string"
+  ],
+  "linkedPlaylist.serviceName": [
+    "string"
+  ],
+  "linkedPlaylist.songs": [
+    "number"
+  ],
+  "linkedPlaylist.synced": [
+    "number"
+  ],
+  "linkedPlaylist.syncing": [
+    "boolean"
+  ],
+  "linkedPlaylist.title": [
+    "string"
+  ],
+  "linkedPlaylist.url": [
+    "string"
+  ],
+  "linkedPlaylist.waiting": [
+    "number"
+  ]
+}

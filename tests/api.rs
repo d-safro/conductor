@@ -3332,6 +3332,105 @@ async fn import_from_lastfm_and_deezer() {
 }
 
 #[tokio::test]
+async fn import_a_playlist_by_its_link() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // the playlist on Deezer: first One, Missing, Three; later (once `changed`) Three, Missing, Two
+    let changed = Arc::new(AtomicBool::new(false));
+    let ch = changed.clone();
+    let (base, _) = stand_in(move |path, _, _| {
+        let dz = |id: i64, title: &str, artist: &str| json!({ "id": id, "title": title, "duration": 3, "artist": { "name": artist }, "album": { "title": "x" } });
+        Some(match path {
+            "/playlist/77" => json!({ "id": 77, "title": "Road trip", "description": "For the <b>road</b>", "nb_tracks": 3 }),
+            "/playlist/77/tracks" if ch.load(Ordering::SeqCst) => json!({ "data": [dz(803, "Three", "The Beta Band"), dz(902, "Missing", "Nobody"), dz(802, "Two", "Alpha")] }),
+            "/playlist/77/tracks" => json!({ "data": [dz(801, "One", "Alpha"), dz(902, "Missing", "Nobody"), dz(803, "Three", "The Beta Band")] }),
+            "/track/902" => dz(902, "Missing", "Nobody"),
+            "/album/5" => json!({ "id": 5, "title": "First Album", "artist": { "name": "Alpha" } }),
+            "/album/5/tracks" => json!({ "data": [dz(801, "One", "Alpha"), dz(802, "Two", "Alpha")] }),
+            _ => return None,
+        })
+    })
+    .await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = base.clone();
+        c.catalog = true;
+    })
+    .await;
+    let id_of = async |title: &str| s.ok("search3", &[("query", title)]).await["searchResult3"]["song"][0]["id"].as_str().unwrap().to_string();
+    let (one, two, three) = (id_of("One").await, id_of("Two").await, id_of("Three").await);
+    let songs_of = async |pid: &str| -> Vec<String> {
+        s.ok("getPlaylist", &[("id", pid)]).await["playlist"]["entry"].as_array().into_iter().flatten().map(|e| e["id"].as_str().unwrap().to_string()).collect()
+    };
+
+    // what isn't a link this server reads is said at once
+    assert!(s.call("importLink", &[("url", "https://example.com/playlist/1")]).await["error"]["message"].as_str().unwrap().contains("example.com"));
+    assert!(s.call("importLink", &[("url", "https://tidal.com/browse/playlist/1b418bb8-90a7-4f87-901d-707993838346")]).await["error"]["message"].as_str().unwrap().contains("tidal_client_id"));
+
+    // pasted as Share gives it: read, and shown before anything changes
+    let id = s.ok("importLink", &[("url", "Road trip https://www.deezer.com/en/playlist/77?utm_source=share")]).await["import"]["id"].as_str().unwrap().to_string();
+    let b = wait_import(&s, &id, "preview").await;
+    assert_eq!((b["from"].as_str(), b["link"].as_str(), b["source"].as_str()), (Some("link"), Some("https://www.deezer.com/playlist/77"), Some("Deezer")), "{b}");
+    let r = &b["report"];
+    assert_eq!((r["found"]["playlistSongs"].as_i64(), r["matched"]["playlistSongs"].as_i64(), r["missingTotal"].as_i64()), (Some(3), Some(2), Some(1)), "{r}");
+    assert_eq!(r["changes"]["lists"], json!([{ "id": "", "name": "Road trip", "new": true, "songs": 2, "missing": 1 }]));
+    assert!(s.ok("getPlaylists", &[]).await["playlists"]["playlist"].as_array().is_none_or(|a| a.is_empty()), "a preview makes nothing");
+
+    // brought in: the playlist in its order, the song you don't have asked for into it, and where it came from kept
+    s.ok("startImport", &[("id", &id), ("askMissing", "all"), ("keepSynced", "true")]).await;
+    let done = wait_import(&s, &id, "done").await;
+    let list = done["report"]["changes"]["lists"][0].clone();
+    let pid = list["id"].as_str().unwrap().to_string();
+    assert_eq!((list["new"].as_bool(), done["report"]["changes"]["requests"].as_i64()), (Some(true), Some(1)), "{done}");
+    assert_eq!(songs_of(&pid).await, [one.clone(), three.clone(), "dz-t-902".to_string()], "the song on its way shows last until it's here");
+    let linked = s.ok("getLinkedPlaylists", &[]).await["linkedPlaylists"].clone();
+    let l = &linked["playlist"][0];
+    assert_eq!((l["playlistId"].as_str(), l["service"].as_str(), l["serviceName"].as_str(), l["url"].as_str()), (Some(pid.as_str()), Some("deezer"), Some("Deezer"), Some("https://www.deezer.com/playlist/77")), "{l}");
+    assert_eq!((l["songs"].as_i64(), l["have"].as_i64(), l["waiting"].as_i64(), l["keepSynced"].as_bool(), l["askMissing"].as_bool()), (Some(3), Some(2), Some(1), Some(true), Some(true)), "{l}");
+    assert_eq!(linked["canAsk"], true);
+    let tidal = linked["service"].as_array().unwrap().iter().find(|x| x["id"] == "tidal").unwrap().clone();
+    assert_eq!((tidal["ready"].as_bool(), tidal["note"].as_str().map(|n| n.contains("tidal_client_id"))), (Some(false), Some(true)));
+    assert_eq!(s.ok("getLinkedPlaylists", &[("id", "nope")]).await["linkedPlaylists"]["playlist"], json!([]));
+
+    // the song arrives (as the file "Two" here): it goes to its place in the playlist, not to the end
+    sqlx::query("UPDATE request SET local_id = ?, status = 'done' WHERE key = 'dz-t-902'").bind(&two).execute(&s.st.db).await.unwrap();
+    conductor::catalog::acquire::apply_wants(&s.st, "dz-t-902", &two).await.unwrap();
+    assert_eq!(songs_of(&pid).await, [one.clone(), two.clone(), three.clone()]);
+
+    // renamed here, changed there: the same link updates the same playlist, the arrived song still in its place
+    s.ok("updatePlaylist", &[("playlistId", &pid), ("name", "Driving")]).await;
+    changed.store(true, Ordering::SeqCst);
+    let up = s.ok("updateLinkedPlaylist", &[("id", &pid), ("sync", "true"), ("keepSynced", "false")]).await;
+    assert_eq!(up["linkedPlaylist"]["keepSynced"], false);
+    let again = wait_import(&s, up["import"]["id"].as_str().unwrap(), "done").await;
+    assert_eq!(again["report"]["changes"]["lists"], json!([{ "id": pid, "name": "Road trip", "new": false, "songs": 2, "missing": 0 }]), "{again}");
+    assert_eq!(again["report"]["by"]["asked"], 1, "the arrived song is found by what was asked for: {again}");
+    assert_eq!(songs_of(&pid).await, [three.clone(), two.clone()], "Deezer's 'Two' (802) and the arrived 'Missing' are the same file here: once");
+    let lists = s.ok("getPlaylists", &[]).await["playlists"]["playlist"].as_array().cloned().unwrap();
+    assert_eq!((lists.len(), lists[0]["name"].as_str()), (1, Some("Driving")), "updated, not made again: {lists:?}");
+
+    // pasted again with "just bring it in": the same playlist again, no preview
+    let now = s.ok("importLink", &[("url", "deezer.com/playlist/77"), ("start", "true"), ("askMissing", "all")]).await["import"]["id"].as_str().unwrap().to_string();
+    assert_eq!(wait_import(&s, &now, "done").await["report"]["changes"]["playlistsUpdated"], 1);
+    // undo takes the last update back; someone else can't see or touch it
+    s.ok("undoImport", &[("id", &now)]).await;
+    assert_eq!(songs_of(&pid).await, [three.clone(), two.clone()]);
+
+    // an album's link: its songs are had (nothing to ask for), and the album is hearted
+    let al = s.ok("importLink", &[("url", "https://www.deezer.com/album/5"), ("start", "true"), ("askMissing", "all")]).await["import"]["id"].as_str().unwrap().to_string();
+    let al = wait_import(&s, &al, "done").await;
+    assert_eq!((al["report"]["found"]["albumSongs"].as_i64(), al["report"]["matched"]["albumSongs"].as_i64(), al["report"]["changes"]["albums"].as_i64()), (Some(2), Some(2), Some(1)), "{al}");
+
+    // unlinked: the playlist stays, the link would make a new one
+    s.ok("unlinkPlaylist", &[("id", &pid)]).await;
+    assert_eq!(s.ok("getLinkedPlaylists", &[]).await["linkedPlaylists"]["playlist"], json!([]));
+    assert_eq!(s.call("updateLinkedPlaylist", &[("id", &pid), ("sync", "true")]).await["error"]["code"], 70);
+    assert_eq!(s.ok("getPlaylists", &[]).await["playlists"]["playlist"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn online_imports_keep_keys_and_spotify_to_themselves() {
     if !have_ffmpeg() {
         return;

@@ -134,7 +134,7 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
                     s
                 })
                 .collect();
-            out.playlists.push(Playlist { name: p.name, description: p.description.unwrap_or_default(), songs });
+            out.playlists.push(Playlist { name: p.name, description: p.description.unwrap_or_default(), songs, source: None });
         }
     }
     // the last year's plays: when each ended, and for how long
@@ -205,7 +205,7 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
         }
         out.liked.extend(liked);
         if !is_liked {
-            out.playlists.push(Playlist { name, description: String::new(), songs });
+            out.playlists.push(Playlist { name, description: String::new(), songs, source: None });
         }
     }
     Ok(mine)

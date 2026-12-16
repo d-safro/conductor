@@ -110,6 +110,19 @@ pub struct Config {
     pub spotify_interval_hours: u64,
     pub spotify_api_url: String,
     pub spotify_accounts_url: String,
+    /// Playlists and albums brought in by pasting their link (Spotify, Apple Music, Deezer, TIDAL): where each
+    /// service's public pages and API are read from (only changed for a stand-in).
+    pub spotify_web_url: String,
+    pub apple_music_url: String,
+    pub tidal_api_url: String,
+    pub tidal_auth_url: String,
+    /// TIDAL links need TIDAL's own (free) API key: developer.tidal.com, "Create new app".
+    pub tidal_client_id: Option<String>,
+    pub tidal_client_secret: Option<String>,
+    /// The country whose TIDAL catalog is read (two letters).
+    pub tidal_country: String,
+    /// Hours between updates of the linked playlists set to stay up to date (0: never by themselves).
+    pub link_sync_hours: u64,
     /// Ollama (optional, local AI): lyrics translation and romanization. Off when not set.
     pub ollama_url: Option<String>,
     pub translate_model: String,
@@ -244,6 +257,14 @@ impl Default for Config {
             spotify_interval_hours: 6,
             spotify_api_url: "https://api.spotify.com/v1".into(),
             spotify_accounts_url: "https://accounts.spotify.com".into(),
+            spotify_web_url: "https://open.spotify.com".into(),
+            apple_music_url: "https://music.apple.com".into(),
+            tidal_api_url: "https://openapi.tidal.com/v2".into(),
+            tidal_auth_url: "https://auth.tidal.com/v1/oauth2/token".into(),
+            tidal_client_id: None,
+            tidal_client_secret: None,
+            tidal_country: "US".into(),
+            link_sync_hours: 24,
             discovery: vec!["weekly-exploration".into(), "weekly-jams".into(), "daily-jams".into()],
             ollama_url: None,
             translate_model: "gemma4:e2b-it-qat".into(),
@@ -297,7 +318,7 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Settings that are secrets: kept in secrets.toml (mode 600) beside config.toml, not in config.toml itself.
 pub const SECRET_KEYS: &[&str] =
-    &["slskd_api_key", "lidarr_api_key", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "audiomuse_token", "vpn_check_key", "proxy"];
+    &["slskd_api_key", "lidarr_api_key", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "tidal_client_secret", "audiomuse_token", "vpn_check_key", "proxy"];
 
 /// The config file used when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the default).
 pub fn default_config_path() -> PathBuf {

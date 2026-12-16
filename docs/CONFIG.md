@@ -124,6 +124,14 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `spotify_interval_hours` | 6 | Spotify sync (spotify.py's "songs" mode): your Liked Songs and chosen playlists become playlists here; songs you don't have are asked for. The login and choices come from `import-music-lookup` (spotify/ folder). |
 | `spotify_api_url` | "https://api.spotify.com/v1" | Spotify sync (spotify.py's "songs" mode): your Liked Songs and chosen playlists become playlists here; songs you don't have are asked for. The login and choices come from `import-music-lookup` (spotify/ folder). |
 | `spotify_accounts_url` | "https://accounts.spotify.com" | Spotify sync (spotify.py's "songs" mode): your Liked Songs and chosen playlists become playlists here; songs you don't have are asked for. The login and choices come from `import-music-lookup` (spotify/ folder). |
+| `spotify_web_url` | "https://open.spotify.com" | Spotify's public pages, read when a playlist or album link is pasted and the server isn't signed in to Spotify (only changed for a stand-in). |
+| `apple_music_url` | "https://music.apple.com" | Apple Music's public pages, read when a playlist link is pasted (only changed for a stand-in). |
+| `tidal_api_url` | "https://openapi.tidal.com/v2" | TIDAL's API address (only changed for a stand-in). |
+| `tidal_auth_url` | "https://auth.tidal.com/v1/oauth2/token" | Where TIDAL's API key is exchanged for access (only changed for a stand-in). |
+| `tidal_client_id` | (not set) | TIDAL's API key, needed for TIDAL links: free at developer.tidal.com ("Create new app"). Spotify, Apple Music and Deezer links need no key. |
+| `tidal_client_secret` | (not set) | The secret given with TIDAL's API key. Kept in secrets.toml. |
+| `tidal_country` | "US" | The country whose TIDAL catalog is read (two letters). |
+| `link_sync_hours` | 24 | Hours between updates of the linked playlists set to stay up to date (0: never by themselves; "Update" in the app still works). |
 
 ## AudioMuse-AI, Pitch and Metronome
 

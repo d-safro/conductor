@@ -20,6 +20,7 @@ pub mod matching;
 pub mod misc;
 pub mod online;
 pub mod jobs;
+pub mod link;
 pub mod spotify;
 pub mod subsonic;
 
@@ -112,11 +113,26 @@ impl Play {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Playlist {
     pub name: String,
     pub description: String,
     pub songs: Vec<Song>,
+    /// the playlist it is on its service, when it was read from a link: importing it again updates the same
+    /// playlist here
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+/// Where a playlist read from a link lives.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Source {
+    /// which playlist: "spotify:playlist:<id>", "deezer:playlist:<id>", "apple:playlist:<path>", "tidal:playlist:<id>"
+    pub link: String,
+    /// its address, to open it and to read it again
+    pub url: String,
+    /// spotify · apple · deezer · tidal
+    pub service: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -149,6 +165,8 @@ pub struct Parsed {
     /// play counts without the single plays (iTunes / Apple Music library): (song, count, last played)
     pub counts: Vec<(Song, i64, Option<i64>)>,
     pub podcasts: Vec<Podcast>,
+    /// the songs of albums asked for by their link: to have, and nothing else (no heart, no playlist)
+    pub album_songs: Vec<Song>,
     /// things worth telling (e.g. "watch-history.html: export the history as JSON")
     pub notes: Vec<String>,
 }
@@ -163,6 +181,7 @@ impl Parsed {
             && self.ratings.is_empty()
             && self.counts.is_empty()
             && self.podcasts.is_empty()
+            && self.album_songs.is_empty()
     }
     /// Drop repeats (the same liked song twice, the same album, artist or podcast).
     pub fn tidy(&mut self) {
@@ -174,6 +193,8 @@ impl Parsed {
         self.artists.retain(|a| !a.trim().is_empty() && seen.insert(a.to_lowercase()));
         let mut seen = std::collections::HashSet::new();
         self.podcasts.retain(|p| !p.title.is_empty() && seen.insert(p.title.to_lowercase()));
+        let mut seen = std::collections::HashSet::new();
+        self.album_songs.retain(|s| s.usable() && seen.insert(s.key()));
         self.plays.retain(|p| p.song.usable() && p.at > 0);
         self.plays.sort_by_key(|p| p.at);
         for p in &mut self.playlists {

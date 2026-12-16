@@ -329,6 +329,7 @@ async fn serve(cfg: Config, pool: db::Db, secrets: Secrets, libs: Vec<(i64, Libr
     workers.push(tokio::spawn(conductor::scrobble::worker(state.clone())));
     conductor::transcode::clean_parts(&state.cfg);
     workers.push(tokio::spawn(conductor::spotify::worker(state.clone())));
+    workers.push(tokio::spawn(conductor::import::jobs::worker(state.clone())));
     workers.push(tokio::spawn(conductor::concerts::worker(state.clone())));
     workers.push(tokio::spawn(conductor::mixes::worker(state.clone())));
     workers.push(tokio::spawn(conductor::loudness::worker(state.clone())));

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Album, Parsed, Podcast, Song,
+    Album, Parsed, Podcast, Song, Source,
     matching::{How, LibSong, Library},
 };
 use crate::{
@@ -37,11 +37,32 @@ pub struct Options {
     pub podcasts: bool,
     /// ask for (download) up to this many songs you don't have; 0: none
     pub ask_missing: usize,
+    /// playlists read from a link: keep them up to date (read again every `link_sync_hours`), or stop; None: as
+    /// each is set already (a new one: not kept)
+    pub keep_synced: Option<bool>,
+    /// an update that runs by itself: what it asks for is asked for as a sync asks (a song that couldn't be found
+    /// is looked for again after a week, not each time)
+    pub auto: bool,
 }
+
+/// The most songs one import asks for.
+pub const MAX_ASK: usize = 2000;
 
 impl Default for Options {
     fn default() -> Self {
-        Options { liked: true, albums: true, artists: true, playlists: true, plays: true, ratings: true, counts: true, podcasts: true, ask_missing: 0 }
+        Options {
+            liked: true,
+            albums: true,
+            artists: true,
+            playlists: true,
+            plays: true,
+            ratings: true,
+            counts: true,
+            podcasts: true,
+            ask_missing: 0,
+            keep_synced: None,
+            auto: false,
+        }
     }
 }
 
@@ -59,6 +80,8 @@ impl Options {
             counts: has("counts"),
             podcasts: has("podcasts"),
             ask_missing: 0,
+            keep_synced: None,
+            auto: false,
         }
     }
 }
@@ -80,6 +103,8 @@ pub struct Counts {
     pub ratings: usize,
     pub counts: usize,
     pub podcasts: usize,
+    /// the songs of albums asked for by their link
+    pub album_songs: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,11 +116,14 @@ pub struct Missing {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub playlists: Vec<String>,
     pub plays: usize,
+    /// a song of an album asked for by its link
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub of_album: bool,
 }
 
 impl Missing {
     fn weight(&self) -> usize {
-        (if self.liked { 1_000_000 } else { 0 }) + self.playlists.len() * 10_000 + self.plays
+        (if self.liked { 1_000_000 } else { 0 }) + self.playlists.len() * 10_000 + (if self.of_album { 5_000 } else { 0 }) + self.plays
     }
 }
 
@@ -128,6 +156,19 @@ pub struct PlanList {
     pub ids: Vec<String>,
     /// songs of it you don't have
     pub missing: Vec<Song>,
+    /// where it was read from, when from a link
+    pub source: Option<Source>,
+    /// all of its songs in their order there
+    pub order: Vec<Slot>,
+}
+
+/// One song of a playlist being imported.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Slot {
+    /// in your library: the song's id
+    Have(String),
+    /// not in your library: its `Song::key`
+    Missing(String),
 }
 
 /// The import, matched to your library.
@@ -152,6 +193,12 @@ pub struct Plan {
 /// Match everything once per song and work out what would be brought in. `isrcs`: ISRCs found online for songs
 /// (by `Song::key`), tried when the names didn't match.
 pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, String>) -> Plan {
+    plan_with(p, lib, opts, isrcs, &HashMap::new())
+}
+
+/// `plan`, also knowing the songs an earlier import asked for that have arrived since (`arrived`: `Song::key` →
+/// the library song): a download's file needn't be named as the other service names the song.
+pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, String>, arrived: &HashMap<String, String>) -> Plan {
     let mut cache: HashMap<String, Option<(usize, How)>> = HashMap::new();
     let mut missing: HashMap<String, Missing> = HashMap::new();
     let mut out = Plan { source: p.sources.iter().cloned().collect::<Vec<_>>().join(", "), ..Default::default() };
@@ -161,17 +208,19 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
     let mut find = |s: &Song| -> Option<usize> {
         let k = s.key();
         let hit = *cache.entry(k.clone()).or_insert_with(|| {
-            lib.find(s).or_else(|| {
-                let isrc = isrcs.get(&k)?;
-                let mut s2 = s.clone();
-                s2.isrc = Some(isrc.clone());
-                lib.find(&s2)
-            })
+            lib.find(s)
+                .or_else(|| {
+                    let isrc = isrcs.get(&k)?;
+                    let mut s2 = s.clone();
+                    s2.isrc = Some(isrc.clone());
+                    lib.find(&s2)
+                })
+                .or_else(|| Some((lib.index_of(arrived.get(&k)?)?, How::Asked)))
         });
         hit.map(|(i, _)| i)
     };
     let mut want = |s: &Song, f: &dyn Fn(&mut Missing)| {
-        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], plays: 0 });
+        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], plays: 0, of_album: false });
         f(m);
     };
     let note = |out: &mut Plan, i: usize| {
@@ -219,16 +268,18 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
     if opts.playlists {
         for pl in &p.playlists {
             out.report.found.playlist_songs += pl.songs.len();
-            let mut l = PlanList { name: pl.name.clone(), description: pl.description.clone(), ids: vec![], missing: vec![] };
+            let mut l = PlanList { name: pl.name.clone(), description: pl.description.clone(), ids: vec![], missing: vec![], source: pl.source.clone(), order: vec![] };
             for s in &pl.songs {
                 match find(s) {
                     Some(i) => {
                         let id = note(&mut out, i);
                         if !l.ids.contains(&id) {
+                            l.order.push(Slot::Have(id.clone()));
                             l.ids.push(id);
                         }
                     }
                     None => {
+                        l.order.push(Slot::Missing(s.key()));
                         let name = pl.name.clone();
                         want(s, &|m| {
                             if !m.playlists.contains(&name) {
@@ -240,6 +291,19 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
                 }
             }
             out.playlists.push(l);
+        }
+    }
+    out.report.found.album_songs = p.album_songs.len();
+    let mut album_songs_have = 0;
+    if opts.albums {
+        for s in &p.album_songs {
+            match find(s) {
+                Some(i) => {
+                    note(&mut out, i);
+                    album_songs_have += 1;
+                }
+                None => want(s, &|m| m.of_album = true),
+            }
         }
     }
     out.report.found.plays = p.plays.iter().filter(|x| !x.is_skip()).count();
@@ -306,6 +370,7 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
         ratings: out.ratings.len(),
         counts: out.counts.len(),
         podcasts: out.podcasts.len(),
+        album_songs: album_songs_have,
     };
     r.songs = cache.len();
     r.songs_matched = cache.values().filter(|v| v.is_some()).count();
@@ -372,6 +437,24 @@ pub struct Changes {
     pub counts: usize,
     pub podcasts: usize,
     pub requests: usize,
+    /// the playlists it makes or updates, one by one
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<ListChange>,
+}
+
+/// One playlist an import makes or updates.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ListChange {
+    /// the playlist here ("" in a preview of one that would be made)
+    pub id: String,
+    pub name: String,
+    /// made by this import (not: updated)
+    pub new: bool,
+    /// songs of it in your library
+    pub songs: usize,
+    /// songs of it you don't have
+    pub missing: usize,
 }
 
 const MARK: &str = "Imported from";
@@ -425,6 +508,26 @@ async fn imported_playlist(db: &Db, user: &str, name: &str) -> Result<Option<Str
         .await?)
 }
 
+/// The playlist here for one being imported: the one made from the same link before (whatever it's called now);
+/// else one imported under its name, unless that one came from another link.
+async fn playlist_for(db: &Db, user: &str, l: &PlanList) -> Result<Option<String>> {
+    let Some(src) = &l.source else { return imported_playlist(db, user, &l.name).await };
+    let linked: Option<String> = sqlx::query_scalar(
+        "SELECT s.playlist_id FROM playlist_source s JOIN playlist p ON p.id = s.playlist_id WHERE s.user_id = ? AND s.link = ? AND p.owner_id = ?",
+    )
+    .bind(user)
+    .bind(&src.link)
+    .bind(user)
+    .fetch_optional(db)
+    .await?;
+    if linked.is_some() {
+        return Ok(linked);
+    }
+    let Some(named) = imported_playlist(db, user, &l.name).await? else { return Ok(None) };
+    let elsewhere: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_source WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
+    Ok((elsewhere == 0).then_some(named))
+}
+
 /// What importing the plan would change for this user (nothing is written).
 pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     let mut c = Changes::default();
@@ -440,11 +543,13 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     let have: HashSet<String> = followed(db, user).await?.iter().filter_map(|f| f["id"].as_str().map(String::from)).collect();
     c.follows = plan.follows.iter().filter(|(id, _)| !have.contains(id)).count();
     for l in &plan.playlists {
-        if imported_playlist(db, user, &l.name).await?.is_some() {
+        let there = playlist_for(db, user, l).await?;
+        if there.is_some() {
             c.playlists_updated += 1;
         } else {
             c.playlists_new += 1;
         }
+        c.lists.push(ListChange { new: there.is_none(), id: there.unwrap_or_default(), name: l.name.clone(), songs: l.ids.len(), missing: l.missing.len() });
     }
     let mut plays = plays_of(db, "play", "played_at", user).await?;
     for (id, at) in &plan.plays {
@@ -517,7 +622,8 @@ async fn star(db: &Db, batch: &str, user: &str, kind: &str, id: &str, at: Option
 pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &Options) -> Result<Changes> {
     let db = &st.db;
     let mut c = Changes::default();
-    let total = (plan.stars.len() + plan.album_stars.len() + plan.playlists.len() + plan.plays.len() + plan.skips.len() + 10) as f64;
+    let asking = if opts.ask_missing > 0 && !st.cfg.read_only && st.cfg.catalog { plan.missing.len().min(opts.ask_missing) } else { 0 };
+    let total = (plan.stars.len() + plan.album_stars.len() + plan.playlists.len() + plan.plays.len() + plan.skips.len() + asking + 10) as f64;
     let mut done = 0f64;
     for (id, at) in &plan.stars {
         if star(db, batch, user, "track", id, *at).await? {
@@ -548,7 +654,9 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     let label = format!("{MARK} {} on {}", if plan.source.is_empty() { "another service" } else { &plan.source }, chrono::Local::now().format("%Y-%m-%d"));
     let mut list_ids: HashMap<String, String> = HashMap::new();
     for l in &plan.playlists {
-        let id = match imported_playlist(db, user, &l.name).await? {
+        let there = playlist_for(db, user, l).await?;
+        let new = there.is_none();
+        let id = match there {
             Some(id) => {
                 let before: Vec<String> =
                     sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position").bind(&id).fetch_all(db).await?;
@@ -582,8 +690,38 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)").bind(&id).bind(i as i64).bind(t).execute(&mut *tx).await?;
         }
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&id).execute(&mut *tx).await?;
+        if let Some(src) = &l.source {
+            // where it came from: the same link updates this playlist from now on, and it can be kept up to date
+            sqlx::query(
+                "INSERT INTO playlist_source (playlist_id, user_id, link, url, service) VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(playlist_id) DO UPDATE SET link = excluded.link, url = excluded.url, service = excluded.service",
+            )
+            .bind(&id)
+            .bind(user)
+            .bind(&src.link)
+            .bind(&src.url)
+            .bind(&src.service)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE playlist_source SET title = ?, songs = ?, have = ?, synced_at = ?, error = NULL,
+                    ask = CASE WHEN ? THEN ask ELSE ? END, keep_synced = COALESCE(?, keep_synced)
+                 WHERE playlist_id = ?",
+            )
+            .bind(&l.name)
+            .bind((l.ids.len() + l.missing.len()) as i64)
+            .bind(l.ids.len() as i64)
+            .bind(now())
+            .bind(opts.auto)
+            .bind(opts.ask_missing > 0)
+            .bind(opts.keep_synced)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         st.live.playlist_changed(user, &id, false);
+        c.lists.push(ListChange { id: id.clone(), name: l.name.clone(), new, songs: l.ids.len(), missing: l.missing.len() });
         list_ids.insert(l.name.clone(), id);
     }
     done += plan.playlists.len() as f64;
@@ -710,17 +848,46 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         c.podcasts = 0;
     }
     // songs you don't have, most wanted first
-    if opts.ask_missing > 0 && !st.cfg.read_only && st.cfg.catalog {
-        for m in plan.missing.iter().take(opts.ask_missing) {
+    let mut request_of: HashMap<String, String> = HashMap::new(); // Song::key → the request it became
+    if asking > 0 {
+        for (n, m) in plan.missing.iter().take(asking).enumerate() {
+            if n % 10 == 9 {
+                set_progress(db, batch, (done + n as f64) / total).await;
+            }
             let Some(key) = super::online::deezer_key(st, &m.song).await else { continue };
+            // which request this song is: when it has arrived, the next import of it finds it by this, whatever
+            // its file is called
+            sqlx::query("INSERT OR REPLACE INTO import_song (song_key, request_key) VALUES (?, ?)").bind(m.song.key()).bind(&key).execute(db).await?;
+            request_of.insert(m.song.key(), key.clone());
             let existed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(&key).fetch_one(db).await?;
             let pl = m.playlists.first().and_then(|n| list_ids.get(n)).map(String::as_str);
-            if crate::catalog::ask(st, &key, user, m.liked, pl, false).await? && existed == 0 {
+            let asked = if m.of_album && !m.liked && pl.is_none() {
+                crate::catalog::ask_for_album(st, &key, user).await?
+            } else if opts.auto {
+                crate::catalog::ask_synced(st, &key, user, m.liked, pl, None).await?
+            } else {
+                crate::catalog::ask(st, &key, user, m.liked, pl, false).await?
+            };
+            if asked && existed == 0 {
                 record(db, batch, "request", &key, None).await?;
                 c.requests += 1;
             }
         }
         st.acquire_wake.notify_one();
+    }
+    // each linked playlist's songs in their order there, the ones asked for among them: when one arrives it's put
+    // in its place (`place_arrived`)
+    for l in plan.playlists.iter().filter(|l| l.source.is_some()) {
+        let Some(id) = list_ids.get(&l.name) else { continue };
+        let order: Vec<Value> = l
+            .order
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Have(t) => Some(json!({ "t": t })),
+                Slot::Missing(k) => request_of.get(k).map(|r| json!({ "r": r })),
+            })
+            .collect();
+        sqlx::query("UPDATE playlist_source SET order_json = ? WHERE playlist_id = ?").bind(Value::from(order).to_string()).bind(id).execute(db).await?;
     }
     set_progress(db, batch, 1.0).await;
     Ok(c)
@@ -846,5 +1013,43 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     for id in podcasts {
         let _ = crate::api::podcasts::unsubscribe(st, &id).await;
     }
+    Ok(())
+}
+
+/// A song asked for into a linked playlist has arrived (and was added at its end): put the playlist in the order it
+/// has on its service. Songs added here by hand stay, after the linked ones. `key`, `local`: the request that
+/// arrived and the song it became.
+pub async fn place_arrived(st: &AppState, pid: &str, key: &str, local: &str) -> Result<()> {
+    let db = &st.db;
+    let order: Option<String> = sqlx::query_scalar("SELECT order_json FROM playlist_source WHERE playlist_id = ?").bind(pid).fetch_optional(db).await?;
+    let order: Vec<Value> = order.and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
+    if !order.iter().any(|e| e["r"].as_str() == Some(key)) {
+        return Ok(());
+    }
+    let mut arrived: HashMap<String, String> =
+        sqlx::query_as::<_, (String, String)>("SELECT key, local_id FROM request WHERE local_id IS NOT NULL").fetch_all(db).await?.into_iter().collect();
+    arrived.insert(key.to_string(), local.to_string());
+    let mut tx = db.begin().await?;
+    let current: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position").bind(pid).fetch_all(&mut *tx).await?;
+    let there: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut placed: Vec<&str> = vec![];
+    let mut used: HashSet<&str> = HashSet::new();
+    for e in &order {
+        let id = e["t"].as_str().or_else(|| e["r"].as_str().and_then(|r| arrived.get(r)).map(String::as_str));
+        if let Some(id) = id.filter(|id| there.contains(id))
+            && used.insert(id)
+        {
+            placed.push(id);
+        }
+    }
+    placed.extend(current.iter().map(String::as_str).filter(|id| used.insert(id)));
+    if placed.iter().copied().eq(current.iter().map(String::as_str)) {
+        return Ok(());
+    }
+    sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
+    for (i, t) in placed.iter().enumerate() {
+        sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)").bind(pid).bind(i as i64).bind(t).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }

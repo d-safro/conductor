@@ -41,6 +41,7 @@
 - **Converts as apps ask** (any format, any bitrate) with ffmpeg, keeping the result for the next time and never
   letting conversions swamp the computer.
 - **Brings your history with you** (**Transpose**): Spotify, Apple Music / iTunes, YouTube Music, Last.fm, ListenBrainz and playlist files, matched to your library and undoable.
+  Or paste a playlist's or album's link from Spotify, Apple Music, Deezer or TIDAL: it becomes a playlist here, the songs you don't have are fetched, and the same link updates it later.
 - **Optional AI, all local:** lyrics translation (**Libretto**), a DJ between songs (**Interlude**), song ID (**Pitch**).
 - **Easy to set up:** **Prelude** asks a few questions and tests each answer. It can set up everything around Conductor for
   you, in one Docker folder started together: the downloader (inside a VPN with a kill switch, if you like), Lidarr,

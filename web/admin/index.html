@@ -117,6 +117,9 @@
         <form class="row" id="impUp"><label>Into <select id="impUser"></select></label>
           <input type="file" id="impFile" aria-label="Export file" accept=".zip,.json,.jsonl,.csv,.xml,.m3u,.m3u8" required>
           <button>Upload and look</button> <span class="muted" id="impUpNote"></span></form>
+        <form class="row" id="impLink" style="margin-top:10px"><label for="impUrl">Or paste a playlist or album link</label>
+          <input id="impUrl" type="text" inputmode="url" size="46" placeholder="Spotify, Apple Music, Deezer or TIDAL link" autocomplete="off">
+          <button type="button" class="act" data-online="link">Look</button></form>
         <form class="row" id="impOnline" style="margin-top:10px">Or from:
           <button type="button" class="act" data-online="spotify" id="impSpotify">Spotify (signed in)</button>
           <input id="impLfm" placeholder="Last.fm user" aria-label="Last.fm user name"><button type="button" class="act" data-online="lastfm" id="impLfmBtn">Last.fm</button>
@@ -351,7 +354,7 @@ document.addEventListener('click', async (e) => {
   $('impErr').textContent = '';
   try {
     if (d.online) {
-      const account = d.online === 'lastfm' ? $('impLfm').value : d.online === 'deezer' ? $('impDz').value : '';
+      const account = d.online === 'lastfm' ? $('impLfm').value : d.online === 'deezer' ? $('impDz').value : d.online === 'link' ? $('impUrl').value : '';
       const r = await api('import/online', { method: 'POST', body: JSON.stringify({ user: $('impUser').value, source: d.online, account }) });
       impOpen = r.id;
     }

@@ -2,6 +2,9 @@
   "import": [
     "object"
   ],
+  "import.auto": [
+    "boolean"
+  ],
   "import.created": [
     "number"
   ],
@@ -18,6 +21,9 @@
   ],
   "import.id": [
     "string"
+  ],
+  "import.link": [
+    "null"
   ],
   "import.options": [
     "object"

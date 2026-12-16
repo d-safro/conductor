@@ -83,7 +83,7 @@ pub async fn spotify_isrcs(st: &AppState, songs: &[&Song]) -> HashMap<String, St
 
 // ───────────── Spotify ─────────────
 
-fn sp_song(t: &Value) -> Option<Song> {
+pub(super) fn sp_song(t: &Value) -> Option<Song> {
     if t.is_null() || t["is_local"] == true || t["type"].as_str().is_some_and(|x| x != "track") {
         return None;
     }
@@ -131,6 +131,7 @@ pub async fn spotify(st: &AppState) -> Result<Parsed> {
             name: pl["name"].as_str().unwrap_or("").into(),
             description: pl["description"].as_str().unwrap_or("").into(),
             songs,
+            source: None,
         });
     }
     if let Ok(r) = c.get("/me/player/recently-played?limit=50").await {
@@ -221,7 +222,7 @@ pub async fn lastfm(st: &AppState, user: &str) -> Result<Parsed> {
 
 // ───────────── Deezer ─────────────
 
-fn dz_song(t: &Value) -> Song {
+pub(super) fn dz_song(t: &Value) -> Song {
     let mut s = Song::named(t["title"].as_str().unwrap_or(""), t["artist"]["name"].as_str().unwrap_or(""), t["album"]["title"].as_str().unwrap_or(""));
     s.deezer = t["id"].as_i64();
     s.duration_ms = t["duration"].as_i64().unwrap_or(0) * 1000;
@@ -268,7 +269,7 @@ pub async fn deezer(st: &AppState, user: &str) -> Result<Parsed> {
             continue; // the same as the favourite songs
         }
         let songs = dz_all(st, &format!("playlist/{}/tracks", pl["id"])).await.iter().map(dz_song).collect();
-        p.playlists.push(Playlist { name: pl["title"].as_str().unwrap_or("").into(), description: String::new(), songs });
+        p.playlists.push(Playlist { name: pl["title"].as_str().unwrap_or("").into(), description: String::new(), songs, source: None });
     }
     for pod in dz_all(st, &format!("user/{id}/podcasts")).await {
         p.podcasts.push(Podcast { title: pod["title"].as_str().unwrap_or("").into(), publisher: String::new(), feed: None });

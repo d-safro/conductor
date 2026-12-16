@@ -604,6 +604,10 @@ pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
             .execute(&st.db)
             .await?;
             if added.rows_affected() > 0 {
+                // a playlist read from a link: to its place there, not the end
+                if let Err(e) = crate::import::apply::place_arrived(st, &pid, key, local).await {
+                    tracing::warn!(playlist = %pid, "an arrived song wasn't put in its place: {e:#}");
+                }
                 sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&st.db).await?;
                 // the playlist's owner hears (a friend's song in a shared playlist is still the owner's playlist)
                 let owner: Option<String> =
