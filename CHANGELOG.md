@@ -4,6 +4,34 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.9.0 (2026-12-15)
+
+### Added
+- **Search forgives:** in every app (`search3` / `search2`), Recital and the guest pages of Ensemble and Chorus.
+  Names are compared lower case, without accents or punctuation, so "beyonce" finds Beyoncé, "acdc" AC/DC and
+  "dont stop me now" Don't Stop Me Now. A word that's nowhere in your library is taken as misspelt and the nearest
+  words stand in for it ("beatls", "bohemain rapsody", "led zepelin"), and a word too many is let go ("bohemian
+  rhapsody by queen").
+- **The best match first:** results used to come in alphabetical order. Now a whole word comes before part of one,
+  the title before the artist before the album, an exact title first, and among equals what you play most.
+- **Filters:** `artist:` `album:` `title:` `genre:` `year:` in any app's search box, alone or with words:
+  `artist:"pink floyd" year:1973`, `genre:jazz year:1955-1965`, `year:90s`.
+- **Songs by their lyrics** (`encore.search`): `searchLyrics` gives the songs that have the words, each with the line
+  where, also misspelt or half remembered. In any app, `lyrics:` in the search box does the same, and a search that
+  matches no song's name gives the songs that sing it. Recital shows them under "In the lyrics".
+- **Lyrics for the whole library** (`lyrics_fetch_all`, on unless you turn it off, and only with `lyrics_online`):
+  the lyrics in your files and the ones already looked up are searched at once; the lyrics of every other song are
+  looked up from LRCLIB in the background, one every 3 seconds, the most played first.
+
+### Fixed
+- **Songs you don't have (⬇) for a search of several words:** a ⬇ result was kept only when everything typed was in
+  one of its names as typed, so "queen bohemian rhapsody" (the artist, then the title) listed none. Each word may now
+  be in any of them, and may be misspelt as the library search allows.
+
+### Changed
+- Signs in a search count for nothing ("ac/dc" and "ac dc" are the same search), and a search of signs alone finds
+  nothing. An empty search still lists the whole library, as apps that copy it expect.
+
 ## 1.8.0 (2026-11-28)
 
 ### Changed

@@ -253,24 +253,25 @@ async fn search(
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "songs": songs }))).into_response()
 }
 
-/// Library songs whose title / artist / album hold every word (for the guest pages).
+/// Library songs that match what a guest typed, best first (for the guest pages): misspelt words and missing
+/// accents are forgiven, as in the apps' search (`crate::search`).
 pub async fn find_songs(st: &AppState, text: &str, limit: i64) -> Vec<Value> {
-    let (cond, words) = crate::api::word_conditions(text, "t.title || ' ' || t.artist_name || ' ' || t.album_name");
-    if words.is_empty() {
+    let ids = crate::search::song_ids(st, text, limit.max(0) as usize).await;
+    if ids.is_empty() {
         return vec![];
     }
     let sql = format!(
         "SELECT t.id, t.title, t.artist_name, t.album_name, t.album_id, t.duration_ms FROM track t
-         WHERE t.missing_since IS NULL AND {cond} ORDER BY t.sort_title LIMIT {limit}"
+         WHERE t.missing_since IS NULL AND t.id IN ({})",
+        vec!["?"; ids.len()].join(",")
     );
-    let mut qq = sqlx::query_as::<_, (String, String, String, String, String, i64)>(sqlx::AssertSqlSafe(sql.to_string()));
-    for w in &words {
-        qq = qq.bind(w);
+    let mut qq = sqlx::query_as::<_, (String, String, String, String, String, i64)>(sqlx::AssertSqlSafe(sql));
+    for id in &ids {
+        qq = qq.bind(id);
     }
-    qq.fetch_all(&st.db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
+    let mut rows = qq.fetch_all(&st.db).await.unwrap_or_default();
+    rows.sort_by_key(|r| ids.iter().position(|id| *id == r.0));
+    rows.into_iter()
         .map(|(id, title, artist, album, cover, d)| {
             json!({ "id": id, "title": title, "artist": artist, "album": album, "cover": cover, "duration": d / 1000, "lookup": false })
         })

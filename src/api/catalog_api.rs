@@ -75,7 +75,9 @@ pub async fn augment(c: &Ctx, method: &str, r: Result<Reply, ApiError>) -> Resul
 }
 
 async fn search(c: &Ctx, v: &mut Value) {
-    let q = c.p.get("query").unwrap_or("").trim().trim_matches('"').trim().to_string();
+    // the names typed, without the filters' keys (Deezer forgives misspellings itself); nothing for `lyrics:`
+    let typed = crate::search::Query::parse(c.p.get("query").unwrap_or(""));
+    let q = if typed.lyrics.is_some() { String::new() } else { typed.plain() };
     let offsets = ["songOffset", "albumOffset", "artistOffset"].iter().any(|k| c.p.int(k).unwrap_or(0) > 0);
     if q.chars().count() < 2 || offsets {
         return;

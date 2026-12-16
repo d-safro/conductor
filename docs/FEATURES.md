@@ -26,6 +26,18 @@ The detailed list. The [README](../README.md) has the short version.
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
   `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached), `getLyrics`, `getLyricsBySongId`
   (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
+- **Search that forgives** (`search2/3`, so every app; the guest pages of Ensemble and Chorus; Recital): names are
+  compared lower case, without accents or punctuation ("beyonce" finds Beyoncé, "acdc" AC/DC, "dont" Don't), a
+  misspelt word is corrected against the words of your library ("beatls", "bohemain rapsody"), a word too many is
+  let go ("bohemian rhapsody by queen"), and the best match comes first (a whole word, the title, an exact title,
+  what you play most). Filters narrow it: `artist:` `album:` `title:` `genre:` `year:1990-1999` (or `year:90s`),
+  alone or with words. The names are kept in memory and read again when the library changes.
+- **Songs by their lyrics** (`encore.search`): `searchLyrics` gives the songs that have the words, each with the line
+  where, misspelt or half remembered; `lyrics:` in any app's search does the same, and a search that matches no
+  song's name gives the songs that sing it. The lyrics are the ones in your files and the ones looked up online,
+  kept as text with a full-text index; with `lyrics_fetch_all` (on unless you turn it off, and only with
+  `lyrics_online`) the lyrics of every other song are looked up from LRCLIB in the background, one every 3 seconds,
+  the most played first.
 - **Covers into album folders**: every 6 hours, album folders (`Albums/Artist/Album`, holding just that album) with no
   picture get a `cover.jpg` from iTunes, then Deezer; nothing is ever overwritten (`covers_fetch`).
 - **Works with web apps** served from another address (Feishin's web version, Airsonic-refix…): the Subsonic API

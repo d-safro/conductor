@@ -332,6 +332,7 @@ async fn serve(cfg: Config, pool: db::Db, secrets: Secrets, libs: Vec<(i64, Libr
     workers.push(tokio::spawn(conductor::concerts::worker(state.clone())));
     workers.push(tokio::spawn(conductor::mixes::worker(state.clone())));
     workers.push(tokio::spawn(conductor::loudness::worker(state.clone())));
+    workers.push(tokio::spawn(conductor::search::worker(state.clone())));
     workers.push(tokio::spawn(conductor::backup::worker(state.cfg.clone(), state.db.clone())));
     if !state.cfg.jam_listen.is_empty() {
         let jam_addr: std::net::SocketAddr = state.cfg.jam_listen.parse().context("jam_listen")?;

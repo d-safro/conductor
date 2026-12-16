@@ -74,6 +74,14 @@ impl Folders {
     pub(crate) fn all(&self) -> bool {
         self.0.is_none()
     }
+
+    /// The picked folders' numbers (None: all of them), as a list and as they go into SQL.
+    pub(crate) fn ids(&self) -> Option<Vec<i64>> {
+        self.0.as_ref().map(|ids| ids.split(',').filter_map(|i| i.parse().ok()).collect())
+    }
+    pub(crate) fn csv(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
 }
 
 fn index_letter(sort: &str) -> String {
@@ -254,70 +262,190 @@ pub async fn genres(c: &Ctx) -> Result<Reply, ApiError> {
     ok(json!({ "genres": { "genre": g } }))
 }
 
-/// Every word must appear somewhere in the item's name fields, in any case. An empty query (or `""`) lists everything.
-/// SQLite's LIKE ignores case only for A-Z, so a word with other letters (Cyrillic, Greek…) is also looked for in
-/// lower case, upper case and capitalised: "кино" finds "Кино" and "КИНО".
-pub(crate) fn word_conditions(q: &str, fields: &str) -> (String, Vec<String>) {
-    let q = q.trim().trim_matches('"').trim();
-    let (mut conds, mut binds) = (vec![], vec![]);
-    for w in q.split_whitespace() {
-        let mut forms = vec![w.to_string()];
-        if !w.is_ascii() {
-            let mut c = w.chars();
-            let cap = c.next().map(|f| f.to_uppercase().chain(c.flat_map(char::to_lowercase)).collect()).unwrap_or_default();
-            forms.extend([w.to_lowercase(), w.to_uppercase(), cap]);
-            forms.sort();
-            forms.dedup();
-        }
-        conds.push(format!("({})", forms.iter().map(|_| format!("({fields}) LIKE ? ESCAPE '\\'")).collect::<Vec<_>>().join(" OR ")));
-        binds.extend(forms.iter().map(|f| format!("%{}%", f.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))));
-    }
-    if conds.is_empty() {
-        return ("1".into(), vec![]);
-    }
-    (conds.join(" AND "), binds)
+/// search3 / search2. An empty query (or `""`) lists everything, in name order, a page at a time (how apps copy the
+/// library). Anything else is matched by `crate::search`: misspelt words, missing accents and signs are forgiven,
+/// the best match comes first, and `artist:` `album:` `title:` `genre:` `year:` `lyrics:` narrow it. When no
+/// song's names match as typed, the songs whose lyrics have the words are given too, after the near names (not
+/// with `lyrics=false`: Encore asks for those itself, with `searchLyrics`).
+pub async fn search(c: &Ctx, version: u8) -> Result<Reply, ApiError> {
+    let typed = c.p.get("query").unwrap_or("").trim();
+    let q = crate::search::Query::parse(typed);
+    let folders = Folders::of(c)?;
+    let body = if typed.trim_matches('"').trim().is_empty() {
+        everything(c, &folders).await?
+    } else if q.is_empty() {
+        json!({ "artist": [], "album": [], "song": [] }) // only signs were typed: nothing is called that
+    } else {
+        matching(c, &q, &folders).await?
+    };
+    if version == 3 { ok(json!({ "searchResult3": body })) } else { ok(json!({ "searchResult2": body })) }
 }
 
-pub async fn search(c: &Ctx, version: u8) -> Result<Reply, ApiError> {
-    let q = c.p.get("query").unwrap_or("");
-    let page = |count: &str, offset: &str, def: i64| {
-        format!("LIMIT {} OFFSET {}", clamp(c.p.int(count), def, 500), c.p.int(offset).unwrap_or(0).max(0))
+fn page(c: &Ctx, kind: &str, default: i64) -> (usize, usize) {
+    let count = clamp(c.p.int(&format!("{kind}Count")), default, 500);
+    (count as usize, c.p.int(&format!("{kind}Offset")).unwrap_or(0).max(0) as usize)
+}
+
+/// The whole library, in name order.
+async fn everything(c: &Ctx, folders: &Folders) -> Result<Value, ApiError> {
+    let limits = |kind: &str| {
+        let (count, offset) = page(c, kind, 20);
+        format!("LIMIT {count} OFFSET {offset}")
     };
-    let folders = Folders::of(c)?;
-    let (ac, ab) = word_conditions(q, "ar.name");
-    let ab: Vec<&str> = ab.iter().map(String::as_str).collect();
     let artists = items::artists_where(
         c,
-        &format!("ar.album_count > 0 AND {ac} AND {}", folders.artists()),
-        &ab,
-        &format!("ORDER BY ar.sort_name, ar.id {}", page("artistCount", "artistOffset", 20)),
+        &format!("ar.album_count > 0 AND {}", folders.artists()),
+        &[],
+        &format!("ORDER BY ar.sort_name, ar.id {}", limits("artist")),
     )
     .await?;
-    let (lc, lb) = word_conditions(q, "al.name || ' ' || al.artist_name");
-    let lb: Vec<&str> = lb.iter().map(String::as_str).collect();
-    let albums =
-        items::albums_where(c, &format!("{lc} AND {}", folders.albums()), &lb, &format!("ORDER BY al.sort_name, al.id {}", page("albumCount", "albumOffset", 20))).await?;
-    let (sc, sb) = word_conditions(q, "t.title || ' ' || t.artist_name || ' ' || t.album_name");
-    let sb: Vec<&str> = sb.iter().map(String::as_str).collect();
+    let albums = items::albums_where(c, &folders.albums(), &[], &format!("ORDER BY al.sort_name, al.id {}", limits("album"))).await?;
     // the page's ids first (from the name-order index), then only those songs in full: apps that fetch the whole
     // library 500 at a time would otherwise sort every song for every page (1 s a page at 100,000 songs; now ~10 ms)
     let songs = items::tracks_where(
         c,
         &format!(
-            "t.id IN (SELECT t.id FROM track t WHERE t.missing_since IS NULL AND ({sc}) AND {} ORDER BY t.sort_title, t.id {})",
+            "t.id IN (SELECT t.id FROM track t WHERE t.missing_since IS NULL AND {} ORDER BY t.sort_title, t.id {})",
             folders.tracks(),
-            page("songCount", "songOffset", 20)
+            limits("song")
         ),
-        &sb,
+        &[],
         "ORDER BY t.sort_title, t.id",
     )
     .await?;
-    let body = json!({
+    Ok(json!({
         "artist": artists.iter().map(artist_json).collect::<Vec<_>>(),
         "album": albums.iter().map(album_json).collect::<Vec<_>>(),
         "song": songs.iter().map(song_json).collect::<Vec<_>>(),
-    });
-    if version == 3 { ok(json!({ "searchResult3": body })) } else { ok(json!({ "searchResult2": body })) }
+    }))
+}
+
+/// `(?,?,…)` for `n` values.
+fn marks(n: usize) -> String {
+    format!("({})", vec!["?"; n].join(","))
+}
+
+/// The rows with these ids, in the ids' order (`fetch`: the rows of up to 500 ids, in any order).
+async fn in_order<T, F>(ids: &[String], id_of: impl Fn(&T) -> &str, fetch: impl Fn(Vec<String>) -> F) -> Result<Vec<T>, ApiError>
+where
+    F: Future<Output = Result<Vec<T>, ApiError>>,
+{
+    let mut rows = std::collections::HashMap::new();
+    for chunk in ids.chunks(500) {
+        for r in fetch(chunk.to_vec()).await? {
+            rows.insert(id_of(&r).to_string(), r);
+        }
+    }
+    Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
+}
+
+pub(crate) async fn songs_in_order(c: &Ctx, ids: &[String]) -> Result<Vec<items::TrackRow>, ApiError> {
+    in_order(ids, |t: &items::TrackRow| &t.id, |chunk| async move {
+        let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        items::tracks_where(c, &format!("t.id IN {}", marks(ids.len())), &ids, "").await
+    })
+    .await
+}
+
+/// What matches `q`, best first.
+async fn matching(c: &Ctx, q: &crate::search::Query, folders: &Folders) -> Result<Value, ApiError> {
+    let (song_page, album_page, artist_page) = (page(c, "song", 20), page(c, "album", 20), page(c, "artist", 20));
+    // `lyrics:` asks for songs by their words: no albums or artists then
+    let by_lyrics = q.lyrics.is_some();
+    let want = crate::search::Want {
+        songs: song_page.0 > 0,
+        albums: album_page.0 > 0 && !by_lyrics,
+        artists: artist_page.0 > 0 && !by_lyrics,
+        libs: folders.ids(),
+    };
+    // what you play most comes first among songs that match as well as each other
+    let plays: std::collections::HashMap<String, i64> = if want.songs && q.has_names() {
+        sqlx::query_as("SELECT item_id, play_count FROM annotation WHERE user_id = ? AND item_kind = 'track' AND play_count > 0")
+            .bind(&c.user.id)
+            .fetch_all(&c.st.db)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    let names = crate::search::names(&c.st).await;
+    let (found, names) = {
+        let (q, want) = (q.clone(), want.clone());
+        tokio::task::spawn_blocking(move || (names.find(&q, &want, &plays), names)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    };
+    let cut = |list: &[u32], (count, offset): (usize, usize)| list.iter().skip(offset).take(count).copied().collect::<Vec<u32>>();
+
+    let lyrics_too = c.p.bool("lyrics").unwrap_or(true);
+    let lyric_songs = async |text: &str, count: usize, offset: usize| {
+        let hits = crate::search::lyric_hits(&c.st, text, folders.csv(), count, offset).await;
+        hits.into_iter().map(|h| h.track_id).collect::<Vec<String>>()
+    };
+    let song_ids = if let Some(text) = &q.lyrics {
+        if q.has_names() {
+            // the words in the lyrics, and the rest of what was typed in the names
+            let named: std::collections::HashSet<String> = names.song_ids(&found.songs).into_iter().collect();
+            let all = lyric_songs(text, 500, 0).await;
+            all.into_iter().filter(|id| named.contains(id)).skip(song_page.1).take(song_page.0).collect()
+        } else {
+            lyric_songs(text, song_page.0, song_page.1).await
+        }
+    } else if (found.songs.is_empty() || found.loose) && want.songs && lyrics_too && !q.terms.is_empty() {
+        // no song is called quite that: perhaps it's a line of one (after the songs whose names are near)
+        let mut ids = names.song_ids(&found.songs[..found.songs.len().min(song_page.0 + song_page.1)]);
+        for id in lyric_songs(&q.terms.join(" "), song_page.0 + song_page.1, 0).await {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.into_iter().skip(song_page.1).take(song_page.0).collect()
+    } else {
+        names.song_ids(&cut(&found.songs, song_page))
+    };
+    let songs = songs_in_order(c, &song_ids).await?;
+
+    // albums and artists: of the picked music folders only (looked at in the database, so the page is cut after)
+    let (album_ids, artist_ids) = if folders.all() {
+        (names.album_ids(&cut(&found.albums, album_page)), names.artist_ids(&cut(&found.artists, artist_page)))
+    } else {
+        let most = |list: &[u32]| list[..list.len().min(3000)].to_vec();
+        (names.album_ids(&most(&found.albums)), names.artist_ids(&most(&found.artists)))
+    };
+    let mut albums = in_order(&album_ids, |a: &items::AlbumRow| &a.id, |chunk| async move {
+        let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        items::albums_where(c, &format!("al.id IN {} AND {}", marks(ids.len()), folders.albums()), &ids, "").await
+    })
+    .await?;
+    let mut artists = in_order(&artist_ids, |a: &items::ArtistRow| &a.id, |chunk| async move {
+        let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
+        items::artists_where(c, &format!("ar.id IN {} AND ar.album_count > 0 AND {}", marks(ids.len()), folders.artists()), &ids, "").await
+    })
+    .await?;
+    if !folders.all() {
+        albums = albums.into_iter().skip(album_page.1).take(album_page.0).collect();
+        artists = artists.into_iter().skip(artist_page.1).take(artist_page.0).collect();
+    }
+    Ok(json!({
+        "artist": artists.iter().map(artist_json).collect::<Vec<_>>(),
+        "album": albums.iter().map(album_json).collect::<Vec<_>>(),
+        "song": songs.iter().map(song_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// `searchLyrics` (encore.search): the songs whose lyrics have the words, each with the line where.
+pub async fn search_lyrics(c: &Ctx) -> Result<Reply, ApiError> {
+    let text = c.p.get("query").unwrap_or("").trim().trim_matches('"').to_string();
+    let folders = Folders::of(c)?;
+    let count = clamp(c.p.int("count"), 20, 100) as usize;
+    let offset = c.p.int("offset").unwrap_or(0).max(0) as usize;
+    let hits = crate::search::lyric_hits(&c.st, &text, folders.csv(), count, offset).await;
+    let ids: Vec<String> = hits.iter().map(|h| h.track_id.clone()).collect();
+    let songs = songs_in_order(c, &ids).await?;
+    let matches: Vec<Value> = hits
+        .iter()
+        .filter_map(|h| songs.iter().find(|s| s.id == h.track_id).map(|s| json!({ "line": h.line, "song": song_json(s) })))
+        .collect();
+    ok(json!({ "lyricsSearch": { "match": matches } }))
 }
 
 pub async fn starred(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {

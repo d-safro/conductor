@@ -90,6 +90,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | Setting | Default | What it does |
 |---|---|---|
 | `lyrics_online` | true | Lyrics from LRCLIB for songs that have none (no .lrc, nothing in the tags). |
+| `lyrics_fetch_all` | true | Songs can be found by their words (search). The lyrics in your files and the ones already looked up are always searched; with this (and `lyrics_online`), the lyrics of every other song are looked up too, one every few seconds in the background, the most played first, so the whole library can be searched by lyrics. |
 | `lrclib_url` | "https://lrclib.net" | Lyrics from LRCLIB for songs that have none (no .lrc, nothing in the tags). |
 | `covers_fetch` | true | Save a cover.jpg (from iTunes, then Deezer) into album folders that have no picture. Environment: `CONDUCTOR_COVERS`. |
 | `itunes_url` | "https://itunes.apple.com" | Save a cover.jpg (from iTunes, then Deezer) into album folders that have no picture. |

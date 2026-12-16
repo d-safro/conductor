@@ -397,6 +397,121 @@ async fn subsonic_end_to_end() {
 }
 
 #[tokio::test]
+async fn search_forgives_typos_and_finds_songs_by_their_lyrics() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    tone_genre(&s.music.join("Beyoncé/Lemonade/01 Formation.flac"), "Formation", "Beyoncé", "Lemonade", 1, 1, "Pop");
+    tone_genre(&s.music.join("ACDC/Back in Black/01 Hells Bells.flac"), "Hells Bells", "AC/DC", "Back in Black", 1, 1, "Hard Rock");
+    tone_genre(&s.music.join("ACDC/Back in Black/02 Back in Black.flac"), "Back in Black", "AC/DC", "Back in Black", 2, 1, "Hard Rock");
+    tone_tags(
+        &s.music.join("Queen/Opera/01 Bohemian Rhapsody.flac"),
+        1,
+        &[("title", "Bohemian Rhapsody"), ("artist", "Queen"), ("album", "A Night at the Opera"), ("date", "1975"), ("genre", "Rock"),
+          ("lyrics", "Is this the real life?\nIs this just fantasy?\nCaught in a landslide\nNo escape from reality")],
+    );
+    std::fs::write(
+        s.music.join("ACDC/Back in Black/01 Hells Bells.lrc"),
+        "[00:01.00]I'm a rolling thunder, a pouring rain\n[00:04.00]I'm comin' on like a hurricane\n[00:07.00]in formation\n",
+    )
+    .unwrap();
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    assert_eq!(conductor::search::index_lyrics(&s.st).await.unwrap(), 7, "every song read once (two have lyrics, One's from the start)");
+    assert_eq!(conductor::search::index_lyrics(&s.st).await.unwrap(), 0, "and not again");
+
+    let find = async |q: &str| s.ok("search3", &[("query", q)]).await["searchResult3"].clone();
+    let names = |v: &Value, kind: &str, field: &str| -> Vec<String> {
+        v[kind].as_array().map(|a| a.iter().map(|x| x[field].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    };
+    // accents, signs and spaces
+    assert_eq!(names(&find("beyonce").await, "artist", "name"), ["Beyoncé"]);
+    assert_eq!(names(&find("BEYONCÉ formation").await, "song", "title"), ["Formation"]);
+    assert_eq!(names(&find("acdc").await, "artist", "name"), ["AC/DC"]);
+    assert_eq!(names(&find("ac dc").await, "artist", "name"), ["AC/DC"]);
+    // misspelt
+    assert_eq!(names(&find("the bata band").await, "artist", "name"), ["The Beta Band"]);
+    assert_eq!(names(&find("bohemain rapsody").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert_eq!(names(&find("frist album").await, "album", "name"), ["First Album"]);
+    assert_eq!(names(&find("hels bels").await, "song", "title"), ["Hells Bells"]);
+    // still being typed, and a word too many
+    assert_eq!(names(&find("bohem").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert_eq!(names(&find("bohemian rhapsody by queen").await, "song", "title"), ["Bohemian Rhapsody"]);
+    // the best first: the song called that before the others of the album called that
+    assert_eq!(names(&find("back in black").await, "song", "title"), ["Back in Black", "Hells Bells"]);
+    // what you play most first among equals
+    let two = find("two").await["song"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(names(&find("alpha").await, "song", "title"), ["One", "Two"]);
+    s.ok("scrobble", &[("id", &two)]).await;
+    assert_eq!(names(&find("alpha").await, "song", "title"), ["Two", "One"]);
+    // pages
+    let r = s.ok("search3", &[("query", "alpha"), ("songCount", "1"), ("songOffset", "1")]).await;
+    assert_eq!(names(&r["searchResult3"], "song", "title"), ["One"]);
+    // filters
+    assert_eq!(names(&find("artist:queen").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert_eq!(names(&find("genre:\"hard rock\"").await, "song", "title"), ["Back in Black", "Hells Bells"]);
+    assert_eq!(names(&find("year:1970-1979").await, "album", "name"), ["A Night at the Opera"]);
+    assert_eq!(names(&find("year:70s").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert_eq!(names(&find("black artist:acdc title:hells").await, "song", "title"), ["Hells Bells"]);
+    assert!(names(&find("artist:queen year:2021").await, "song", "title").is_empty());
+    // only one music folder still works (and a folder that isn't there is an error, as before)
+    let r = s.ok("search3", &[("query", "beyonce"), ("musicFolderId", "1")]).await;
+    assert_eq!(names(&r["searchResult3"], "artist", "name"), ["Beyoncé"]);
+    assert_eq!(names(&r["searchResult3"], "album", "name"), ["Lemonade"]);
+    assert_eq!(s.call("search3", &[("query", "beyonce"), ("musicFolderId", "99")]).await["error"]["code"], 70);
+    // nothing like it: nothing
+    let r = find("xylophone quartet").await;
+    assert!(names(&r, "song", "title").is_empty() && names(&r, "album", "name").is_empty() && names(&r, "artist", "name").is_empty());
+
+    // by lyrics: the line where, from the file's tags and from a .lrc; misspelt, half remembered, still being typed
+    let lyric = async |q: &str| {
+        let r = s.ok("searchLyrics", &[("query", q)]).await;
+        r["lyricsSearch"]["match"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["song"]["title"].as_str().unwrap().to_string(), m["line"].as_str().unwrap().to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lyric("caught in a landslide").await, [("Bohemian Rhapsody".to_string(), "Caught in a landslide".to_string())]);
+    assert_eq!(lyric("real life is this just fantasy").await[0].1, "Is this the real life? / Is this just fantasy?");
+    assert_eq!(lyric("im coming on like a huricane").await[0].1, "I'm comin' on like a hurricane");
+    assert_eq!(lyric("rolling thunder pour").await[0].0, "Hells Bells");
+    assert_eq!(lyric("no escape from the reality").await[0].0, "Bohemian Rhapsody", "a word too many");
+    assert_eq!(lyric("helo wrld").await, [("One".to_string(), "hello / world".to_string())]);
+    assert!(lyric("nothing sings this").await.is_empty());
+    assert!(lyric("").await.is_empty());
+    // any app finds a song by a line of it: search3 gives the songs when no name matches
+    assert_eq!(names(&find("caught in a landslide").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert_eq!(names(&find("lyrics:hurricane").await, "song", "title"), ["Hells Bells"]);
+    assert_eq!(names(&find("lyrics:\"real life\" artist:queen").await, "song", "title"), ["Bohemian Rhapsody"]);
+    assert!(names(&find("lyrics:\"real life\" artist:alpha").await, "song", "title").is_empty());
+    let r = s.ok("search3", &[("query", "caught in a landslide"), ("lyrics", "false")]).await;
+    assert!(names(&r["searchResult3"], "song", "title").is_empty(), "Encore asks for the lyrics matches itself");
+    // a name match isn't crowded out by lyrics
+    assert_eq!(names(&find("formation").await, "song", "title"), ["Formation"]);
+    // a word that's only near a name: the near name, then the song that sings it
+    assert_eq!(names(&find("hello").await, "song", "title"), ["Hells Bells", "One"]);
+    assert_eq!(lyric("formation").await[0].0, "Hells Bells");
+
+    // lyrics that change are read again; a song that's gone isn't found
+    std::fs::write(s.music.join("Alpha/First Album/01 One.lrc"), "[00:00.50]goodbye\n").unwrap();
+    let now = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(s.music.join("Alpha/First Album/01 One.flac")).unwrap().set_modified(now).unwrap();
+    std::fs::remove_file(s.music.join("Queen/Opera/01 Bohemian Rhapsody.flac")).unwrap();
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    conductor::search::index_lyrics(&s.st).await.unwrap();
+    assert_eq!(lyric("goodbye").await.len(), 1);
+    assert!(lyric("hello world").await.is_empty());
+    assert!(lyric("caught in a landslide").await.is_empty());
+    assert!(names(&find("bohemian").await, "song", "title").is_empty(), "the names are read again after a scan");
+
+    // the guest pages' search (Jam, shared playlists) forgives the same way
+    let songs = conductor::jam::find_songs(&s.st, "beyonse formation", 5).await;
+    assert_eq!(songs[0]["title"], "Formation");
+}
+
+#[tokio::test]
 async fn a_song_ffmpeg_cant_read_is_an_error_not_silence() {
     if !have_ffmpeg() {
         return;
@@ -1566,6 +1681,16 @@ async fn lyrics_and_covers_online() {
         );
     }
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // lyrics looked up online are searched at once
+    let r = s.ok("searchLyrics", &[("query", "second line")]).await;
+    assert_eq!(r["lyricsSearch"]["match"][0]["song"]["id"], two.as_str());
+    assert_eq!(r["lyricsSearch"]["match"][0]["line"], "second line");
+    // the songs nobody opened are looked up in the background (lyrics_fetch_all): only those never asked about and
+    // without lyrics of their own (Gamma Song; not One, which has a .lrc, nor Two and Three, asked above)
+    assert_eq!(conductor::search::fetch_missing(&s.st, 10, std::time::Duration::ZERO).await.unwrap(), (1, 1));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(conductor::search::fetch_missing(&s.st, 10, std::time::Duration::ZERO).await.unwrap(), (0, 0));
 
     // a cover for the album folder that has none; Artist/Album folders (one level less) are left alone
     let saved = conductor::online::covers_once(&s.st).await.unwrap();
@@ -3787,6 +3912,7 @@ async fn web_player() {
         "ping",
         "scrobble",
         "search3",
+        "searchLyrics",
         "star",
         "stream",
         "unstar",
@@ -3833,6 +3959,13 @@ async fn web_player() {
     assert_eq!(found["searchResult3"]["song"][0]["title"], "Two");
     let found = s.ok("search3", &[("query", "alpha")]).await;
     assert_eq!(found["searchResult3"]["artist"][0]["name"], "Alpha");
+    // the search page also shows the songs that have the words in their lyrics, with the line
+    conductor::search::index_lyrics(&s.st).await.unwrap();
+    let sung = s.ok("searchLyrics", &[("query", "hello world"), ("count", "10")]).await;
+    assert_eq!(sung["lyricsSearch"]["match"][0]["song"]["title"], "One");
+    assert_eq!(sung["lyricsSearch"]["match"][0]["line"], "hello / world");
+    let named = s.ok("search3", &[("query", "hello world"), ("lyrics", "false")]).await;
+    assert!(named["searchResult3"]["song"].as_array().unwrap().is_empty());
     assert_eq!(found["searchResult3"]["album"][0]["name"], "First Album");
 
     // heart, starred songs, scrobble
@@ -5521,10 +5654,12 @@ async fn search_ignores_case_in_any_alphabet() {
     // the guest pages (Jam, Chorus) search the same way
     let found = conductor::jam::find_songs(&s.st, "кино звезда", 10).await;
     assert_eq!(found.len(), 1, "{found:?}");
-    // A-Z as before, and a backslash or % is just a character
+    // A-Z as before; signs count for nothing (a backslash, a %), and signs alone find nothing (not everything)
     assert_eq!(titles(&s.ok("search3", &[("query", "alpha ONE")]).await), ["One"]);
-    assert!(titles(&s.ok("search3", &[("query", "on\\")]).await).is_empty());
+    assert_eq!(titles(&s.ok("search3", &[("query", "on\\")]).await), ["One", "Three"], "\"on\": One, and Three's album Second");
     assert!(titles(&s.ok("search3", &[("query", "%")]).await).is_empty());
+    assert!(titles(&s.ok("search3", &[("query", "_ \\ ' --")]).await).is_empty());
+    assert_eq!(titles(&s.ok("search3", &[("query", "  ")]).await).len(), 5, "nothing typed still lists everything");
 }
 
 #[tokio::test]

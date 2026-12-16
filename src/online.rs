@@ -54,6 +54,8 @@ pub async fn lyrics(st: &AppState, track_id: &str, title: &str, artist: &str, al
         .bind(now())
         .execute(&st.db)
         .await;
+    // (found by its words from now on)
+    crate::search::note_online(st, track_id).await;
     body
 }
 

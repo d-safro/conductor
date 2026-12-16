@@ -134,7 +134,7 @@
   <header>
     <div class="top">
       <a class="brand" href="#/">Recital</a>
-      <input type="search" id="q" aria-label="Search songs, albums, artists" placeholder="Search songs, albums, artists" autocomplete="off">
+      <input type="search" id="q" aria-label="Search songs, albums, artists, lyrics" placeholder="Search songs, albums, artists, lyrics" autocomplete="off">
       <button id="out" type="button" title="Sign out">Sign out</button>
     </div>
     <nav id="nav">
@@ -267,9 +267,10 @@ const songRows = (list, num, v) => {
   if (v) v.list = list;
   if (!list.length) return '<p class="empty">No songs</p>';
   const cur = Q[I] && Q[I].id;
-  return list.map((s, i) => `<div class="row song${s.id === cur ? ' on' : ''}" data-act="play" data-i="${i}" data-id="${esc(s.id)}">
+  // (a song found by its lyrics shows the line; the first of those gets a heading)
+  return list.map((s, i) => `${s.lyricLine && !(list[i - 1] || {}).lyricLine ? '<h2>In the lyrics</h2>' : ''}<div class="row song${s.id === cur ? ' on' : ''}" data-act="play" data-i="${i}" data-id="${esc(s.id)}">
     ${num ? `<span class="n">${esc(s.track || '')}</span>` : img(s.coverArt, 80)}
-    <div class="grow"><div class="t">${esc(s.title)}</div><div class="a">${esc(s.artist)}${num ? '' : ' · ' + esc(s.album)}</div></div>
+    <div class="grow"><div class="t">${esc(s.title)}</div><div class="a">${s.lyricLine ? '“' + esc(s.lyricLine) + '” · ' : ''}${esc(s.artist)}${num || s.lyricLine ? '' : ' · ' + esc(s.album)}</div></div>
     <span class="d">${fmt(s.duration)}</span>
     <button class="icon" data-act="next" data-i="${i}" title="Play next">${icon('next-up')}</button>
     <button class="icon" data-act="add" data-i="${i}" title="Add to queue">${icon('add')}</button></div>`).join('');
@@ -317,10 +318,16 @@ const VIEWS = {
     return '<h1>Starred songs</h1>' + (songs.length ? listTools() : '') + songRows(songs, false, v);
   },
   async search(q, v) {
-    const r = (await api('search3', { query: q, artistCount: 12, albumCount: 18, songCount: 50 })).searchResult3;
-    const ar = r.artist || [], al = r.album || [], so = r.song || [];
+    // names (misspellings forgiven by the server) and, beside them, the songs that have the words in their lyrics
+    const [res, lyr] = await Promise.all([
+      api('search3', { query: q, artistCount: 12, albumCount: 18, songCount: 50, lyrics: false }),
+      api('searchLyrics', { query: q, count: 10 }).catch(() => null)]);
+    const r = res.searchResult3;
+    const ar = r.artist || [], al = r.album || [], named = r.song || [];
+    const sung = ((lyr && lyr.lyricsSearch && lyr.lyricsSearch.match) || []).filter(m => !named.some(s => s.id === m.song.id)).map(m => ({ ...m.song, lyricLine: m.line }));
+    const so = named.concat(sung);
     if (!ar.length && !al.length && !so.length) return `<p class="empty">Nothing found for “${esc(q)}”</p>`;
-    return (ar.length ? '<h2>Artists</h2>' + ar.map(artistRow).join('') : '') + (al.length ? '<h2>Albums</h2>' + grid(al) : '') + (so.length ? '<h2>Songs</h2>' + songRows(so, false, v) : '');
+    return (ar.length ? '<h2>Artists</h2>' + ar.map(artistRow).join('') : '') + (al.length ? '<h2>Albums</h2>' + grid(al) : '') + (so.length ? (named.length ? '<h2>Songs</h2>' : '') + songRows(so, false, v) : '');
   },
   queue() {
     const tools = `<div class="tools"><button data-act="qclear">${icon('x')}Clear</button>

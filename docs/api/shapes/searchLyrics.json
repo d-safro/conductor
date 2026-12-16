@@ -1,0 +1,173 @@
+{
+  "lyricsSearch": [
+    "object"
+  ],
+  "lyricsSearch.match": [
+    "array"
+  ],
+  "lyricsSearch.match[]": [
+    "object"
+  ],
+  "lyricsSearch.match[].line": [
+    "string"
+  ],
+  "lyricsSearch.match[].song": [
+    "object"
+  ],
+  "lyricsSearch.match[].song.album": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.albumArtists": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.albumArtists[]": [
+    "object"
+  ],
+  "lyricsSearch.match[].song.albumArtists[].id": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.albumArtists[].name": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.albumId": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.artist": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.artistId": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.artists": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.artists[]": [
+    "object"
+  ],
+  "lyricsSearch.match[].song.artists[].id": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.artists[].name": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.bitDepth": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.bitRate": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.bpm": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.channelCount": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.comment": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.contentType": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.contributors": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.coverArt": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.created": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.displayAlbumArtist": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.displayArtist": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.displayComposer": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.duration": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.explicitStatus": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.genre": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.genres": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.genres[]": [
+    "object"
+  ],
+  "lyricsSearch.match[].song.genres[].name": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.id": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.isDir": [
+    "boolean"
+  ],
+  "lyricsSearch.match[].song.isVideo": [
+    "boolean"
+  ],
+  "lyricsSearch.match[].song.isrc": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.isrc[]": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.mediaType": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.moods": [
+    "array"
+  ],
+  "lyricsSearch.match[].song.musicBrainzId": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.parent": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.path": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.playCount": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.replayGain": [
+    "object"
+  ],
+  "lyricsSearch.match[].song.replayGain.trackGain": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.samplingRate": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.size": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.sortName": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.suffix": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.title": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.track": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.type": [
+    "string"
+  ],
+  "lyricsSearch.match[].song.userRating": [
+    "number"
+  ],
+  "lyricsSearch.match[].song.year": [
+    "number"
+  ]
+}
