@@ -101,6 +101,9 @@
   "randomSongs.song[].id": [
     "string"
   ],
+  "randomSongs.song[].inLibrary": [
+    "boolean"
+  ],
   "randomSongs.song[].isDir": [
     "boolean"
   ],

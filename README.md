@@ -41,11 +41,15 @@
 - **Converts as apps ask** (any format, any bitrate) with ffmpeg, keeping the result for the next time and never
   letting conversions swamp the computer.
 - **Brings your history with you** (**Transpose**): Spotify, Apple Music / iTunes, YouTube Music, Last.fm, ListenBrainz and playlist files, matched to your library and undoable.
+  Or paste a playlist's or album's link from Spotify, Apple Music, Deezer or TIDAL: it becomes a playlist here, the songs you don't have are fetched, and the same link updates it later.
 - **Optional AI, all local:** lyrics translation (**Libretto**), a DJ between songs (**Interlude**), song ID (**Pitch**).
 - **Easy to set up:** **Prelude** asks a few questions and tests each answer. It can set up everything around Conductor for
   you, in one Docker folder started together: the downloader (inside a VPN with a kill switch, if you like), Lidarr,
   AudioMuse-AI, Pitch, Metronome, and, only if you choose AI, Ollama and Interlude's voice.
 - **Safe to run for years:** a backup every day (database, its key and your settings, in one zip) and `conductor restore` to bring one back.
+- **A library for each person, one set of files:** everyone signs in with their own account and has their own
+  hearts, playlists, plays and mixes. An account can also have its own library: only the songs that person added,
+  out of everything on the server. Nothing is copied.
 - **Share and manage:** share links anyone can play without an account; users managed from any Subsonic app or
   **Podium**, which also changes every setting.
 

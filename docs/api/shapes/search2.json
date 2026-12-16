@@ -263,6 +263,9 @@
   "searchResult2.song[].id": [
     "string"
   ],
+  "searchResult2.song[].inLibrary": [
+    "boolean"
+  ],
   "searchResult2.song[].isDir": [
     "boolean"
   ],

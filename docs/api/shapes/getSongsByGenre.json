@@ -101,6 +101,9 @@
   "songsByGenre.song[].id": [
     "string"
   ],
+  "songsByGenre.song[].inLibrary": [
+    "boolean"
+  ],
   "songsByGenre.song[].isDir": [
     "boolean"
   ],

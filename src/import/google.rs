@@ -116,7 +116,7 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
         if lower.starts_with("liked music") {
             out.liked.extend(songs.into_iter().map(|s| (s, None)));
         } else {
-            out.playlists.push(Playlist { name, description: String::new(), songs });
+            out.playlists.push(Playlist { name, description: String::new(), songs, source: None });
         }
     }
     if untitled > 0 {

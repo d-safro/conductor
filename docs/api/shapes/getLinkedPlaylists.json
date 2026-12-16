@@ -1,0 +1,80 @@
+{
+  "linkedPlaylists": [
+    "object"
+  ],
+  "linkedPlaylists.canAsk": [
+    "boolean"
+  ],
+  "linkedPlaylists.playlist": [
+    "array"
+  ],
+  "linkedPlaylists.playlist[]": [
+    "object"
+  ],
+  "linkedPlaylists.playlist[].askMissing": [
+    "boolean"
+  ],
+  "linkedPlaylists.playlist[].error": [
+    "null"
+  ],
+  "linkedPlaylists.playlist[].have": [
+    "number"
+  ],
+  "linkedPlaylists.playlist[].keepSynced": [
+    "boolean"
+  ],
+  "linkedPlaylists.playlist[].name": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].notFound": [
+    "number"
+  ],
+  "linkedPlaylists.playlist[].playlistId": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].service": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].serviceName": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].songs": [
+    "number"
+  ],
+  "linkedPlaylists.playlist[].synced": [
+    "number"
+  ],
+  "linkedPlaylists.playlist[].syncing": [
+    "boolean"
+  ],
+  "linkedPlaylists.playlist[].title": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].url": [
+    "string"
+  ],
+  "linkedPlaylists.playlist[].waiting": [
+    "number"
+  ],
+  "linkedPlaylists.service": [
+    "array"
+  ],
+  "linkedPlaylists.service[]": [
+    "object"
+  ],
+  "linkedPlaylists.service[].id": [
+    "string"
+  ],
+  "linkedPlaylists.service[].name": [
+    "string"
+  ],
+  "linkedPlaylists.service[].note": [
+    "string"
+  ],
+  "linkedPlaylists.service[].ready": [
+    "boolean"
+  ],
+  "linkedPlaylists.syncHours": [
+    "number"
+  ]
+}

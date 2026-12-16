@@ -290,14 +290,14 @@ async fn search(
     h: HeaderMap,
     Query(q): Query<SearchQ>,
 ) -> Response {
-    if live(&st.db, &token).await.is_none() {
+    let Some((_, owner)) = live(&st.db, &token).await else {
         return ended();
-    }
+    };
     if limited(&token, &crate::jam::client_ip(&h, peer), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
-    let songs = if text.chars().count() >= 2 { crate::jam::find_songs(&st, &text, 25).await } else { vec![] };
+    let songs = if text.chars().count() >= 2 { crate::jam::find_songs(&st, &owner, &text, 25).await } else { vec![] };
     show_covers(&token, songs.iter().filter_map(|s| s["cover"].as_str()));
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "songs": songs }))).into_response()
 }

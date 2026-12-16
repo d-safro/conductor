@@ -2,7 +2,8 @@
 //! opened by this version the way it starts (an old maestro.db renamed, the migrations run) and must answer as the
 //! old release did: the same songs and ids, playlists in order (the smart one too), stars, ratings, plays, the play
 //! queue, radio stations, bookmarks and both users' passwords. The music drive isn't there (its folders were
-//! temporary), which an upgrade must also survive: nothing is marked missing.
+//! temporary), which an upgrade must also survive: nothing is marked missing. And what came later leaves them as
+//! they were: with personal libraries (1.10), every account that was there still has the whole library.
 
 use std::{path::Path, sync::Arc};
 
@@ -143,6 +144,79 @@ async fn check(fixture: &Path) {
     let out = o._dir.path().join("b.zip");
     conductor::backup::make(&o.st.cfg, &o.st.db, &out).await.unwrap();
     assert_eq!(o.ok("getUsers", &[]).await["users"]["user"].as_array().unwrap().len(), 2, "{from}: users");
+
+    personal_libraries(&o, &want).await;
+}
+
+/// Personal libraries (1.10) change nothing for the accounts that were there: each still shares the server's
+/// library, with every song, album, heart and playlist it had, whatever anyone with their own library does.
+async fn personal_libraries(o: &Old, want: &[(String, String)]) {
+    let e = &o.expected;
+    let from = e["made_by"].as_str().unwrap();
+    let everything = async |user: &str, pass: &str, when: &str| {
+        let lib = o.call_as(user, pass, "getLibrary", &[]).await["library"].clone();
+        assert_eq!(lib["own"], false, "{from}, {user} {when}: shares the library");
+        assert_eq!(lib["songCount"], want.len(), "{from}, {user} {when}: {lib}");
+        assert_eq!(lib["serverSongCount"], want.len(), "{from}, {user} {when}: {lib}");
+        let r = o.call_as(user, pass, "search3", &[("query", ""), ("songCount", "50"), ("albumCount", "50"), ("artistCount", "50")]).await;
+        let found = r["searchResult3"]["song"].as_array().unwrap();
+        let mut songs: Vec<(String, String)> =
+            found.iter().map(|s| (s["title"].as_str().unwrap().to_string(), s["id"].as_str().unwrap().to_string())).collect();
+        songs.sort();
+        assert_eq!(songs, want, "{from}, {user} {when}: songs and ids");
+        for kind in ["song", "album", "artist"] {
+            let list = r["searchResult3"][kind].as_array().unwrap();
+            assert!(!list.is_empty() && list.iter().all(|x| x.get("inLibrary").is_none()), "{from}, {user} {when}: every {kind} is in the library: {list:?}");
+        }
+        let albums = o.call_as(user, pass, "getAlbumList2", &[("type", "alphabeticalByName"), ("size", "50")]).await["albumList2"]["album"].clone();
+        let in_albums: i64 = albums.as_array().unwrap().iter().map(|a| a["songCount"].as_i64().unwrap()).sum();
+        assert_eq!(in_albums as usize, want.len(), "{from}, {user} {when}: albums hold every song: {albums}");
+        for a in albums.as_array().unwrap() {
+            let al = o.call_as(user, pass, "getAlbum", &[("id", a["id"].as_str().unwrap())]).await;
+            assert_eq!(al["album"]["song"].as_array().unwrap().len() as i64, a["songCount"].as_i64().unwrap(), "{from}, {user} {when}: {al}");
+        }
+    };
+    let hearts_and_playlists = async |when: &str| {
+        let st = o.ok("getStarred2", &[]).await;
+        assert_eq!(ids(&st["starred2"]["song"]), strings(&e["starred_songs"]), "{from} {when}: starred songs");
+        assert_eq!(ids(&st["starred2"]["album"]), strings(&e["starred_albums"]), "{from} {when}: starred albums");
+        let pls = o.ok("getPlaylists", &[]).await["playlists"]["playlist"].clone();
+        for (name, p) in e["playlists"].as_object().unwrap() {
+            let id = pls.as_array().unwrap().iter().find(|x| x["name"] == name.as_str()).unwrap()["id"].as_str().unwrap().to_string();
+            let got = o.ok("getPlaylist", &[("id", &id)]).await;
+            assert_eq!(ids(&got["playlist"]["entry"]), strings(&p["songs"]), "{from} {when}: playlist {name}'s songs");
+        }
+    };
+    for u in o.ok("getUsers", &[]).await["users"]["user"].as_array().unwrap() {
+        assert_eq!(u["ownLibrary"], false, "{from}: {u}");
+    }
+    everything(USER, PASS, "after the upgrade").await;
+    everything("second", "second pass", "after the upgrade").await;
+
+    // someone new, with their own library: empty to begin with; what they add is theirs alone
+    o.ok("createUser", &[("username", "newcomer"), ("password", "newcomer pass"), ("ownLibrary", "true")]).await;
+    let new = async |m: &str, p: &[(&str, &str)]| {
+        let r = o.call_as("newcomer", "newcomer pass", m, p).await;
+        assert_eq!(r["status"], "ok", "{from}, {m} as the newcomer: {r}");
+        r
+    };
+    assert_eq!(new("getLibrary", &[]).await["library"]["songCount"], 0, "{from}");
+    let three = e["songs"]["Three"].as_str().unwrap();
+    new("star", &[("id", three)]).await;
+    new("createPlaylist", &[("name", "Theirs"), ("songId", e["songs"]["Two"].as_str().unwrap())]).await;
+    assert_eq!(new("getLibrary", &[]).await["library"]["songCount"], 2, "{from}");
+    new("removeFromLibrary", &[("id", three)]).await;
+    everything(USER, PASS, "with a newcomer").await;
+    everything("second", "second pass", "with a newcomer").await;
+    hearts_and_playlists("with a newcomer").await;
+
+    // and the admin's own account given its own library keeps all of it, and gets the shared one back as it was
+    let r = o.ok("setLibrary", &[("own", "true")]).await;
+    assert_eq!((r["library"]["own"].as_bool(), r["library"]["songCount"].as_u64()), (Some(true), Some(want.len() as u64)), "{from}: {r}");
+    hearts_and_playlists("with its own library").await;
+    o.ok("setLibrary", &[("own", "false")]).await;
+    everything(USER, PASS, "sharing again").await;
+    hearts_and_playlists("sharing again").await;
 }
 
 #[tokio::test]
@@ -157,6 +231,7 @@ async fn every_older_release_upgrades() {
         }
     }
     assert!(n >= 2, "fixtures in {}", root.display());
+    assert!(root.join("v1.9.0").is_dir(), "the last release before personal libraries is one of them");
 }
 
 #[tokio::test]

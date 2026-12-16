@@ -568,6 +568,20 @@ pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
             .fetch_all(&st.db)
             .await?;
     for (user, star, album, pid) in wants {
+        // whoever asked has it in their library (its heart or playlist follows); a song one of their mixes found
+        // is only in the mix, and a song asked into someone else's playlist is in that one's library
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_id FROM playlist WHERE id = ? AND id NOT IN (SELECT playlist_id FROM mix_playlist)",
+        )
+        .bind(&pid)
+        .fetch_optional(&st.db)
+        .await?;
+        if star || album || pid.is_empty() || owner.as_deref() == Some(user.as_str()) {
+            crate::shelf::add_and_tell(st, &user, &[local.to_string()]).await?;
+        }
+        if let Some(owner) = owner.filter(|o| *o != user) {
+            crate::shelf::add_and_tell(st, &owner, &[local.to_string()]).await?;
+        }
         if album {
             // you hearted its album: the heart goes on the album the song landed on, not on the song
             let al: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(local).fetch_optional(&st.db).await?;
@@ -604,6 +618,10 @@ pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
             .execute(&st.db)
             .await?;
             if added.rows_affected() > 0 {
+                // a playlist read from a link: to its place there, not the end
+                if let Err(e) = crate::import::apply::place_arrived(st, &pid, key, local).await {
+                    tracing::warn!(playlist = %pid, "an arrived song wasn't put in its place: {e:#}");
+                }
                 sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&st.db).await?;
                 // the playlist's owner hears (a friend's song in a shared playlist is still the owner's playlist)
                 let owner: Option<String> =
@@ -661,6 +679,8 @@ async fn adopt(st: &AppState) -> Result<()> {
                 .await?;
         if let Some(id) = local {
             sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(&key).execute(&st.db).await?;
+            // fetched only for accounts with their own library: it's theirs, not the shared library's
+            crate::shelf::arrived(st, &key, &id).await?;
             apply_wants(st, &key, &id).await?;
         } else if now() - at.unwrap_or(0) > 3600 {
             give_up(st, &key, "the scan doesn't see its file").await?;

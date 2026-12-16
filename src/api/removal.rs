@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 
-use super::{ApiError, Ctx, Reply, ok};
+use super::{ApiError, AppState, Ctx, Reply, ok};
 use crate::{catalog::text::same_artist, db::now, library, live::Audience};
 
 fn admins_only(c: &Ctx) -> Result<(), ApiError> {
@@ -19,10 +19,10 @@ fn admins_only(c: &Ctx) -> Result<(), ApiError> {
 type Track = (String, String, String, String, i64, String, i64, i64);
 const COLS: &str = "id, title, artist_name, album_name, library_id, rel_path, size, duration_ms";
 
-async fn track(c: &Ctx, id: &str) -> Result<Option<Track>, ApiError> {
+async fn track(st: &AppState, id: &str) -> Result<Option<Track>, ApiError> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {COLS} FROM track WHERE id = ? AND missing_since IS NULL")))
         .bind(id)
-        .fetch_optional(&c.st.db)
+        .fetch_optional(&st.db)
         .await?)
 }
 
@@ -46,7 +46,7 @@ pub async fn get_song_removal(c: &Ctx) -> Result<Reply, ApiError> {
     let mut seen = HashSet::new();
     let mut out = vec![];
     for id in ids {
-        let Some(t) = track(c, id).await? else { return Err(ApiError::not_found("Song")) };
+        let Some(t) = track(&c.st, id).await? else { return Err(ApiError::not_found("Song")) };
         let near: Vec<Track> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {COLS} FROM track WHERE missing_since IS NULL AND duration_ms BETWEEN ? AND ? ORDER BY id = ? DESC, library_id, rel_path"
         )))
@@ -71,9 +71,6 @@ pub async fn remove_songs(c: &Ctx) -> Result<Reply, ApiError> {
     if c.p.get("confirm") != Some("permanently") {
         return Err(ApiError::new(10, "Removing songs deletes their files: send confirm=permanently"));
     }
-    if c.st.cfg.read_only {
-        return Err(ApiError::new(0, "The server is read-only: nothing is deleted"));
-    }
     let mut ids: Vec<String> = vec![];
     for id in c.p.all("id") {
         if !ids.iter().any(|x| x == id) {
@@ -83,15 +80,25 @@ pub async fn remove_songs(c: &Ctx) -> Result<Reply, ApiError> {
     if ids.is_empty() {
         return Err(ApiError::new(10, "Missing parameter: id"));
     }
+    let (removed, failed) = remove_for_good(&c.st, &c.user.name, &ids).await?;
+    ok(json!({ "songsRemoved": { "removed": removed, "failed": failed } }))
+}
+
+/// Delete these songs' files and forget them (see the module's notes): the ones removed, and the ones that couldn't be.
+/// None is deleted unless every file can be reached.
+pub async fn remove_for_good(st: &AppState, by: &str, ids: &[String]) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    if st.cfg.read_only {
+        return Err(ApiError::new(0, "The server is read-only: nothing is deleted"));
+    }
     // every file first: none is deleted unless all of them can be
     let mut files = vec![];
-    for id in &ids {
-        let Some(t) = track(c, id).await? else { return Err(ApiError::not_found("Song")) };
-        let lib = c.st.libs.iter().find(|(lid, _)| *lid == t.4).map(|(_, l)| l.clone());
+    for id in ids {
+        let Some(t) = track(st, id).await? else { return Err(ApiError::not_found("Song")) };
+        let lib = st.libs.iter().find(|(lid, _)| *lid == t.4).map(|(_, l)| l.clone());
         let Some(lib) = lib.filter(library::is_online) else {
             return Err(ApiError::new(0, format!("The music drive with \"{}\" isn't connected", t.1)));
         };
-        let path = library::track_path(&c.st.libs, t.4, &t.5).ok_or_else(|| ApiError::not_found("Song"))?;
+        let path = library::track_path(&st.libs, t.4, &t.5).ok_or_else(|| ApiError::not_found("Song"))?;
         if !path.starts_with(&lib.path) {
             return Err(ApiError::not_found("Song"));
         }
@@ -111,27 +118,27 @@ pub async fn remove_songs(c: &Ctx) -> Result<Reply, ApiError> {
         if let Some(dir) = path.parent() {
             let _ = tokio::fs::remove_dir(dir).await; // only when nothing else is in it
         }
-        tracing::info!(song = %format!("{} - {}", t.2, t.1), file = %t.5, by = %c.user.name, "removed for good");
+        tracing::info!(song = %format!("{} - {}", t.2, t.1), file = %t.5, by = %by, "removed for good");
         removed.push(t.0.clone());
     }
-    let changed = forget(c, &removed).await?;
+    let changed = forget(st, &removed).await?;
     for (owner, pid) in changed {
-        c.st.live.playlist_changed(&owner, &pid, false);
+        st.live.playlist_changed(&owner, &pid, false);
     }
     if !removed.is_empty() {
-        library::refresh_counts(&c.st.db).await?;
-        c.st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        c.st.live.publish("songsRemoved", Audience::Everyone, json!({ "ids": removed }));
+        library::refresh_counts(&st.db).await?;
+        st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        st.live.publish("songsRemoved", Audience::Everyone, json!({ "ids": removed }));
     }
-    let failed: Vec<&str> = ids.iter().filter(|i| !removed.contains(i)).map(String::as_str).collect();
-    ok(json!({ "songsRemoved": { "removed": removed, "failed": failed } }))
+    let failed: Vec<String> = ids.iter().filter(|i| !removed.contains(i)).cloned().collect();
+    Ok((removed, failed))
 }
 
 /// The library forgets these songs: gone (as a deleted file is), out of every playlist and play queue, and a
 /// download set aside. Returns the playlists changed, (owner, id).
-async fn forget(c: &Ctx, ids: &[String]) -> Result<Vec<(String, String)>, ApiError> {
+async fn forget(st: &AppState, ids: &[String]) -> Result<Vec<(String, String)>, ApiError> {
     let gone: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    let mut tx = c.st.db.begin().await?;
+    let mut tx = st.db.begin().await?;
     let mut changed = vec![];
     for id in ids {
         sqlx::query("UPDATE track SET missing_since = ? WHERE id = ?").bind(now()).bind(id).execute(&mut *tx).await?;

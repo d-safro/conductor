@@ -32,6 +32,9 @@
   "users.user[].jukeboxRole": [
     "boolean"
   ],
+  "users.user[].ownLibrary": [
+    "boolean"
+  ],
   "users.user[].playlistRole": [
     "boolean"
   ],

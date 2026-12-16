@@ -56,6 +56,9 @@
   "album.id": [
     "string"
   ],
+  "album.inLibrary": [
+    "boolean"
+  ],
   "album.isCompilation": [
     "boolean"
   ],
@@ -211,6 +214,9 @@
   ],
   "album.song[].id": [
     "string"
+  ],
+  "album.song[].inLibrary": [
+    "boolean"
   ],
   "album.song[].isDir": [
     "boolean"

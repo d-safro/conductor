@@ -649,7 +649,10 @@ pub async fn folder(c: &Ctx) -> Result<Reply, ApiError> {
     let pre = if path.is_empty() { String::new() } else { format!("{path}/") };
     let pat = format!("{}%", pre.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
     let rows: Vec<StatSong> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{STAT_SELECT} WHERE t.missing_since IS NULL AND t.rel_path LIKE ? ESCAPE '\\'")))
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{STAT_SELECT} WHERE t.missing_since IS NULL AND {} AND t.rel_path LIKE ? ESCAPE '\\'",
+            c.lists().track("t")
+        )))
             .bind(&c.user.id)
             .bind(&pat)
             .fetch_all(&c.st.db)

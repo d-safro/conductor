@@ -701,3 +701,30 @@ async fn a_song_removed_for_good_is_gone_everywhere_and_every_app_hears() {
     // a song that's gone already: nothing to remove
     assert_eq!(raw(USER, "removeSongs", &[("id", &one), ("confirm", "permanently")]).await["error"]["code"], 70);
 }
+
+#[tokio::test]
+async fn a_library_that_changes_tells_its_accounts_devices() {
+    if !ffmpeg_or_skip() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.song().await;
+    let mut mine = s.open(USER, &[]).await;
+    let mut theirs = s.open(OTHER, &[]).await;
+    // given their own library: their apps hear, to list it again
+    s.ok("setLibrary", &[("own", "true"), ("start", "mine"), ("username", OTHER)]).await;
+    let (e, _) = theirs.until("library").await;
+    assert_eq!(e.data, json!({}));
+    // a heart adds the song to it; taking it out, and adding it by hand, are heard too
+    s.ok_as(OTHER, "star", &[("id", &one)]).await;
+    theirs.until("library").await;
+    s.ok_as(OTHER, "removeFromLibrary", &[("id", &one)]).await;
+    theirs.until("library").await;
+    s.ok_as(OTHER, "addToLibrary", &[("id", &one)]).await;
+    theirs.until("library").await;
+    // someone sharing the server's library: a heart is a heart, the library is what it was
+    s.ok("star", &[("id", &one)]).await;
+    s.ok("createPlaylist", &[("name", "A marker")]).await;
+    let (_, before) = mine.until("playlist").await;
+    assert!(!before.iter().any(|f| f.event == "library"), "{before:?}");
+}

@@ -164,13 +164,16 @@ fn songs_in(v: &Value) -> Vec<(String, Option<f64>)> {
         .collect()
 }
 
+/// The songs found, as the API shows them: the ones in the user's library.
 async fn entries(c: &Ctx, found: Vec<(String, Option<f64>)>, skip: &[&str]) -> Vec<Value> {
     let mut out = vec![];
     for (id, dist) in found {
         if skip.contains(&id.as_str()) {
             continue;
         }
-        if let Ok(t) = items::track(c, &id).await {
+        if let Ok(t) = items::track(c, &id).await
+            && (t.in_library || c.lists().is_all())
+        {
             let mut e = json!({ "entry": items::song_json(&t) });
             if let Some(d) = dist {
                 e["similarity"] = json!((1.0 - d).clamp(0.0, 1.0));
@@ -196,8 +199,11 @@ pub async fn similar(c: &Ctx) -> Result<Reply, ApiError> {
             return ok(json!({ "sonicMatch": list }));
         }
     }
-    let found = crate::audio::sounds_like(&c.st, &id, count as usize, crate::audio::SOUNDS_LIKE).await.ok_or_else(not_available)?;
-    let list = entries(c, found.into_iter().map(|(x, s)| (x, Some(1.0 - s as f64))).collect(), &[&id]).await;
+    let found = crate::audio::sounds_like(&c.st, &id, items::wider(c, count as usize), crate::audio::SOUNDS_LIKE)
+        .await
+        .ok_or_else(not_available)?;
+    let mut list = entries(c, found.into_iter().map(|(x, s)| (x, Some(1.0 - s as f64))).collect(), &[&id]).await;
+    list.truncate(count as usize);
     if list.is_empty() {
         return Err(not_available());
     }

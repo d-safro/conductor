@@ -70,6 +70,10 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/lidarr/{id}/retry", post(lidarr_retry))
         .route("/admin/api/users", get(users).post(add_user))
         .route("/admin/api/users/{name}/password", post(set_password))
+        .route("/admin/api/users/{name}/library", post(set_library))
+        .route("/admin/api/personal", get(personal))
+        .route("/admin/api/personal/share", post(personal_share))
+        .route("/admin/api/personal/delete", post(personal_delete))
         .route("/admin/api/users/{name}/apikey", post(new_api_key))
 }
 
@@ -95,7 +99,7 @@ async fn admin(st: &Shared, h: &HeaderMap, write: bool) -> Result<User, Response
         t.get(&format!("admin:{tok}")).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())
     }
     .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))?;
-    let u: Option<User> = sqlx::query_as("SELECT id, name, password_enc, is_admin FROM user WHERE id = ?")
+    let u: Option<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
         .bind(uid)
         .fetch_optional(&st.db)
         .await
@@ -397,13 +401,28 @@ struct OnlineB {
 async fn import_online(State(st): State<Shared>, h: HeaderMap, Json(b): Json<OnlineB>) -> Response {
     need_admin!(st, h, true);
     let Some(uid) = user_by_name(&st, &b.user).await else { return err(StatusCode::NOT_FOUND, "no such user") };
-    if !["spotify", "lastfm", "deezer"].contains(&b.source.as_str()) {
-        return err(StatusCode::BAD_REQUEST, "source is spotify, lastfm or deezer");
+    if !["spotify", "lastfm", "deezer", "link"].contains(&b.source.as_str()) {
+        return err(StatusCode::BAD_REQUEST, "source is spotify, lastfm, deezer or link");
     }
+    let input = if b.source == "link" {
+        // a playlist's or album's link: said at once when it's none this server reads
+        use crate::import::link::{Pasted, parse};
+        let url = match parse(&b.account) {
+            Ok(Pasted::Link(l)) => match l.service.ready(&st) {
+                Ok(()) => l.url,
+                Err(why) => return err(StatusCode::BAD_REQUEST, why),
+            },
+            Ok(Pasted::Short(u)) => u,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
+        json!({ "link": url, "login": crate::import::jobs::spotify_login_for(&st, &uid).await })
+    } else {
+        json!({ "online": b.source, "user": b.account.trim() })
+    };
     if let Err(e) = crate::import::jobs::room_for_another(&st, &uid).await {
         return err(StatusCode::TOO_MANY_REQUESTS, &format!("{e:#}"));
     }
-    match crate::import::jobs::create(&st, &uid, json!({ "online": b.source, "user": b.account.trim() })).await {
+    match crate::import::jobs::create(&st, &uid, input).await {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     }
@@ -428,7 +447,7 @@ struct StartB {
 async fn import_start(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<StartB>) -> Response {
     need_admin!(st, h, true);
     let mut opts = crate::import::apply::Options::only(&b.kinds.join(","));
-    opts.ask_missing = b.ask_missing.min(500);
+    opts.ask_missing = b.ask_missing.min(crate::import::apply::MAX_ASK);
     match crate::import::jobs::start(&st, &id, opts).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::CONFLICT, &format!("{e:#}")),
@@ -472,9 +491,16 @@ async fn lidarr_retry(State(st): State<Shared>, h: HeaderMap, Path(id): Path<i64
 
 async fn users(State(st): State<Shared>, h: HeaderMap) -> Response {
     need_admin!(st, h, false);
-    let rows: Vec<(String, bool, i64)> =
-        sqlx::query_as("SELECT name, is_admin, created_at FROM user ORDER BY name").fetch_all(&st.db).await.unwrap_or_default();
-    Json(rows.into_iter().map(|(n, a, c)| json!({ "name": n, "admin": a, "created": c })).collect::<Vec<_>>()).into_response()
+    let rows: Vec<(String, String, bool, i64, bool)> =
+        sqlx::query_as("SELECT id, name, is_admin, created_at, library_mode = 'own' FROM user ORDER BY name").fetch_all(&st.db).await.unwrap_or_default();
+    let mut out = vec![];
+    for (id, n, a, c, own) in rows {
+        // how many songs their library lists
+        let scope = crate::shelf::Scope::of(&st.db, &id, own).await;
+        let songs = crate::shelf::counts(&st.db, &scope).await.map(|c| c.0).unwrap_or(0);
+        out.push(json!({ "name": n, "admin": a, "created": c, "ownLibrary": own, "songs": songs }));
+    }
+    Json(out).into_response()
 }
 
 #[derive(Deserialize)]
@@ -483,6 +509,9 @@ struct NewUser {
     password: String,
     #[serde(default)]
     admin: bool,
+    /// Their own library, empty to begin with (not the shared one).
+    #[serde(default, rename = "ownLibrary")]
+    own_library: bool,
 }
 
 async fn add_user(State(st): State<Shared>, h: HeaderMap, Json(b): Json<NewUser>) -> Response {
@@ -490,9 +519,91 @@ async fn add_user(State(st): State<Shared>, h: HeaderMap, Json(b): Json<NewUser>
     if b.name.trim().is_empty() || b.password.len() < 6 {
         return err(StatusCode::BAD_REQUEST, "A name, and a password of at least 6 characters");
     }
-    match auth::create_user(&st.db, &st.secrets, b.name.trim(), &b.password, b.admin).await {
+    match auth::create_user_with(&st.db, &st.secrets, b.name.trim(), &b.password, b.admin, b.own_library).await {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(_) => err(StatusCode::CONFLICT, "There's already a user with that name"),
+    }
+}
+
+#[derive(Deserialize)]
+struct LibraryKind {
+    #[serde(rename = "ownLibrary")]
+    own_library: bool,
+    /// Going to their own library: `shared` (the default: it starts as the shared one is today) or `mine` (only
+    /// what they've hearted, rated 4 or 5, or put in a playlist).
+    #[serde(default)]
+    start: String,
+}
+
+/// Which library an account has: the shared one, or its own.
+async fn set_library(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<LibraryKind>) -> Response {
+    need_admin!(st, h, true);
+    let Ok(Some(id)) = sqlx::query_scalar::<_, String>("SELECT id FROM user WHERE name = ?").bind(&name).fetch_optional(&st.db).await else {
+        return err(StatusCode::NOT_FOUND, "No such user");
+    };
+    let start = if b.start == "mine" { crate::shelf::Start::Mine } else { crate::shelf::Start::Shared };
+    match crate::shelf::set_mode(&st.db, &id, b.own_library, start).await {
+        Ok(()) => {
+            crate::shelf::changed(&st, &id);
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => {
+            tracing::warn!("couldn't change {name}'s library: {e:#}");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't change the library")
+        }
+    }
+}
+
+/// Songs fetched for someone's own library that nobody has in theirs any more (and no playlist holds).
+async fn personal(State(st): State<Shared>, h: HeaderMap) -> Response {
+    need_admin!(st, h, false);
+    let rows: Vec<(String, String, String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT t.id, t.title, t.artist_name, t.album_name, t.size FROM track t WHERE {} ORDER BY t.artist_name, t.album_name, t.title LIMIT 2000",
+        crate::shelf::UNCLAIMED
+    )))
+    .fetch_all(&st.db)
+    .await
+    .unwrap_or_default();
+    Json(rows.into_iter().map(|(id, t, a, al, size)| json!({ "id": id, "title": t, "artist": a, "album": al, "size": size })).collect::<Vec<_>>())
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct Songs {
+    ids: Vec<String>,
+}
+
+/// Only the songs still nobody's (the page may be older than someone's heart).
+async fn still_unclaimed(st: &Shared, ids: &[String]) -> Vec<String> {
+    let all: std::collections::HashSet<String> = crate::shelf::unclaimed(&st.db).await.unwrap_or_default().into_iter().collect();
+    ids.iter().filter(|i| all.contains(*i)).cloned().collect()
+}
+
+/// They join the shared library.
+async fn personal_share(State(st): State<Shared>, h: HeaderMap, Json(b): Json<Songs>) -> Response {
+    need_admin!(st, h, true);
+    let ids = still_unclaimed(&st, &b.ids).await;
+    match crate::shelf::share(&st.db, &ids).await {
+        Ok(n) => {
+            if n > 0 {
+                st.live.publish("library", crate::live::Audience::Everyone, json!({}));
+            }
+            Json(json!({ "ok": true, "shared": n })).into_response()
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't share them"),
+    }
+}
+
+/// Their files are deleted for good.
+async fn personal_delete(State(st): State<Shared>, h: HeaderMap, Json(b): Json<Songs>) -> Response {
+    let u = need_admin!(st, h, true);
+    let ids = still_unclaimed(&st, &b.ids).await;
+    if ids.is_empty() {
+        return Json(json!({ "ok": true, "removed": 0 })).into_response();
+    }
+    match crate::api::remove_for_good(&st, &u.name, &ids).await {
+        Ok((removed, failed)) => Json(json!({ "ok": true, "removed": removed.len(), "failed": failed.len() })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, &e.message),
     }
 }
 

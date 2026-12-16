@@ -17,12 +17,48 @@ Parameters: `source` (required), `account`.
 | Field | Type |
 |---|---|
 | `import` | object |
+| `import.auto` | boolean |
 | `import.created` | number |
 | `import.done` | null or number |
 | `import.error` | null or string |
 | `import.from` | string |
 | `import.id` | string |
+| `import.link` | null |
 | `import.options` | object |
+| `import.progress` | number |
+| `import.report` | object |
+| `import.source` | string |
+| `import.status` | string |
+| `import.userId` | string |
+
+## `importLink`
+
+url: a playlist's or album's link as Share gives it (Spotify, Apple Music, Deezer, TIDAL; a Deezer profile's), read from that service. It waits at its preview like the others; start = true brings it in at once (askMissing, keepSynced as for startImport). A playlist remembers its link: the same link updates the playlist it made. Version 2.
+
+Parameters: `url` (required), `start`, `keepSynced`.
+
+| Field | Type |
+|---|---|
+| `import` | object |
+| `import.auto` | boolean |
+| `import.created` | number |
+| `import.done` | null |
+| `import.error` | null |
+| `import.from` | string |
+| `import.id` | string |
+| `import.link` | string |
+| `import.options` | object |
+| `import.options.albums` | boolean |
+| `import.options.artists` | boolean |
+| `import.options.askMissing` | number |
+| `import.options.auto` | boolean |
+| `import.options.counts` | boolean |
+| `import.options.keepSynced` | null |
+| `import.options.liked` | boolean |
+| `import.options.playlists` | boolean |
+| `import.options.plays` | boolean |
+| `import.options.podcasts` | boolean |
+| `import.options.ratings` | boolean |
 | `import.progress` | number |
 | `import.report` | object |
 | `import.source` | string |
@@ -38,16 +74,20 @@ Your imports.
 | `imports` | object |
 | `imports.import` | array |
 | `imports.import[]` | object |
+| `imports.import[].auto` | boolean |
 | `imports.import[].created` | number |
 | `imports.import[].done` | null or number |
 | `imports.import[].error` | null or string |
 | `imports.import[].from` | string |
 | `imports.import[].id` | string |
+| `imports.import[].link` | null |
 | `imports.import[].options` | object |
 | `imports.import[].options.albums` | boolean |
 | `imports.import[].options.artists` | boolean |
 | `imports.import[].options.askMissing` | number |
+| `imports.import[].options.auto` | boolean |
 | `imports.import[].options.counts` | boolean |
+| `imports.import[].options.keepSynced` | null |
 | `imports.import[].options.liked` | boolean |
 | `imports.import[].options.playlists` | boolean |
 | `imports.import[].options.plays` | boolean |
@@ -62,6 +102,13 @@ Your imports.
 | `imports.import[].report.changes.counts` | number |
 | `imports.import[].report.changes.follows` | number |
 | `imports.import[].report.changes.hearts` | number |
+| `imports.import[].report.changes.lists` | array |
+| `imports.import[].report.changes.lists[]` | object |
+| `imports.import[].report.changes.lists[].id` | string |
+| `imports.import[].report.changes.lists[].missing` | number |
+| `imports.import[].report.changes.lists[].name` | string |
+| `imports.import[].report.changes.lists[].new` | boolean |
+| `imports.import[].report.changes.lists[].songs` | number |
 | `imports.import[].report.changes.playlistsNew` | number |
 | `imports.import[].report.changes.playlistsUpdated` | number |
 | `imports.import[].report.changes.plays` | number |
@@ -71,6 +118,7 @@ Your imports.
 | `imports.import[].report.changes.requests` | number |
 | `imports.import[].report.changes.skips` | number |
 | `imports.import[].report.found` | object |
+| `imports.import[].report.found.albumSongs` | number |
 | `imports.import[].report.found.albums` | number |
 | `imports.import[].report.found.artists` | number |
 | `imports.import[].report.found.counts` | number |
@@ -83,6 +131,7 @@ Your imports.
 | `imports.import[].report.found.skips` | number |
 | `imports.import[].report.matchRate` | number |
 | `imports.import[].report.matched` | object |
+| `imports.import[].report.matched.albumSongs` | number |
 | `imports.import[].report.matched.albums` | number |
 | `imports.import[].report.matched.artists` | number |
 | `imports.import[].report.matched.counts` | number |
@@ -110,16 +159,20 @@ id: one, with its report.
 | Field | Type |
 |---|---|
 | `import` | object |
+| `import.auto` | boolean |
 | `import.created` | number |
 | `import.done` | null or number |
 | `import.error` | null or string |
 | `import.from` | string |
 | `import.id` | string |
+| `import.link` | null or string |
 | `import.options` | object |
 | `import.options.albums` | boolean |
 | `import.options.artists` | boolean |
 | `import.options.askMissing` | number |
+| `import.options.auto` | boolean |
 | `import.options.counts` | boolean |
+| `import.options.keepSynced` | boolean or null |
 | `import.options.liked` | boolean |
 | `import.options.playlists` | boolean |
 | `import.options.plays` | boolean |
@@ -131,12 +184,20 @@ id: one, with its report.
 | `import.report.artistsMissing` | array |
 | `import.report.artistsMissing[]` | string |
 | `import.report.by` | object |
+| `import.report.by.asked` | number |
 | `import.report.by.name` | number |
 | `import.report.changes` | object |
 | `import.report.changes.albums` | number |
 | `import.report.changes.counts` | number |
 | `import.report.changes.follows` | number |
 | `import.report.changes.hearts` | number |
+| `import.report.changes.lists` | array |
+| `import.report.changes.lists[]` | object |
+| `import.report.changes.lists[].id` | string |
+| `import.report.changes.lists[].missing` | number |
+| `import.report.changes.lists[].name` | string |
+| `import.report.changes.lists[].new` | boolean |
+| `import.report.changes.lists[].songs` | number |
 | `import.report.changes.playlistsNew` | number |
 | `import.report.changes.playlistsUpdated` | number |
 | `import.report.changes.plays` | number |
@@ -146,6 +207,7 @@ id: one, with its report.
 | `import.report.changes.requests` | number |
 | `import.report.changes.skips` | number |
 | `import.report.found` | object |
+| `import.report.found.albumSongs` | number |
 | `import.report.found.albums` | number |
 | `import.report.found.artists` | number |
 | `import.report.found.counts` | number |
@@ -158,6 +220,7 @@ id: one, with its report.
 | `import.report.found.skips` | number |
 | `import.report.matchRate` | number |
 | `import.report.matched` | object |
+| `import.report.matched.albumSongs` | number |
 | `import.report.matched.albums` | number |
 | `import.report.matched.artists` | number |
 | `import.report.matched.counts` | number |
@@ -193,23 +256,27 @@ id: one, with its report.
 
 ## `startImport`
 
-id, kinds, askMissing: bring it in.
+id, kinds, askMissing (a number, or all), keepSynced (a linked playlist is read again every `link_sync_hours`): bring it in.
 
-Parameters: `kinds`, `askMissing`.
+Parameters: `kinds`, `keepSynced`.
 
 | Field | Type |
 |---|---|
 | `import` | object |
+| `import.auto` | boolean |
 | `import.created` | number |
 | `import.done` | null or number |
 | `import.error` | null or string |
 | `import.from` | string |
 | `import.id` | string |
+| `import.link` | null or string |
 | `import.options` | object |
 | `import.options.albums` | boolean |
 | `import.options.artists` | boolean |
 | `import.options.askMissing` | number |
+| `import.options.auto` | boolean |
 | `import.options.counts` | boolean |
+| `import.options.keepSynced` | boolean or null |
 | `import.options.liked` | boolean |
 | `import.options.playlists` | boolean |
 | `import.options.plays` | boolean |
@@ -227,6 +294,13 @@ Parameters: `kinds`, `askMissing`.
 | `import.report.changes.counts` | number |
 | `import.report.changes.follows` | number |
 | `import.report.changes.hearts` | number |
+| `import.report.changes.lists` | array |
+| `import.report.changes.lists[]` | object |
+| `import.report.changes.lists[].id` | string |
+| `import.report.changes.lists[].missing` | number |
+| `import.report.changes.lists[].name` | string |
+| `import.report.changes.lists[].new` | boolean |
+| `import.report.changes.lists[].songs` | number |
 | `import.report.changes.playlistsNew` | number |
 | `import.report.changes.playlistsUpdated` | number |
 | `import.report.changes.plays` | number |
@@ -236,6 +310,7 @@ Parameters: `kinds`, `askMissing`.
 | `import.report.changes.requests` | number |
 | `import.report.changes.skips` | number |
 | `import.report.found` | object |
+| `import.report.found.albumSongs` | number |
 | `import.report.found.albums` | number |
 | `import.report.found.artists` | number |
 | `import.report.found.counts` | number |
@@ -248,6 +323,7 @@ Parameters: `kinds`, `askMissing`.
 | `import.report.found.skips` | number |
 | `import.report.matchRate` | number |
 | `import.report.matched` | object |
+| `import.report.matched.albumSongs` | number |
 | `import.report.matched.albums` | number |
 | `import.report.matched.artists` | number |
 | `import.report.matched.counts` | number |
@@ -263,6 +339,8 @@ Parameters: `kinds`, `askMissing`.
 | `import.report.missing[]` | object |
 | `import.report.missing[].album` | string |
 | `import.report.missing[].artist` | string |
+| `import.report.missing[].deezer` | number |
+| `import.report.missing[].duration_ms` | number |
 | `import.report.missing[].liked` | boolean |
 | `import.report.missing[].playlists` | array |
 | `import.report.missing[].playlists[]` | string |
@@ -285,16 +363,20 @@ id: take it back.
 | Field | Type |
 |---|---|
 | `import` | object |
+| `import.auto` | boolean |
 | `import.created` | number |
 | `import.done` | number |
 | `import.error` | null or string |
 | `import.from` | string |
 | `import.id` | string |
+| `import.link` | null or string |
 | `import.options` | object |
 | `import.options.albums` | boolean |
 | `import.options.artists` | boolean |
 | `import.options.askMissing` | number |
+| `import.options.auto` | boolean |
 | `import.options.counts` | boolean |
+| `import.options.keepSynced` | null |
 | `import.options.liked` | boolean |
 | `import.options.playlists` | boolean |
 | `import.options.plays` | boolean |
@@ -306,12 +388,20 @@ id: take it back.
 | `import.report.artistsMissing` | array |
 | `import.report.artistsMissing[]` | string |
 | `import.report.by` | object |
+| `import.report.by.asked` | number |
 | `import.report.by.name` | number |
 | `import.report.changes` | object |
 | `import.report.changes.albums` | number |
 | `import.report.changes.counts` | number |
 | `import.report.changes.follows` | number |
 | `import.report.changes.hearts` | number |
+| `import.report.changes.lists` | array |
+| `import.report.changes.lists[]` | object |
+| `import.report.changes.lists[].id` | string |
+| `import.report.changes.lists[].missing` | number |
+| `import.report.changes.lists[].name` | string |
+| `import.report.changes.lists[].new` | boolean |
+| `import.report.changes.lists[].songs` | number |
 | `import.report.changes.playlistsNew` | number |
 | `import.report.changes.playlistsUpdated` | number |
 | `import.report.changes.plays` | number |
@@ -321,6 +411,7 @@ id: take it back.
 | `import.report.changes.requests` | number |
 | `import.report.changes.skips` | number |
 | `import.report.found` | object |
+| `import.report.found.albumSongs` | number |
 | `import.report.found.albums` | number |
 | `import.report.found.artists` | number |
 | `import.report.found.counts` | number |
@@ -333,6 +424,7 @@ id: take it back.
 | `import.report.found.skips` | number |
 | `import.report.matchRate` | number |
 | `import.report.matched` | object |
+| `import.report.matched.albumSongs` | number |
 | `import.report.matched.albums` | number |
 | `import.report.matched.artists` | number |
 | `import.report.matched.counts` | number |
@@ -366,6 +458,97 @@ id: take it back.
 ## `deleteImport`
 
 id: forget it.
+
+Answers "ok" with no fields.
+
+## `getLinkedPlaylists`
+
+Your playlists that came from a link (id: only that playlist), each with where from, how many songs it has there and here, and how many are on their way; the services whose links this server reads (ready, or a note saying what's missing); canAsk: songs you don't have can be asked for. Version 2.
+
+Parameters: `id`.
+
+| Field | Type |
+|---|---|
+| `linkedPlaylists` | object |
+| `linkedPlaylists.canAsk` | boolean |
+| `linkedPlaylists.playlist` | array |
+| `linkedPlaylists.playlist[]` | object |
+| `linkedPlaylists.playlist[].askMissing` | boolean |
+| `linkedPlaylists.playlist[].error` | null |
+| `linkedPlaylists.playlist[].have` | number |
+| `linkedPlaylists.playlist[].keepSynced` | boolean |
+| `linkedPlaylists.playlist[].name` | string |
+| `linkedPlaylists.playlist[].notFound` | number |
+| `linkedPlaylists.playlist[].playlistId` | string |
+| `linkedPlaylists.playlist[].service` | string |
+| `linkedPlaylists.playlist[].serviceName` | string |
+| `linkedPlaylists.playlist[].songs` | number |
+| `linkedPlaylists.playlist[].synced` | number |
+| `linkedPlaylists.playlist[].syncing` | boolean |
+| `linkedPlaylists.playlist[].title` | string |
+| `linkedPlaylists.playlist[].url` | string |
+| `linkedPlaylists.playlist[].waiting` | number |
+| `linkedPlaylists.service` | array |
+| `linkedPlaylists.service[]` | object |
+| `linkedPlaylists.service[].id` | string |
+| `linkedPlaylists.service[].name` | string |
+| `linkedPlaylists.service[].note` | string |
+| `linkedPlaylists.service[].ready` | boolean |
+| `linkedPlaylists.syncHours` | number |
+
+## `updateLinkedPlaylist`
+
+id (the playlist), keepSynced: keep it up to date, or stop; sync = true: read it again now (the import doing it is in the answer). Version 2.
+
+Parameters: `keepSynced`, `sync`.
+
+| Field | Type |
+|---|---|
+| `import` | object |
+| `import.auto` | boolean |
+| `import.created` | number |
+| `import.done` | null |
+| `import.error` | null |
+| `import.from` | string |
+| `import.id` | string |
+| `import.link` | string |
+| `import.options` | object |
+| `import.options.albums` | boolean |
+| `import.options.artists` | boolean |
+| `import.options.askMissing` | number |
+| `import.options.auto` | boolean |
+| `import.options.counts` | boolean |
+| `import.options.keepSynced` | null |
+| `import.options.liked` | boolean |
+| `import.options.playlists` | boolean |
+| `import.options.plays` | boolean |
+| `import.options.podcasts` | boolean |
+| `import.options.ratings` | boolean |
+| `import.progress` | number |
+| `import.report` | object |
+| `import.source` | string |
+| `import.status` | string |
+| `import.userId` | string |
+| `linkedPlaylist` | object |
+| `linkedPlaylist.askMissing` | boolean |
+| `linkedPlaylist.error` | null |
+| `linkedPlaylist.have` | number |
+| `linkedPlaylist.keepSynced` | boolean |
+| `linkedPlaylist.name` | string |
+| `linkedPlaylist.notFound` | number |
+| `linkedPlaylist.playlistId` | string |
+| `linkedPlaylist.service` | string |
+| `linkedPlaylist.serviceName` | string |
+| `linkedPlaylist.songs` | number |
+| `linkedPlaylist.synced` | number |
+| `linkedPlaylist.syncing` | boolean |
+| `linkedPlaylist.title` | string |
+| `linkedPlaylist.url` | string |
+| `linkedPlaylist.waiting` | number |
+
+## `unlinkPlaylist`
+
+id: forget where the playlist came from (it stays as it is). Version 2.
 
 Answers "ok" with no fields.
 

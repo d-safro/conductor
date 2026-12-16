@@ -29,6 +29,7 @@ Parameters: `id`, `lastEventId`.
 | `hello.keepalive` | number |
 | `hello.resumed` | boolean |
 | `jam` | object |
+| `library` | object |
 | `nowPlaying` | object |
 | `playlist` | object |
 | `playlist.deleted` | boolean |

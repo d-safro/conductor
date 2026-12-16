@@ -80,9 +80,23 @@ EXTENSIONS = {
                       [("importUpload", "POST, the export as the body, name = its file name (no answer shape "
                         "recorded: see getImport)."),
                        ("importOnline", "source = spotify | lastfm | deezer, account: read from the service."),
+                       ("importLink", "url: a playlist's or album's link as Share gives it (Spotify, Apple Music, "
+                        "Deezer, TIDAL; a Deezer profile's), read from that service. It waits at its preview like "
+                        "the others; start = true brings it in at once (askMissing, keepSynced as for startImport). "
+                        "A playlist remembers its link: the same link updates the playlist it made. Version 2."),
                        ("getImports", "Your imports."), ("getImport", "id: one, with its report."),
-                       ("startImport", "id, kinds, askMissing: bring it in."), ("undoImport", "id: take it back."),
-                       ("deleteImport", "id: forget it.")], ""),
+                       ("startImport", "id, kinds, askMissing (a number, or all), keepSynced (a linked playlist is "
+                        "read again every `link_sync_hours`): bring it in."),
+                       ("undoImport", "id: take it back."),
+                       ("deleteImport", "id: forget it."),
+                       ("getLinkedPlaylists", "Your playlists that came from a link (id: only that playlist), each "
+                        "with where from, how many songs it has there and here, and how many are on their way; the "
+                        "services whose links this server reads (ready, or a note saying what's missing); canAsk: "
+                        "songs you don't have can be asked for. Version 2."),
+                       ("updateLinkedPlaylist", "id (the playlist), keepSynced: keep it up to date, or stop; sync = "
+                        "true: read it again now (the import doing it is in the answer). Version 2."),
+                       ("unlinkPlaylist", "id: forget where the playlist came from (it stays as it is). Version 2.")],
+                      ""),
     "encore.songId": ("Pitch: what's playing? A short recording is matched against your own library "
                       "(`songid_url`).", [("identifySong", "POST, the recording as the body.")], ""),
     "encore.automix": ("Automix: each song's intro, outro and tempo, from the mix analyzer (`mixinfo_dir`).",
@@ -166,6 +180,46 @@ EXTENSIONS = {
                       "- The lyrics searched are the ones in your files (tags, a `.lrc` beside the song) and the ones "
                       "looked up online; with `lyrics_fetch_all` (and `lyrics_online`) the songs that have none are "
                       "looked up in the background, the most played first, so every song can be found by its words.\n"),
+    "encore.library": ("A library for each account, over one set of files. An account either shares the server's "
+                       "library (every account made before 1.11, and any made without `ownLibrary`) or has its own: "
+                       "only the songs it added. Nothing is copied: a song is one file, in as many libraries as have "
+                       "it. A library is what's listed, not what can be played: any id still plays, and playlists "
+                       "keep every song.",
+                       [("getLibrary", "Yours: `own` (your own, or the shared one), how many songs, albums and "
+                         "artists it lists, and how many songs the server has."),
+                        ("addToLibrary", "`id` (repeat it): songs, or an album's or artist's id for all their songs, "
+                         "into your library. `added`: how many were new to it."),
+                        ("removeFromLibrary", "`id` (repeat it; songs, albums, artists): out of your library, their "
+                         "hearts with them. The files stay (only an admin deletes a song, with `removeSongs`), and "
+                         "your playlists keep them. `removed`; `shared`: songs of the shared library, which an "
+                         "account sharing it can't take out."),
+                        ("setLibrary", "`own` = true | false: have your own library, or share the server's. Going "
+                         "to your own, `start` = `shared` (the default: it begins as the shared library is now, so "
+                         "nothing disappears) or `mine` (only what you hearted, rated 4 or 5, or have in a playlist "
+                         "of yours). `username`: someone else's (admins).")],
+                       "- In every answer with songs, albums or artists (search, lists, getAlbum, playlists, the "
+                       "queue…), one that's on the server and not in your library has `inLibrary: false`; the field "
+                       "is left out for what's yours. An album or artist is yours when a song of it is.\n"
+                       "- Lists, genres, random songs, mixes, radio and smart playlists give your library. "
+                       "`search3` / `search2` with words give your library's matches first, then the rest of the "
+                       "server's (flagged), so anything can be found and added; an empty query lists your library "
+                       "only (what an app copies).\n"
+                       "- `library=server` on a list or search call (`search3`, `getAlbumList2`, `getArtists`, "
+                       "`getRandomSongs`, `getSongsByGenre`, `getAlbum`, `getArtist`…) gives the whole server "
+                       "instead, flagged the same way: a \"browse the server\" view.\n"
+                       "- `getAlbum` / `getArtist` give the songs / albums of it you have (counts and duration to "
+                       "match); when you have none of it, all of it, flagged.\n"
+                       "- A song joins your own library when you heart it, rate it 4 or 5, heart its album, put it "
+                       "in a playlist of yours, or ask for it (a ⬇ song you hearted or added arrives in it). Taking "
+                       "the heart off doesn't take it out.\n"
+                       "- A song fetched only for accounts with their own library is theirs alone (it isn't added "
+                       "to the shared library); an account sharing the library gets it with `addToLibrary`. Files "
+                       "copied into the music folders, Lidarr's albums and what accounts sharing the library ask "
+                       "for are the shared library.\n"
+                       "- `getUser` / `getUsers` say `ownLibrary`; `createUser` and `updateUser` take `ownLibrary` "
+                       "(`updateUser` also `libraryStart` = `shared` | `mine`). An account made without it shares "
+                       "the library, as accounts always did.\n"
+                       "- The `library` event (`encore.events`) tells your devices when your library changed.\n"),
     "encore.requests": ("The songs asked for (Stagehand: hearted or added ⬇ songs, synced playlists; Audition: songs "
                         "played on trial; Repertoire's mixes; ListenBrainz discoveries) and the albums Lidarr wants, "
                         "and how getting each is going, as Podium's admin page shows them. An admin sees all of them "

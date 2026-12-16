@@ -101,6 +101,9 @@
   "topSongs.song[].id": [
     "string"
   ],
+  "topSongs.song[].inLibrary": [
+    "boolean"
+  ],
   "topSongs.song[].isDir": [
     "boolean"
   ],

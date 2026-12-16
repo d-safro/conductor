@@ -70,7 +70,7 @@ fn from_name(name: &str) -> (String, String) {
 }
 
 fn m3u(name: &str, body: &str) -> Playlist {
-    let mut p = Playlist { name: name.to_string(), description: String::new(), songs: vec![] };
+    let mut p = Playlist { name: name.to_string(), description: String::new(), songs: vec![], source: None };
     let mut info: Option<(i64, String)> = None;
     for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(r) = line.strip_prefix("#PLAYLIST:") {
@@ -146,7 +146,7 @@ pub fn playlists(files: &Files, out: &mut Parsed) -> Result<bool> {
             .collect();
         if !songs.is_empty() {
             out.sources.insert("CSV playlists".into());
-            out.playlists.push(Playlist { name: stem(path).replace('_', " "), description: String::new(), songs });
+            out.playlists.push(Playlist { name: stem(path).replace('_', " "), description: String::new(), songs, source: None });
             mine = true;
         }
     }
