@@ -397,13 +397,28 @@ struct OnlineB {
 async fn import_online(State(st): State<Shared>, h: HeaderMap, Json(b): Json<OnlineB>) -> Response {
     need_admin!(st, h, true);
     let Some(uid) = user_by_name(&st, &b.user).await else { return err(StatusCode::NOT_FOUND, "no such user") };
-    if !["spotify", "lastfm", "deezer"].contains(&b.source.as_str()) {
-        return err(StatusCode::BAD_REQUEST, "source is spotify, lastfm or deezer");
+    if !["spotify", "lastfm", "deezer", "link"].contains(&b.source.as_str()) {
+        return err(StatusCode::BAD_REQUEST, "source is spotify, lastfm, deezer or link");
     }
+    let input = if b.source == "link" {
+        // a playlist's or album's link: said at once when it's none this server reads
+        use crate::import::link::{Pasted, parse};
+        let url = match parse(&b.account) {
+            Ok(Pasted::Link(l)) => match l.service.ready(&st) {
+                Ok(()) => l.url,
+                Err(why) => return err(StatusCode::BAD_REQUEST, why),
+            },
+            Ok(Pasted::Short(u)) => u,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+        };
+        json!({ "link": url, "login": crate::import::jobs::spotify_login_for(&st, &uid).await })
+    } else {
+        json!({ "online": b.source, "user": b.account.trim() })
+    };
     if let Err(e) = crate::import::jobs::room_for_another(&st, &uid).await {
         return err(StatusCode::TOO_MANY_REQUESTS, &format!("{e:#}"));
     }
-    match crate::import::jobs::create(&st, &uid, json!({ "online": b.source, "user": b.account.trim() })).await {
+    match crate::import::jobs::create(&st, &uid, input).await {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
     }
@@ -428,7 +443,7 @@ struct StartB {
 async fn import_start(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<StartB>) -> Response {
     need_admin!(st, h, true);
     let mut opts = crate::import::apply::Options::only(&b.kinds.join(","));
-    opts.ask_missing = b.ask_missing.min(500);
+    opts.ask_missing = b.ask_missing.min(crate::import::apply::MAX_ASK);
     match crate::import::jobs::start(&st, &id, opts).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::CONFLICT, &format!("{e:#}")),

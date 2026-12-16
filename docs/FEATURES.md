@@ -216,6 +216,26 @@ The detailed list. The [README](../README.md) has the short version.
   once imported. `--to URL --as USER` sends an import to any Subsonic server instead (stars, playlists, past plays
   as scrobbles with their time: checked with Navidrome 0.64); note that such a server passes the plays on to
   ListenBrainz / Last.fm if you linked them there.
+- **A playlist or album by its link** (Transpose; Encore's "Import a playlist", Podium's Transpose tab,
+  `conductor import <link>`, `importLink`): paste what the other app's Share → Copy link gives you, from Spotify, Apple
+  Music, Deezer or TIDAL (also `spotify:playlist:…`, `spotify.link` and `link.deezer.com` share links, and a Deezer
+  profile for everything public on it). You see what was found first, or it's brought in at once.
+  - *A playlist* becomes a playlist here, in its order, with the songs you have. The songs you don't have are asked
+    for (if you say so; they need downloads set up) and each goes to its place in the playlist when it arrives, not to
+    the end.
+  - *An album* is hearted, and the songs of it you don't have are asked for.
+  - *Again, it updates:* the playlist remembers its link, so pasting the link again (or "Update" in Encore) brings
+    the same playlist up to date with the other service, also once you've renamed it here: songs added there are
+    added, songs removed there go, the order follows. Songs you added here by hand don't survive an update; unlink the
+    playlist to keep it as it is.
+  - *Kept up to date:* a linked playlist can be read again by itself every `link_sync_hours` (a day), for playlists
+    that change (a weekly one, a friend's). One that can't be read any more keeps its songs and says why.
+  - *What it needs:* Spotify, Apple Music and Deezer need no account and no key. Only what's public (or shared by
+    link) can be read. Spotify without a sign-in gives a playlist's first 100 songs (the server's own Spotify
+    sign-in, when Spotify sync has one, gives them all, for its owner and admins); Apple Music's page gives about
+    the first 100 as well; TIDAL needs its free API key on the server (`tidal_client_id`, `tidal_client_secret`).
+    YouTube Music and Amazon Music links aren't read (their exports are).
+  - Each is an import like the others: it can be undone, and each user's linked playlists are their own.
 - **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
 - **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get, Lidarr albums,
   users (add, set password, new API key),

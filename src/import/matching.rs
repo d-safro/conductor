@@ -36,6 +36,8 @@ pub enum How {
     Mbid,
     Path,
     Name,
+    /// asked for by an earlier import, and it has arrived since
+    Asked,
 }
 
 #[derive(Default)]
@@ -95,6 +97,10 @@ impl Library {
 
     pub fn len(&self) -> usize {
         self.songs.len()
+    }
+    /// Where the song with this id is in `songs`.
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied()
     }
     pub fn is_empty(&self) -> bool {
         self.songs.is_empty()

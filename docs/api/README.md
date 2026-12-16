@@ -25,7 +25,7 @@ from 1.0 a field can be added but never dropped or changed ([STABILITY.md](../ST
 | [`encore.mixes`](encore.mixes.md) | `getMixes`, `setMix?kind=&enabled=`, `refreshMix?kind=` (discover · radar · daily · daylist) | done (per user; same answers as music-lookup) |
 | [`encore.concerts`](encore.concerts.md) | `getConcerts`, `refreshConcerts` | done (per user; same answers as music-lookup) |
 | [`encore.lyricsTranslation`](encore.lyricsTranslation.md) | `translateLyrics?id=&lang=&mode=translate\|romanize&line=…` | done (needs `ollama_url`; "ai-off" otherwise) |
-| [`encore.import`](encore.import.md) | `POST importUpload?name=` (body: the export), `importOnline?source=spotify\|lastfm\|deezer&account=`, `getImports`, `getImport?id=`, `startImport?id=&kinds=&askMissing=`, `undoImport?id=`, `deleteImport?id=` | done: see `src/api/imports.rs` for the shapes |
+| [`encore.import`](encore.import.md) | `POST importUpload?name=` (body: the export), `importOnline?source=spotify\|lastfm\|deezer&account=`, `importLink?url=&start=&askMissing=&keepSynced=` (v2), `getImports`, `getImport?id=`, `startImport?id=&kinds=&askMissing=&keepSynced=`, `undoImport?id=`, `deleteImport?id=`, `getLinkedPlaylists[?id=]`, `updateLinkedPlaylist?id=&keepSynced=&sync=`, `unlinkPlaylist?id=` (v2) | done: see `src/api/imports.rs` for the shapes |
 | [`encore.dj`](encore.dj.md) | `getDjLine?next=&prev=&lang=` → `{djLine: {text, id, duration}}`, `djAudio?id=` (WAV) | done (needs `ollama_url` and `dj_voice_url`; "ai-off" otherwise) |
 | [`encore.songId`](encore.songId.md) | `POST identifySong` (recording as the body) | done (needs `songid_url`) |
 | [`encore.automix`](encore.automix.md) | `getMixInfo?id=&id=…` | done (needs `mixinfo_dir`) |

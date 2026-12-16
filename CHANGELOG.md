@@ -4,6 +4,26 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.10.0 (2026-12-16)
+
+### Added
+- **A playlist or album by its link:** paste what Share → Copy link gives you in Spotify, Apple Music, Deezer or
+  TIDAL (in Encore's "Import a playlist", Podium's Transpose tab, or `conductor import <link>`). A playlist becomes a
+  playlist here in its order; an album is hearted. The songs you don't have are asked for if you say so, and each
+  goes to its place in the playlist when it arrives.
+- **The same link updates it:** a playlist remembers where it came from, so pasting its link again, or "Update",
+  brings the same playlist up to date (also once it's renamed here) instead of making another. A linked playlist can
+  also be kept up to date by itself, read again every `link_sync_hours` (a day).
+- Spotify, Apple Music and Deezer links need no account or key (public playlists; Spotify's and Apple Music's public
+  pages give about a playlist's first 100 songs). TIDAL links need TIDAL's free API key: `tidal_client_id`,
+  `tidal_client_secret`.
+- `encore.import` version 2: `importLink`, `getLinkedPlaylists`, `updateLinkedPlaylist`, `unlinkPlaylist`;
+  `startImport` takes `askMissing=all` and `keepSynced`, and an import's report lists the playlists it made or
+  updated (`report.changes.lists`).
+
+### Changed
+- An import can ask for up to 2000 of the songs you don't have (it was 500).
+
 ## 1.9.0 (2026-12-15)
 
 ### Added

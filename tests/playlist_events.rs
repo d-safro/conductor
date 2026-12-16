@@ -179,6 +179,8 @@ async fn an_import_and_its_undo_tell_the_importer() {
         description: String::new(),
         ids: ids.iter().map(|x| x.to_string()).collect(),
         missing: vec![],
+        source: None,
+        order: vec![],
     };
     let plan = Plan { source: "Spotify".into(), playlists: vec![list("Road", &["local-1", "local-2"]), list("New one", &["local-3"])], ..Plan::default() };
     apply::apply(&s.st, "b1", &s.other, &plan, &Options::default()).await.unwrap();

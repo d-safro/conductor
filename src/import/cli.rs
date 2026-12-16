@@ -1,7 +1,9 @@
 //! `conductor import …`:
 //!
-//!   import <export|folder|spotify|lastfm:USER|deezer:ID> [--dry-run] [--user NAME] [--only liked,albums,…]
-//!          [--ask-missing N]                          into this server, as a batch (undo with `import undo ID`)
+//!   import <export|folder|spotify|lastfm:USER|deezer:ID|LINK> [--dry-run] [--user NAME] [--only liked,albums,…]
+//!          [--ask-missing N] [--keep-synced]          into this server, as a batch (undo with `import undo ID`)
+//!                                                     LINK: a playlist's or album's link (Spotify, Apple Music,
+//!                                                     Deezer, TIDAL); --keep-synced keeps that playlist up to date
 //!   import <…> --to URL --as USER [--state FILE] [--dry-run]
 //!                                                     into any Subsonic server (password: CONDUCTOR_IMPORT_PASSWORD)
 //!   import list                                       the imports here
@@ -30,6 +32,11 @@ fn input_of(what: &str) -> Result<Value> {
         _ if what == "spotify" => json!({ "online": "spotify" }),
         Some(("lastfm", u)) => json!({ "online": "lastfm", "user": u }),
         Some(("deezer", u)) => json!({ "online": "deezer", "user": u }),
+        // a playlist's or album's link (a file of that name wins, as before)
+        _ if !std::path::Path::new(what).exists() && (what.contains("://") || what.starts_with("spotify:")) => {
+            super::link::parse(what)?;
+            json!({ "link": what, "login": true })
+        }
         _ => {
             let p = std::fs::canonicalize(what).with_context(|| format!("{what} isn't there"))?;
             json!({ "path": p.to_string_lossy() })
@@ -87,9 +94,12 @@ pub async fn run(st: Arc<AppState>, args: &[&str]) -> Result<()> {
     let dry = args.contains(&"--dry-run");
     let mut opts = flag(args, "--only").map(Options::only).unwrap_or_default();
     opts.ask_missing = flag(args, "--ask-missing").map(|n| n.parse()).transpose().context("--ask-missing takes a number")?.unwrap_or(0);
+    if args.contains(&"--keep-synced") {
+        opts.keep_synced = Some(true);
+    }
     let to = flag(args, "--to");
     match args.first().copied() {
-        None => bail!("conductor import <export|folder|spotify|lastfm:USER|deezer:ID> [--dry-run] (see src/import/cli.rs)"),
+        None => bail!("conductor import <export|folder|spotify|lastfm:USER|deezer:ID|a playlist's link> [--dry-run] (see src/import/cli.rs)"),
         Some("list") => {
             for b in jobs::list(&st, None).await? {
                 println!("{}  {:<8} {}  {}", b["id"].as_str().unwrap_or(""), b["status"].as_str().unwrap_or(""), b["source"].as_str().unwrap_or(""), serde_json::to_string(&b["report"]["changes"]).unwrap_or_default());

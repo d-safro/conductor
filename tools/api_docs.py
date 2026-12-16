@@ -80,9 +80,23 @@ EXTENSIONS = {
                       [("importUpload", "POST, the export as the body, name = its file name (no answer shape "
                         "recorded: see getImport)."),
                        ("importOnline", "source = spotify | lastfm | deezer, account: read from the service."),
+                       ("importLink", "url: a playlist's or album's link as Share gives it (Spotify, Apple Music, "
+                        "Deezer, TIDAL; a Deezer profile's), read from that service. It waits at its preview like "
+                        "the others; start = true brings it in at once (askMissing, keepSynced as for startImport). "
+                        "A playlist remembers its link: the same link updates the playlist it made. Version 2."),
                        ("getImports", "Your imports."), ("getImport", "id: one, with its report."),
-                       ("startImport", "id, kinds, askMissing: bring it in."), ("undoImport", "id: take it back."),
-                       ("deleteImport", "id: forget it.")], ""),
+                       ("startImport", "id, kinds, askMissing (a number, or all), keepSynced (a linked playlist is "
+                        "read again every `link_sync_hours`): bring it in."),
+                       ("undoImport", "id: take it back."),
+                       ("deleteImport", "id: forget it."),
+                       ("getLinkedPlaylists", "Your playlists that came from a link (id: only that playlist), each "
+                        "with where from, how many songs it has there and here, and how many are on their way; the "
+                        "services whose links this server reads (ready, or a note saying what's missing); canAsk: "
+                        "songs you don't have can be asked for. Version 2."),
+                       ("updateLinkedPlaylist", "id (the playlist), keepSynced: keep it up to date, or stop; sync = "
+                        "true: read it again now (the import doing it is in the answer). Version 2."),
+                       ("unlinkPlaylist", "id: forget where the playlist came from (it stays as it is). Version 2.")],
+                      ""),
     "encore.songId": ("Pitch: what's playing? A short recording is matched against your own library "
                       "(`songid_url`).", [("identifySong", "POST, the recording as the body.")], ""),
     "encore.automix": ("Automix: each song's intro, outro and tempo, from the mix analyzer (`mixinfo_dir`).",

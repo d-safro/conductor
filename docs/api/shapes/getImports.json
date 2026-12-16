@@ -8,6 +8,9 @@
   "imports.import[]": [
     "object"
   ],
+  "imports.import[].auto": [
+    "boolean"
+  ],
   "imports.import[].created": [
     "number"
   ],
@@ -25,6 +28,9 @@
   "imports.import[].id": [
     "string"
   ],
+  "imports.import[].link": [
+    "null"
+  ],
   "imports.import[].options": [
     "object"
   ],
@@ -37,8 +43,14 @@
   "imports.import[].options.askMissing": [
     "number"
   ],
+  "imports.import[].options.auto": [
+    "boolean"
+  ],
   "imports.import[].options.counts": [
     "boolean"
+  ],
+  "imports.import[].options.keepSynced": [
+    "null"
   ],
   "imports.import[].options.liked": [
     "boolean"
@@ -82,6 +94,27 @@
   "imports.import[].report.changes.hearts": [
     "number"
   ],
+  "imports.import[].report.changes.lists": [
+    "array"
+  ],
+  "imports.import[].report.changes.lists[]": [
+    "object"
+  ],
+  "imports.import[].report.changes.lists[].id": [
+    "string"
+  ],
+  "imports.import[].report.changes.lists[].missing": [
+    "number"
+  ],
+  "imports.import[].report.changes.lists[].name": [
+    "string"
+  ],
+  "imports.import[].report.changes.lists[].new": [
+    "boolean"
+  ],
+  "imports.import[].report.changes.lists[].songs": [
+    "number"
+  ],
   "imports.import[].report.changes.playlistsNew": [
     "number"
   ],
@@ -108,6 +141,9 @@
   ],
   "imports.import[].report.found": [
     "object"
+  ],
+  "imports.import[].report.found.albumSongs": [
+    "number"
   ],
   "imports.import[].report.found.albums": [
     "number"
@@ -144,6 +180,9 @@
   ],
   "imports.import[].report.matched": [
     "object"
+  ],
+  "imports.import[].report.matched.albumSongs": [
+    "number"
   ],
   "imports.import[].report.matched.albums": [
     "number"

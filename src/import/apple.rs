@@ -100,7 +100,7 @@ fn itunes(lib: &Value, out: &mut Parsed) {
             .flatten()
             .filter_map(|i| i["Track ID"].as_i64().and_then(|id| by_id.get(&id)).cloned())
             .collect();
-        out.playlists.push(Playlist { name: s(p, "Name").to_string(), description: s(p, "Description").to_string(), songs });
+        out.playlists.push(Playlist { name: s(p, "Name").to_string(), description: s(p, "Description").to_string(), songs, source: None });
     }
 }
 
@@ -179,6 +179,7 @@ fn privacy_playlists(v: &Value, tracks: &HashMap<String, Song>, out: &mut Parsed
             name: name.to_string(),
             description: pick(p, &["Description"]).as_str().unwrap_or("").to_string(),
             songs,
+            source: None,
         });
     }
 }
