@@ -62,6 +62,9 @@
   "albumList.album[].id": [
     "string"
   ],
+  "albumList.album[].inLibrary": [
+    "boolean"
+  ],
   "albumList.album[].isCompilation": [
     "boolean"
   ],

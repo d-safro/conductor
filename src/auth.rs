@@ -59,15 +59,28 @@ pub struct User {
     pub name: String,
     pub password_enc: String,
     pub is_admin: bool,
+    /// has its own library instead of sharing the server's (see `crate::shelf`)
+    #[sqlx(default)]
+    pub own_library: bool,
 }
 
+/// The columns of [`User`] (`u`: the table's name or alias).
+pub const USER_COLS: &str = "id, name, password_enc, is_admin, library_mode = 'own' AS own_library";
+
+/// A new account that shares the server's library.
 pub async fn create_user(db: &Db, s: &Secrets, name: &str, password: &str, admin: bool) -> Result<String> {
+    create_user_with(db, s, name, password, admin, false).await
+}
+
+/// A new account. `own_library`: it starts with an empty library of its own instead of sharing the server's.
+pub async fn create_user_with(db: &Db, s: &Secrets, name: &str, password: &str, admin: bool, own_library: bool) -> Result<String> {
     let id = db::random_id();
-    sqlx::query("INSERT INTO user (id, name, password_enc, is_admin, created_at) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT INTO user (id, name, password_enc, is_admin, library_mode, created_at) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(&id)
         .bind(name)
         .bind(s.encrypt(password))
         .bind(admin)
+        .bind(if own_library { "own" } else { "shared" })
         .bind(db::now())
         .execute(db)
         .await?;
@@ -97,7 +110,7 @@ pub async fn set_password(db: &Db, s: &Secrets, name: &str, password: &str) -> R
 }
 
 pub async fn user_by_name(db: &Db, name: &str) -> Result<Option<User>> {
-    Ok(sqlx::query_as("SELECT id, name, password_enc, is_admin FROM user WHERE name = ?").bind(name).fetch_optional(db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM user WHERE name = ?"))).bind(name).fetch_optional(db).await?)
 }
 
 /// The user, if this is their password (for sign-ins that send the password itself).
@@ -200,7 +213,8 @@ pub async fn login(db: &Db, secrets: &Secrets, c: Credentials<'_>) -> Result<Use
         }
         let h = sha256(key);
         let u: Option<User> = sqlx::query_as(
-            "SELECT u.id, u.name, u.password_enc, u.is_admin FROM api_key k JOIN user u ON u.id = k.user_id WHERE k.hash = ?",
+            "SELECT u.id, u.name, u.password_enc, u.is_admin, u.library_mode = 'own' AS own_library
+               FROM api_key k JOIN user u ON u.id = k.user_id WHERE k.hash = ?",
         )
         .bind(&h)
         .fetch_optional(db)

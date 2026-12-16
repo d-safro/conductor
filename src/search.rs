@@ -764,8 +764,9 @@ pub async fn names(st: &AppState) -> Arc<Names> {
     }
 }
 
-/// The ids of the library songs that match `text`, best first (the guest pages' search).
-pub async fn song_ids(st: &AppState, text: &str, limit: usize) -> Vec<String> {
+/// The ids of the songs of a library (`mine`: the host's, see `crate::shelf`) that match `text`, best first (the
+/// guest pages' search).
+pub async fn song_ids(st: &AppState, text: &str, limit: usize, mine: crate::shelf::Has) -> Vec<String> {
     let q = Query::parse(text);
     if !q.has_names() {
         return vec![];
@@ -773,7 +774,7 @@ pub async fn song_ids(st: &AppState, text: &str, limit: usize) -> Vec<String> {
     let names = names(st).await;
     tokio::task::spawn_blocking(move || {
         let found = names.find(&q, &Want { songs: true, ..Default::default() }, &HashMap::new());
-        names.song_ids(&found.songs[..found.songs.len().min(limit)])
+        found.songs.iter().map(|i| &names.songs[*i as usize].id).filter(|id| mine.has(id)).take(limit).cloned().collect()
     })
     .await
     .unwrap_or_default()
@@ -1049,7 +1050,8 @@ fn line_with(body: &str, words: &[Vec<String>]) -> String {
 /// Songs whose lyrics have `text`: the words in a row first, then all of them anywhere (misspelt ones corrected,
 /// the last one as far as it's typed); when nothing has them all and there are four or more, all but one.
 /// `libs`: only songs of these music folders (their numbers, comma-separated, checked by the caller).
-pub async fn lyric_hits(st: &AppState, text: &str, libs: Option<&str>, limit: usize, offset: usize) -> Vec<LyricHit> {
+/// `mine`: SQL that says whether the song `t` is in the asker's library (see `crate::shelf`); those come first.
+pub async fn lyric_hits(st: &AppState, text: &str, libs: Option<&str>, mine: Option<&str>, limit: usize, offset: usize) -> Vec<LyricHit> {
     let folded = fold(text);
     let words: Vec<&str> = folded.split(' ').filter(|w| !w.is_empty()).take(24).collect();
     if words.is_empty() || limit == 0 {
@@ -1077,11 +1079,12 @@ pub async fn lyric_hits(st: &AppState, text: &str, libs: Option<&str>, limit: us
     }
     asks.push(all_but(None));
     let in_libs = libs.map(|ids| format!("AND t.library_id IN ({ids})")).unwrap_or_default();
+    let mine_first = mine.filter(|m| *m != "1").map(|m| format!("({m}) DESC,")).unwrap_or_default();
     let sql = format!(
         "SELECT lt.track_id, lt.body FROM lyrics_fts JOIN lyrics_text lt ON lt.id = lyrics_fts.rowid
            JOIN track t ON t.id = lt.track_id
           WHERE lyrics_fts MATCH ? AND t.missing_since IS NULL {in_libs}
-          ORDER BY lyrics_fts.rank, lt.track_id LIMIT {}",
+          ORDER BY {mine_first} lyrics_fts.rank, lt.track_id LIMIT {}",
         offset + limit
     );
     let mut found: Vec<(String, String)> = vec![];

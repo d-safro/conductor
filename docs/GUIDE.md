@@ -83,6 +83,25 @@ Use the server address (`http://<server>:4533`), your user name and password.
 - **In a browser:** Recital, the built-in player, is at `/`; Podium, the admin page, at `/admin`.
 - An app that only knows API keys: make one in Podium › Users, or with `conductor apikey NAME`.
 
+## Accounts for other people
+
+Everyone gets their own account: their own hearts, playlists, play counts, queue and mixes, on the one set of music.
+Add people in Podium › Users (or in Encore's settings, or `conductor user add NAME`).
+
+Each account has one of two kinds of library:
+
+- **The shared library:** everything on the server. Your own account has this, and so does every account made
+  before 1.11; an upgrade changes nothing for them.
+- **Their own library:** it starts empty and lists only what that person adds: a heart, 4 or 5 stars, a playlist of
+  theirs, a song they ask for, or "Add to my library". They can still search the whole server and play anything on
+  it; nothing is copied, and what they add or take out never changes anyone else's library. Podium › Users offers
+  this when you add someone (`conductor user add NAME --own-library`).
+
+Podium › Users switches an account between the two at any time: to its own library keeping everything it sees now,
+or keeping only its hearts and playlists; and back to the shared library, which is all there again. A song fetched
+only for people with their own library isn't put in the shared one; if they all take it out again, Podium lists it
+under "Songs in nobody's library", to delete or to add to the shared library.
+
 ## Reach it from elsewhere
 
 The safest way is a private network such as **Tailscale**: install it on the server and your phone, and use the

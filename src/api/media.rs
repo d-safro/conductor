@@ -146,13 +146,18 @@ fn zip_name(s: &str) -> String {
 /// sent (stored, not compressed: music is compressed already), so nothing is built in memory or on disk.
 async fn zip_of(c: &Ctx, id: &str, artist: bool) -> Result<Reply, ApiError> {
     let (cond, title) = if artist {
-        let a = items::artists_where(c, "ar.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Artist"))?;
+        let a = items::artists_any(c, "ar.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Artist"))?;
         ("al.artist_id = ?", a.name)
     } else {
-        let a = items::albums_where(c, "al.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Album"))?;
+        let a = items::albums_any(c, "al.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Album"))?;
         ("t.album_id = ?", format!("{} - {}", a.artist_name, a.name))
     };
-    let songs = items::tracks_where(c, cond, &[id], "ORDER BY al.year, al.sort_name, al.id, COALESCE(t.disc, 1), t.number, t.sort_title").await?;
+    // the songs of it in your library; all of them when it isn't in your library at all
+    let order = "ORDER BY al.year, al.sort_name, al.id, COALESCE(t.disc, 1), t.number, t.sort_title";
+    let mut songs = items::tracks_where(c, cond, &[id], order).await?;
+    if songs.is_empty() {
+        songs = items::tracks_any(c, cond, &[id], order).await?;
+    }
     let discs: std::collections::HashMap<&str, i64> = songs.iter().fold(Default::default(), |mut m, t| {
         let e = m.entry(t.album_id.as_str()).or_insert(0);
         *e = (*e).max(t.disc.unwrap_or(1));
@@ -595,7 +600,7 @@ pub async fn lyrics_by_song(c: &Ctx) -> Result<Reply, ApiError> {
 pub async fn lyrics(c: &Ctx) -> Result<Reply, ApiError> {
     let artist = c.p.get("artist").unwrap_or("");
     let title = c.p.get("title").unwrap_or("");
-    let found = items::tracks_where(
+    let found = items::tracks_any(
         c,
         "t.title = ? COLLATE NOCASE AND (? = '' OR t.artist_name = ? COLLATE NOCASE)",
         &[title, artist, artist],

@@ -65,6 +65,9 @@
   "artist.album[].id": [
     "string"
   ],
+  "artist.album[].inLibrary": [
+    "boolean"
+  ],
   "artist.album[].isCompilation": [
     "boolean"
   ],
@@ -136,6 +139,9 @@
   ],
   "artist.id": [
     "string"
+  ],
+  "artist.inLibrary": [
+    "boolean"
   ],
   "artist.musicBrainzId": [
     "string"

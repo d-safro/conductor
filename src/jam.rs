@@ -246,7 +246,8 @@ async fn search(
     if text.chars().count() < 2 {
         return Json(json!({ "songs": [] })).into_response();
     }
-    let songs = find_songs(&st, &text, 20).await;
+    let owner = st.live.lock().jams.get(&token).map(|j| j.owner_id.clone()).unwrap_or_default();
+    let songs = find_songs(&st, &owner, &text, 20).await;
     if let Some(j) = st.live.lock().jams.get_mut(&token) {
         j.covers.extend(songs.iter().filter_map(|s| s["cover"].as_str().map(String::from)));
     }
@@ -255,8 +256,10 @@ async fn search(
 
 /// Library songs that match what a guest typed, best first (for the guest pages): misspelt words and missing
 /// accents are forgiven, as in the apps' search (`crate::search`).
-pub async fn find_songs(st: &AppState, text: &str, limit: i64) -> Vec<Value> {
-    let ids = crate::search::song_ids(st, text, limit.max(0) as usize).await;
+/// `host`: whose library the guests search (the Jam's host, the playlist's owner).
+pub async fn find_songs(st: &AppState, host: &str, text: &str, limit: i64) -> Vec<Value> {
+    let mine = crate::shelf::Scope::of_user(&st.db, host).await.has(&st.db, crate::shelf::Kind::Song).await;
+    let ids = crate::search::song_ids(st, text, limit.max(0) as usize, mine).await;
     if ids.is_empty() {
         return vec![];
     }

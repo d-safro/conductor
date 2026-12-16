@@ -3,22 +3,45 @@
 use serde_json::{Value, json};
 
 use super::{ApiError, Ctx};
-use crate::db::iso;
+use crate::{db::iso, shelf::Scope};
 
-/// Songs with their album artist and this user's plays, rating and star. Bind the user id first.
-pub const TRACK_SELECT: &str = "SELECT t.*, al.artist_id AS album_artist_id, al.artist_name AS album_artist_name,
-       an.play_count, an.last_played, an.rating, an.starred_at
+/// Songs with their album artist, this user's plays, rating and star, and whether they're in the user's library.
+/// Bind the user id first.
+fn track_select(scope: &Scope) -> String {
+    format!(
+        "SELECT t.*, al.artist_id AS album_artist_id, al.artist_name AS album_artist_name,
+       an.play_count, an.last_played, an.rating, an.starred_at, {} AS in_library
   FROM track t JOIN album al ON al.id = t.album_id
-  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'track' AND an.item_id = t.id";
+  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'track' AND an.item_id = t.id",
+        scope.track("t")
+    )
+}
 
-pub const ALBUM_SELECT: &str = "SELECT al.*, an.play_count, an.last_played, an.rating, an.starred_at
+/// Albums, with the songs of them that are in the user's library (`lib_songs`, `lib_ms`).
+fn album_select(scope: &Scope) -> String {
+    let (songs, ms) = if scope.is_all() { ("al.song_count".into(), "al.duration_ms".into()) } else { scope.album_songs("al") };
+    format!(
+        "SELECT al.*, an.play_count, an.last_played, an.rating, an.starred_at, {songs} AS lib_songs, {ms} AS lib_ms
   FROM album al
-  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'album' AND an.item_id = al.id";
+  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'album' AND an.item_id = al.id"
+    )
+}
 
-pub const ARTIST_SELECT: &str = "SELECT ar.*, an.rating, an.starred_at,
-       (SELECT id FROM album a WHERE a.artist_id = ar.id AND a.song_count > 0 ORDER BY a.year DESC LIMIT 1) AS cover_album
+/// Artists, with how many of their albums are in the user's library (`lib_albums`).
+fn artist_select(scope: &Scope) -> String {
+    let newest = |also: &str| format!("(SELECT id FROM album a WHERE a.artist_id = ar.id AND a.song_count > 0 {also} ORDER BY a.year DESC LIMIT 1)");
+    let (albums, cover) = if scope.is_all() {
+        ("ar.album_count".to_string(), newest(""))
+    } else {
+        // a picture from an album of yours, when you have one
+        (scope.artist_albums("ar"), format!("COALESCE({}, {})", newest(&format!("AND {}", scope.album("a"))), newest("")))
+    };
+    format!(
+        "SELECT ar.*, an.rating, an.starred_at, {cover} AS cover_album, {albums} AS lib_albums
   FROM artist ar
-  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'artist' AND an.item_id = ar.id";
+  LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'artist' AND an.item_id = ar.id"
+    )
+}
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TrackRow {
@@ -65,6 +88,8 @@ pub struct TrackRow {
     pub last_played: Option<i64>,
     pub rating: Option<i64>,
     pub starred_at: Option<i64>,
+    /// in the user's library (see `crate::shelf`); a song that isn't can still be played, and added
+    pub in_library: bool,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -85,6 +110,10 @@ pub struct AlbumRow {
     pub last_played: Option<i64>,
     pub rating: Option<i64>,
     pub starred_at: Option<i64>,
+    /// the songs of it in the user's library, and their length (0: the album isn't in the library; then
+    /// `song_count` and `duration_ms` are the server's)
+    pub lib_songs: i64,
+    pub lib_ms: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -97,6 +126,8 @@ pub struct ArtistRow {
     pub rating: Option<i64>,
     pub starred_at: Option<i64>,
     pub cover_album: Option<String>,
+    /// the albums of theirs in the user's library (0: none; then `album_count` is the server's)
+    pub lib_albums: i64,
 }
 
 impl TrackRow {
@@ -182,6 +213,9 @@ pub fn song_json(t: &TrackRow) -> Value {
     if let Some(s) = t.starred_at {
         put(&mut v, "starred", iso(s));
     }
+    if !t.in_library {
+        put(&mut v, "inLibrary", false); // on the server, not in your library (encore.library)
+    }
     v
 }
 
@@ -196,8 +230,8 @@ pub fn album_json(a: &AlbumRow) -> Value {
         "artist": a.artist_name,
         "artistId": a.artist_id,
         "coverArt": a.id,
-        "songCount": a.song_count,
-        "duration": a.duration_ms / 1000,
+        "songCount": if a.lib_songs > 0 { a.lib_songs } else { a.song_count },
+        "duration": if a.lib_songs > 0 { a.lib_ms } else { a.duration_ms } / 1000,
         "created": iso(a.created_at),
         "playCount": a.play_count.unwrap_or(0),
         "userRating": a.rating.unwrap_or(0),
@@ -231,6 +265,9 @@ pub fn album_json(a: &AlbumRow) -> Value {
     if let Some(s) = a.starred_at {
         put(&mut v, "starred", iso(s));
     }
+    if a.lib_songs == 0 {
+        put(&mut v, "inLibrary", false);
+    }
     v
 }
 
@@ -238,12 +275,15 @@ pub fn artist_json(a: &ArtistRow) -> Value {
     let mut v = json!({
         "id": a.id,
         "name": a.name,
-        "albumCount": a.album_count,
+        "albumCount": if a.lib_albums > 0 { a.lib_albums } else { a.album_count },
         "userRating": a.rating.unwrap_or(0),
         "musicBrainzId": a.mbid.clone().unwrap_or_default(),
         "sortName": a.sort_name,
         "roles": if a.album_count > 0 { json!(["albumartist", "artist"]) } else { json!(["artist"]) },
     });
+    if a.lib_albums == 0 && a.album_count > 0 {
+        put(&mut v, "inLibrary", false);
+    }
     if let Some(c) = &a.cover_album {
         put(&mut v, "coverArt", c.clone());
     }
@@ -253,8 +293,16 @@ pub fn artist_json(a: &ArtistRow) -> Value {
     v
 }
 
+/// Songs of the user's library that match (`library=server`: of the whole server). For the songs of a playlist, a
+/// queue or a list of ids, which may be anyone's, there's [`tracks_any`].
 pub async fn tracks_where(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<TrackRow>, ApiError> {
-    let sql = format!("{TRACK_SELECT} WHERE t.missing_since IS NULL AND ({cond}) {tail}");
+    let mine = c.lists().track("t");
+    tracks_any(c, &format!("{mine} AND ({cond})"), binds, tail).await
+}
+
+/// Songs on the server that match, in the user's library or not (each says which: `in_library`).
+pub async fn tracks_any(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<TrackRow>, ApiError> {
+    let sql = format!("{} WHERE t.missing_since IS NULL AND ({cond}) {tail}", track_select(&c.scope));
     let mut q = sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(sql.to_string())).bind(&c.user.id);
     for b in binds {
         q = q.bind(*b);
@@ -263,7 +311,7 @@ pub async fn tracks_where(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Re
 }
 
 pub async fn track(c: &Ctx, id: &str) -> Result<TrackRow, ApiError> {
-    let sql = format!("{TRACK_SELECT} WHERE t.id = ?");
+    let sql = format!("{} WHERE t.id = ?", track_select(&c.scope));
     sqlx::query_as::<_, TrackRow>(sqlx::AssertSqlSafe(sql.to_string()))
         .bind(&c.user.id)
         .bind(id)
@@ -272,8 +320,15 @@ pub async fn track(c: &Ctx, id: &str) -> Result<TrackRow, ApiError> {
         .ok_or_else(|| ApiError::not_found("Song"))
 }
 
+/// Albums with a song in the user's library that match.
 pub async fn albums_where(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<AlbumRow>, ApiError> {
-    let sql = format!("{ALBUM_SELECT} WHERE al.song_count > 0 AND ({cond}) {tail}");
+    let mine = c.lists().album("al");
+    albums_any(c, &format!("{mine} AND ({cond})"), binds, tail).await
+}
+
+/// Albums on the server that match, in the user's library or not.
+pub async fn albums_any(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<AlbumRow>, ApiError> {
+    let sql = format!("{} WHERE al.song_count > 0 AND ({cond}) {tail}", album_select(&c.scope));
     let mut q = sqlx::query_as::<_, AlbumRow>(sqlx::AssertSqlSafe(sql.to_string())).bind(&c.user.id);
     for b in binds {
         q = q.bind(*b);
@@ -281,13 +336,36 @@ pub async fn albums_where(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Re
     Ok(q.fetch_all(&c.st.db).await?)
 }
 
+/// Artists with an album in the user's library that match.
 pub async fn artists_where(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<ArtistRow>, ApiError> {
-    let sql = format!("{ARTIST_SELECT} WHERE ({cond}) {tail}");
+    let mine = c.lists().artist("ar");
+    artists_any(c, &format!("{mine} AND ({cond})"), binds, tail).await
+}
+
+/// Artists on the server that match, in the user's library or not.
+pub async fn artists_any(c: &Ctx, cond: &str, binds: &[&str], tail: &str) -> Result<Vec<ArtistRow>, ApiError> {
+    let sql = format!("{} WHERE ({cond}) {tail}", artist_select(&c.scope));
     let mut q = sqlx::query_as::<_, ArtistRow>(sqlx::AssertSqlSafe(sql.to_string())).bind(&c.user.id);
     for b in binds {
         q = q.bind(*b);
     }
     Ok(q.fetch_all(&c.st.db).await?)
+}
+
+/// Of these song ids, the ones in the user's library, in their order (all of them when the library is the server's).
+pub async fn only_mine(c: &Ctx, ids: Vec<String>) -> Vec<String> {
+    let lists = c.lists();
+    if lists.is_all() {
+        return ids;
+    }
+    let mine = lists.has(&c.st.db, crate::shelf::Kind::Song).await;
+    ids.into_iter().filter(|id| mine.has(id)).collect()
+}
+
+/// How many songs to ask a "sounds like" for so that `n` of them are in the user's library: `n` when the library is
+/// the server's, more when it's a part of it.
+pub fn wider(c: &Ctx, n: usize) -> usize {
+    if c.lists().is_all() { n } else { (n * 10).clamp(n, 3000) }
 }
 
 /// Which kind of item an id is.

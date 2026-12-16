@@ -78,7 +78,7 @@ async fn share_json(c: &Ctx, r: &Row) -> Result<Value, ApiError> {
     if !ids.is_empty() {
         let marks = vec!["?"; ids.len()].join(",");
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let rows = items::tracks_where(c, &format!("t.id IN ({marks})"), &refs, "").await?;
+        let rows = items::tracks_any(c, &format!("t.id IN ({marks})"), &refs, "").await?;
         let by_id: HashMap<&str, &items::TrackRow> = rows.iter().map(|t| (t.id.as_str(), t)).collect();
         songs = ids.iter().filter_map(|i| by_id.get(i.as_str())).map(|t| items::song_json(t)).collect();
     }

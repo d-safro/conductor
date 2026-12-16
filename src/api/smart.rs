@@ -260,11 +260,13 @@ pub fn compile(rules: &Value) -> Result<(String, String, Vec<Bind>)> {
 /// The songs a smart playlist holds right now, for its owner.
 pub async fn evaluate(st: &AppState, owner: &str, rules: &Value) -> Result<Vec<String>> {
     let (wh, tail, binds) = compile(rules)?;
+    // of the owner's library: their own, or the shared one (crate::shelf)
+    let mine = crate::shelf::Scope::of_user(&st.db, owner).await.track("t");
     let sql = format!(
         "WITH me(uid) AS (SELECT ?)
          SELECT t.id FROM track t JOIN album al ON al.id = t.album_id
          LEFT JOIN annotation an ON an.user_id = (SELECT uid FROM me) AND an.item_kind = 'track' AND an.item_id = t.id
-         WHERE t.missing_since IS NULL AND {wh} {tail}"
+         WHERE t.missing_since IS NULL AND {mine} AND {wh} {tail}"
     );
     let mut q = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql.to_string())).bind(owner);
     for b in binds {

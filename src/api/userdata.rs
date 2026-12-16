@@ -34,6 +34,9 @@ pub async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
     if targets.is_empty() {
         return Err(ApiError::missing("id"));
     }
+    // a heart on a song or an album puts it in your library (the database does that, wherever a heart comes
+    // from: see migration 0032); your other apps hear when it did
+    let mine_before = if on && !c.scope.is_all() { library_size(c).await? } else { 0 };
     for (k, id) in targets {
         if on {
             annotate(c, k, &id, "starred_at = COALESCE(starred_at, ?)", Some(now())).await?;
@@ -41,14 +44,26 @@ pub async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
             annotate(c, k, &id, "starred_at = NULL", None).await?;
         }
     }
+    if on && !c.scope.is_all() && library_size(c).await? != mine_before {
+        crate::shelf::changed(&c.st, &c.user.id);
+    }
     empty()
+}
+
+/// How many songs the user's library holds beyond the shared one (to see whether a heart added any).
+async fn library_size(c: &Ctx) -> Result<i64, ApiError> {
+    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM user_track WHERE user_id = ?").bind(&c.user.id).fetch_one(&c.st.db).await?)
 }
 
 pub async fn set_rating(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?;
     let r = c.p.int("rating").ok_or_else(|| ApiError::missing("rating"))?.clamp(0, 5);
     let k = items::kind_of(c, id).await?.ok_or_else(|| ApiError::not_found("Item"))?;
+    let mine_before = if r >= 4 && !c.scope.is_all() { library_size(c).await? } else { 0 };
     annotate(c, k, id, "rating = ?", Some(r)).await?;
+    if r >= 4 && !c.scope.is_all() && library_size(c).await? != mine_before {
+        crate::shelf::changed(&c.st, &c.user.id);
+    }
     empty()
 }
 
@@ -253,7 +268,7 @@ pub async fn playlist(c: &Ctx) -> Result<Reply, ApiError> {
     }
     let p = load_playlist(c, id).await?;
     let songs =
-        items::tracks_where(c, "t.id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)", &[&p.id], "").await?;
+        items::tracks_any(c, "t.id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)", &[&p.id], "").await?;
     let order: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
         .bind(&p.id)
         .fetch_all(&c.st.db)
@@ -283,10 +298,12 @@ async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError>
 
 pub async fn create_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let songs: Vec<String> = c.p.all("songId").into_iter().map(String::from).collect();
+    let mut before: Vec<String> = vec![];
     let pid = if let Some(existing) = c.p.get("playlistId") {
         let p = load_playlist(c, existing).await?;
         owns(c, &p)?;
         not_smart(&p)?;
+        before = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ?").bind(&p.id).fetch_all(&c.st.db).await?;
         if let Some(n) = c.p.get("name") {
             sqlx::query("UPDATE playlist SET name = ? WHERE id = ?").bind(n).bind(&p.id).execute(&c.st.db).await?;
         }
@@ -306,9 +323,12 @@ pub async fn create_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     };
     set_entries(c, &pid, &songs).await?;
     let p = load_playlist(c, &pid).await?;
+    // the songs new to the playlist are in its owner's library (one taken out of the library since stays out)
+    let new: Vec<String> = songs.iter().filter(|s| !before.contains(s)).cloned().collect();
+    crate::shelf::add_and_tell(&c.st, &p.owner_id, &new).await?;
     c.st.live.playlist_changed(&p.owner_id, &pid, false);
     let mut v = playlist_json(&p);
-    let rows = items::tracks_where(c, "t.id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)", &[&pid], "").await?;
+    let rows = items::tracks_any(c, "t.id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)", &[&pid], "").await?;
     v["entry"] = songs.iter().filter_map(|id| rows.iter().find(|t| &t.id == id)).map(items::song_json).collect::<Vec<_>>().into();
     ok(json!({ "playlist": v }))
 }
@@ -356,8 +376,11 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
             }
             place += 1;
         }
-        keep.extend(add.into_iter().map(String::from));
+        keep.extend(add.iter().map(|s| s.to_string()));
         set_entries(c, &p.id, &keep).await?;
+        // songs added to a playlist are in its owner's library
+        let added: Vec<String> = add.into_iter().map(String::from).collect();
+        crate::shelf::add_and_tell(&c.st, &p.owner_id, &added).await?;
     } else {
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&p.id).execute(&c.st.db).await?;
     }

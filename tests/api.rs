@@ -137,6 +137,23 @@ impl Server {
         r
     }
 
+    /// A call as someone else (their password given plainly).
+    async fn call_as(&self, user: &str, pass: &str, method: &str, params: &[(&str, &str)]) -> Value {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", user), ("p", pass), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        let r: Value = self.http.get(format!("{}/rest/{method}.view?{}", self.base, q.finish())).send().await.unwrap().json().await.unwrap();
+        let r = r["subsonic-response"].clone();
+        contract::observe(method, &r);
+        r
+    }
+
+    async fn ok_as(&self, user: &str, pass: &str, method: &str, params: &[(&str, &str)]) -> Value {
+        let r = self.call_as(user, pass, method, params).await;
+        assert_eq!(r["status"], "ok", "{method} as {user}: {r}");
+        r
+    }
+
     async fn st_user(&self) -> String {
         sqlx::query_scalar("SELECT id FROM user WHERE name = ?").bind(USER).fetch_one(&self.st.db).await.unwrap()
     }
@@ -507,7 +524,7 @@ async fn search_forgives_typos_and_finds_songs_by_their_lyrics() {
     assert!(names(&find("bohemian").await, "song", "title").is_empty(), "the names are read again after a scan");
 
     // the guest pages' search (Jam, shared playlists) forgives the same way
-    let songs = conductor::jam::find_songs(&s.st, "beyonse formation", 5).await;
+    let songs = conductor::jam::find_songs(&s.st, "", "beyonse formation", 5).await;
     assert_eq!(songs[0]["title"], "Formation");
 }
 
@@ -5751,7 +5768,7 @@ async fn search_ignores_case_in_any_alphabet() {
     assert_eq!(titles(&s.ok("search3", &[("query", "СОЛНЦЕ кино")]).await), ["Звезда по имени Солнце"]);
     assert_eq!(titles(&s.ok("search3", &[("query", "группа КРОВИ")]).await).len(), 2, "the album's name");
     // the guest pages (Jam, Chorus) search the same way
-    let found = conductor::jam::find_songs(&s.st, "кино звезда", 10).await;
+    let found = conductor::jam::find_songs(&s.st, "", "кино звезда", 10).await;
     assert_eq!(found.len(), 1, "{found:?}");
     // A-Z as before; signs count for nothing (a backslash, a %), and signs alone find nothing (not everything)
     assert_eq!(titles(&s.ok("search3", &[("query", "alpha ONE")]).await), ["One"]);
@@ -6359,4 +6376,273 @@ async fn an_admin_removes_a_song_for_good() {
     let r = s.ok("removeSongs", &[("id", &id), ("confirm", "permanently")]).await;
     assert_eq!(r["songsRemoved"]["removed"][0], id.as_str());
     assert!(!s.music.join("A/B/Gone.flac").exists() && s.music.join("A/B/Stays.flac").is_file());
+}
+
+/// The titles of the songs in an answer's list, sorted.
+fn song_titles(list: &Value) -> Vec<String> {
+    let mut t: Vec<String> = list.as_array().into_iter().flatten().map(|x| x["title"].as_str().unwrap_or("").to_string()).collect();
+    t.sort();
+    t
+}
+
+#[tokio::test]
+async fn each_account_can_have_its_own_library() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let all = s.ok("search3", &[("query", ""), ("songCount", "50")]).await["searchResult3"]["song"].clone();
+    let id_of = |title: &str| all.as_array().unwrap().iter().find(|x| x["title"] == title).unwrap()["id"].as_str().unwrap().to_string();
+    let (one, two, three) = (id_of("One"), id_of("Two"), id_of("Three"));
+    let first_album = all.as_array().unwrap().iter().find(|x| x["title"] == "One").unwrap()["albumId"].as_str().unwrap().to_string();
+    let second_album = all.as_array().unwrap().iter().find(|x| x["title"] == "Three").unwrap()["albumId"].as_str().unwrap().to_string();
+
+    // the account that was there shares the server's library: everything, and nothing is flagged
+    let lib = s.ok("getLibrary", &[]).await["library"].clone();
+    assert_eq!((lib["own"].as_bool(), lib["songCount"].as_i64(), lib["serverSongCount"].as_i64()), (Some(false), Some(3), Some(3)), "{lib}");
+    assert!(all.as_array().unwrap().iter().all(|x| x.get("inLibrary").is_none()), "{all}");
+    assert_eq!(s.ok("getUser", &[("username", USER)]).await["user"]["ownLibrary"], false);
+
+    // Ann gets her own library: it starts empty, though every song is on the server
+    s.ok("createUser", &[("username", "ann"), ("password", "ann pass 1"), ("ownLibrary", "true")]).await;
+    assert_eq!(s.ok("getUser", &[("username", "ann")]).await["user"]["ownLibrary"], true);
+    let ann = async |m: &str, p: &[(&str, &str)]| s.ok_as("ann", "ann pass 1", m, p).await;
+    let lib = ann("getLibrary", &[]).await["library"].clone();
+    assert_eq!((lib["own"].as_bool(), lib["songCount"].as_i64(), lib["albumCount"].as_i64(), lib["serverSongCount"].as_i64()), (Some(true), Some(0), Some(0), Some(3)), "{lib}");
+    let r = ann("search3", &[("query", "")]).await;
+    assert!(r["searchResult3"]["song"].as_array().is_none_or(|a| a.is_empty()), "{r}");
+    assert!(r["searchResult3"]["album"].as_array().is_none_or(|a| a.is_empty()), "{r}");
+    assert!(ann("getAlbumList2", &[("type", "alphabeticalByName")]).await["albumList2"]["album"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(ann("getArtists", &[]).await["artists"]["index"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(ann("getGenres", &[]).await["genres"]["genre"].as_array().is_none_or(|a| a.is_empty()));
+    assert!(ann("getRandomSongs", &[]).await["randomSongs"]["song"].as_array().is_none_or(|a| a.is_empty()));
+
+    // she finds what the server has by name (marked as not hers), can list all of it, and can play any of it
+    let r = ann("search3", &[("query", "One")]).await;
+    assert_eq!((r["searchResult3"]["song"][0]["title"].as_str(), r["searchResult3"]["song"][0]["inLibrary"].as_bool()), (Some("One"), Some(false)), "{r}");
+    let r = ann("search3", &[("query", "First Album")]).await;
+    assert_eq!(r["searchResult3"]["album"][0]["inLibrary"], false, "{r}");
+    let r = ann("search3", &[("query", ""), ("library", "server")]).await;
+    assert_eq!(song_titles(&r["searchResult3"]["song"]), ["One", "Three", "Two"]);
+    assert!(r["searchResult3"]["song"].as_array().unwrap().iter().all(|x| x["inLibrary"] == false), "{r}");
+    let r = ann("getAlbum", &[("id", &first_album)]).await;
+    assert_eq!(song_titles(&r["album"]["song"]), ["One", "Two"], "an album she has nothing of shows what's on the server");
+    assert_eq!(r["album"]["inLibrary"], false);
+    let audio = s.http.get(format!("{}/rest/stream.view?u=ann&p=ann%20pass%201&v=1.16.1&c=test&f=json&id={one}", s.base)).send().await.unwrap();
+    assert!(audio.status().is_success() && audio.headers()["content-type"].to_str().unwrap().starts_with("audio/"));
+
+    // (wherever a song, album or artist is named, one that isn't hers says so)
+    assert_eq!(ann("getSong", &[("id", &one)]).await["song"]["inLibrary"], false);
+    let alpha = ann("search3", &[("query", "Alpha")]).await["searchResult3"]["artist"][0].clone();
+    assert_eq!(alpha["inLibrary"], false, "{alpha}");
+    let r = ann("getArtist", &[("id", alpha["id"].as_str().unwrap())]).await;
+    assert_eq!((r["artist"]["inLibrary"].as_bool(), r["artist"]["album"][0]["inLibrary"].as_bool()), (Some(false), Some(false)), "{r}");
+    let r = ann("getAlbumList2", &[("type", "alphabeticalByName"), ("library", "server")]).await;
+    assert_eq!(r["albumList2"]["album"].as_array().unwrap().iter().filter(|a| a["inLibrary"] == false).count(), 2, "{r}");
+    assert_eq!(ann("getAlbumList", &[("type", "alphabeticalByName"), ("library", "server")]).await["albumList"]["album"].as_array().unwrap().len(), 2);
+    let r = ann("getArtists", &[("library", "server")]).await;
+    assert_eq!(r["artists"]["index"][0]["artist"][0]["inLibrary"], false, "{r}");
+    assert_eq!(ann("getRandomSongs", &[("library", "server")]).await["randomSongs"]["song"].as_array().unwrap().len(), 3);
+    assert_eq!(ann("getSongsByGenre", &[("genre", "Test"), ("library", "server")]).await["songsByGenre"]["song"][0]["inLibrary"], false);
+    assert_eq!(ann("search2", &[("query", "One")]).await["searchResult2"]["song"][0]["inLibrary"], false);
+    assert_eq!(ann("getMusicDirectory", &[("id", &first_album)]).await["directory"]["child"][0]["inLibrary"], false);
+    assert_eq!(ann("getTopSongs", &[("artist", "Alpha")]).await["topSongs"]["song"][0]["inLibrary"], false);
+
+    // a heart puts a song in her library
+    ann("star", &[("id", &one)]).await;
+    let r = ann("search3", &[("query", "")]).await;
+    assert_eq!(song_titles(&r["searchResult3"]["song"]), ["One"]);
+    assert!(r["searchResult3"]["song"][0].get("inLibrary").is_none(), "hers: not flagged {r}");
+    let albums = ann("getAlbumList2", &[("type", "alphabeticalByName")]).await["albumList2"]["album"].clone();
+    assert_eq!((albums.as_array().unwrap().len(), albums[0]["name"].as_str(), albums[0]["songCount"].as_i64()), (1, Some("First Album"), Some(1)), "{albums}");
+    let r = ann("getAlbum", &[("id", &first_album)]).await;
+    assert_eq!(song_titles(&r["album"]["song"]), ["One"], "her album is the songs of it she has");
+    assert!(r["album"].get("inLibrary").is_none());
+    let r = ann("getAlbum", &[("id", &first_album), ("library", "server")]).await;
+    assert_eq!(song_titles(&r["album"]["song"]), ["One", "Two"], "and all of it when asked");
+    assert_eq!(r["album"]["song"].as_array().unwrap().iter().filter(|x| x["inLibrary"] == false).count(), 1);
+    let artists = ann("getArtists", &[]).await;
+    assert_eq!(artists["artists"]["index"][0]["artist"][0]["name"], "Alpha", "{artists}");
+    assert_eq!(artists["artists"]["index"].as_array().unwrap().len(), 1);
+    // search: hers first, then the rest of the server
+    let r = ann("search3", &[("query", "alpha")]).await;
+    let found = r["searchResult3"]["song"].as_array().unwrap();
+    assert_eq!((found[0]["title"].as_str(), found[0].get("inLibrary")), (Some("One"), None), "{r}");
+    assert_eq!((found[1]["title"].as_str(), found[1]["inLibrary"].as_bool()), (Some("Two"), Some(false)), "{r}");
+
+    // so do a rating of 4 or 5, an album added whole, and a song put in a playlist of hers
+    ann("setRating", &[("id", &two), ("rating", "3")]).await;
+    assert_eq!(ann("getLibrary", &[]).await["library"]["songCount"], 1, "3 stars isn't a keeper");
+    ann("setRating", &[("id", &two), ("rating", "5")]).await;
+    assert_eq!(ann("getLibrary", &[]).await["library"]["songCount"], 2);
+    let r = ann("removeFromLibrary", &[("id", &two)]).await;
+    assert_eq!((r["library"]["removed"].as_i64(), r["library"]["songCount"].as_i64()), (Some(1), Some(1)), "{r}");
+    let r = ann("addToLibrary", &[("id", &second_album)]).await;
+    assert_eq!((r["library"]["added"].as_i64(), r["library"]["songCount"].as_i64()), (Some(1), Some(2)), "{r}");
+    let pl = ann("createPlaylist", &[("name", "Hers"), ("songId", &two)]).await["playlist"]["id"].as_str().unwrap().to_string();
+    assert_eq!(song_titles(&ann("search3", &[("query", "")]).await["searchResult3"]["song"]), ["One", "Three", "Two"]);
+
+    // taken out: gone from her lists and her hearts, still in her playlist, still on the server
+    let r = ann("removeFromLibrary", &[("id", &one), ("id", &two)]).await;
+    assert_eq!(r["library"]["removed"], 2, "{r}");
+    assert_eq!(song_titles(&ann("search3", &[("query", "")]).await["searchResult3"]["song"]), ["Three"]);
+    assert!(ann("getStarred2", &[]).await["starred2"]["song"].as_array().is_none_or(|a| a.is_empty()));
+    let entry = ann("getPlaylist", &[("id", &pl)]).await["playlist"]["entry"].clone();
+    assert_eq!((entry[0]["title"].as_str(), entry[0]["inLibrary"].as_bool()), (Some("Two"), Some(false)), "{entry}");
+    assert_eq!(s.call_as("ann", "ann pass 1", "addToLibrary", &[("id", "nothing")]).await["error"]["code"], 70);
+
+    // none of it touched the shared library: the first account sees what it always did, and can't take songs out
+    let r = s.ok("search3", &[("query", ""), ("songCount", "50")]).await;
+    assert_eq!(song_titles(&r["searchResult3"]["song"]), ["One", "Three", "Two"]);
+    assert!(r["searchResult3"]["song"].as_array().unwrap().iter().all(|x| x.get("inLibrary").is_none()));
+    let r = s.ok("removeFromLibrary", &[("id", &one)]).await;
+    assert_eq!((r["library"]["removed"].as_i64(), r["library"]["shared"].as_i64(), r["library"]["songCount"].as_i64()), (Some(0), Some(1), Some(3)), "{r}");
+
+    // an account that shares the library can be given its own: with everything it sees now…
+    s.ok("createUser", &[("username", "ben"), ("password", "ben pass 1")]).await;
+    let ben = async |m: &str, p: &[(&str, &str)]| s.ok_as("ben", "ben pass 1", m, p).await;
+    assert_eq!(ben("getLibrary", &[]).await["library"]["songCount"], 3, "made as accounts always were: the shared library");
+    ben("star", &[("id", &three)]).await;
+    let r = ben("setLibrary", &[("own", "true")]).await;
+    assert_eq!((r["library"]["own"].as_bool(), r["library"]["songCount"].as_i64()), (Some(true), Some(3)), "{r}");
+    // …or with only what's theirs (hearts, high ratings, their playlists); and back to sharing
+    ben("setLibrary", &[("own", "false")]).await;
+    s.ok("createUser", &[("username", "cat"), ("password", "cat pass 1")]).await;
+    let cat = async |m: &str, p: &[(&str, &str)]| s.ok_as("cat", "cat pass 1", m, p).await;
+    cat("star", &[("id", &three)]).await;
+    cat("createPlaylist", &[("name", "Cat's"), ("songId", &two)]).await;
+    s.ok("updateUser", &[("username", "cat"), ("ownLibrary", "true"), ("libraryStart", "mine")]).await;
+    assert_eq!(song_titles(&cat("search3", &[("query", "")]).await["searchResult3"]["song"]), ["Three", "Two"]);
+    s.ok("setLibrary", &[("own", "false"), ("username", "cat")]).await;
+    assert_eq!(cat("getLibrary", &[]).await["library"]["songCount"], 3);
+    // someone who isn't an admin changes only their own
+    assert_eq!(s.call_as("ann", "ann pass 1", "setLibrary", &[("own", "false"), ("username", USER)]).await["error"]["code"], 50);
+    assert_eq!(s.call_as("ann", "ann pass 1", "setLibrary", &[]).await["error"]["code"], 10);
+
+    // a song fetched only for people with their own library is personal: it isn't in the shared library, and
+    // someone sharing it gets it by adding it
+    let me = s.st_user().await;
+    let ann_id: String = sqlx::query_scalar("SELECT id FROM user WHERE name = 'ann'").fetch_one(&s.st.db).await.unwrap();
+    for (key, who) in [("dz-t-1", vec![&ann_id]), ("dz-t-2", vec![&ann_id, &me])] {
+        sqlx::query("INSERT INTO request (key, title, artists_json, status, asked_at) VALUES (?, 'x', '[]', 'done', 1)").bind(key).execute(&s.st.db).await.unwrap();
+        for u in who {
+            sqlx::query("INSERT INTO request_want (key, user_id, star) VALUES (?, ?, 1)").bind(key).bind(u).execute(&s.st.db).await.unwrap();
+        }
+    }
+    conductor::shelf::arrived(&s.st, "dz-t-2", &two).await.unwrap();
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["songCount"], 3, "asked for by someone sharing the library too: shared");
+    conductor::shelf::arrived(&s.st, "dz-t-1", &one).await.unwrap();
+    conductor::catalog::acquire::apply_wants(&s.st, "dz-t-1", &one).await.unwrap();
+    assert_eq!(song_titles(&ann("search3", &[("query", "")]).await["searchResult3"]["song"]), ["One", "Three"], "hers, hearted as she asked");
+    let r = s.ok("search3", &[("query", ""), ("songCount", "50")]).await;
+    assert_eq!(song_titles(&r["searchResult3"]["song"]), ["Three", "Two"], "not in the shared library");
+    let r = s.ok("search3", &[("query", "One")]).await;
+    assert_eq!(r["searchResult3"]["song"][0]["inLibrary"], false, "found by name, marked: {r}");
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["serverSongCount"], 3);
+    s.ok("star", &[("id", &one)]).await;
+    assert_eq!(song_titles(&s.ok("search3", &[("query", ""), ("songCount", "50")]).await["searchResult3"]["song"]), ["One", "Three", "Two"]);
+    // and someone sharing the library can take a personal song out again
+    let r = s.ok("removeFromLibrary", &[("id", &one)]).await;
+    assert_eq!((r["library"]["removed"].as_i64(), r["library"]["songCount"].as_i64()), (Some(1), Some(2)), "{r}");
+
+    // nobody's any more (Ann takes it out too): Podium lists it, to share with everyone or delete
+    assert!(conductor::shelf::unclaimed(&s.st.db).await.unwrap().is_empty());
+    ann("removeFromLibrary", &[("id", &one)]).await;
+    assert!(conductor::shelf::unclaimed(&s.st.db).await.unwrap().is_empty(), "Ben kept it from when the library was his own");
+    ben("removeFromLibrary", &[("id", &one)]).await;
+    assert_eq!(conductor::shelf::unclaimed(&s.st.db).await.unwrap(), std::slice::from_ref(&one));
+    assert_eq!(conductor::shelf::share(&s.st.db, std::slice::from_ref(&one)).await.unwrap(), 1);
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["songCount"], 3);
+
+    // deleting an account takes its library with it, and nobody else's
+    s.ok("deleteUser", &[("username", "ann")]).await;
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_track WHERE user_id = ?").bind(&ann_id).fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["songCount"], 3);
+}
+
+#[tokio::test]
+async fn a_song_fetched_for_someones_own_library_is_theirs() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (s, _tmp) = trial_server(|_| {}).await;
+    auth::create_user_with(&s.st.db, &s.st.secrets, "ann", "ann pass 1", false, true).await.unwrap();
+    let ann = async |m: &str, p: &[(&str, &str)]| s.ok_as("ann", "ann pass 1", m, p).await;
+    // Ann, whose library is her own, hearts a song the server doesn't have: it's fetched, and it's hers
+    ann("star", &[("id", "dz-t-900")]).await;
+    let mut local = String::new();
+    wait_for(
+        async || {
+            let st = ann("getStarred2", &[]).await;
+            local = st["starred2"]["song"][0]["id"].as_str().unwrap_or("").to_string();
+            !local.is_empty() && !local.starts_with("dz-")
+        },
+        "Ann's song to arrive",
+    )
+    .await;
+    assert_eq!(song_titles(&ann("search3", &[("query", "")]).await["searchResult3"]["song"]), ["Psycho Killer"]);
+    assert_eq!(ann("getLibrary", &[]).await["library"]["songCount"], 1);
+    // one file, on the server like any other; the shared library doesn't list it
+    assert!(s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.flac").is_file());
+    let r = s.ok("search3", &[("query", ""), ("songCount", "50")]).await;
+    assert_eq!(song_titles(&r["searchResult3"]["song"]), ["One", "Three", "Two"], "{r}");
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["serverSongCount"], 4);
+    // found by name there, as on the server and not in the library, and played from the same file
+    let r = s.ok("search3", &[("query", "psycho killer")]).await;
+    let hit = r["searchResult3"]["song"].as_array().unwrap().iter().find(|x| x["id"] == local.as_str()).unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(hit["inLibrary"], false, "{r}");
+    assert!(s.http.get(s.url("stream", &[("id", &local)])).send().await.unwrap().status().is_success());
+    // added: listed
+    s.ok("addToLibrary", &[("id", &local)]).await;
+    assert_eq!(s.ok("getLibrary", &[]).await["library"]["songCount"], 4);
+}
+
+#[tokio::test]
+async fn podium_gives_accounts_their_libraries() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use serde_json::json;
+    let s = Server::start().await;
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let api = |p: &str| format!("{}/admin/api/{p}", s.base);
+    let post = |p: &str, body: Value| http.post(api(p)).header("X-Conductor", "1").json(&body).send();
+    assert_eq!(post("login", json!({ "username": USER, "password": PASS })).await.unwrap().status(), 200);
+    // someone new with their own library, someone new sharing it
+    assert_eq!(post("users", json!({ "name": "ann", "password": "ann pass 1", "ownLibrary": true })).await.unwrap().status(), 200);
+    assert_eq!(post("users", json!({ "name": "ben", "password": "ben pass 1" })).await.unwrap().status(), 200);
+    let users = async || -> Vec<(String, bool, i64)> {
+        let v: Value = http.get(api("users")).send().await.unwrap().json().await.unwrap();
+        v.as_array().unwrap().iter().map(|u| (u["name"].as_str().unwrap().to_string(), u["ownLibrary"].as_bool().unwrap(), u["songs"].as_i64().unwrap())).collect()
+    };
+    assert_eq!(users().await, [("ann".into(), true, 0), ("ben".into(), false, 3), (USER.into(), false, 3)]);
+    // Ben gets his own, keeping what he sees; the admin's stays as it is
+    assert_eq!(post("users/ben/library", json!({ "ownLibrary": true })).await.unwrap().status(), 200);
+    assert_eq!(post("users/ann/library", json!({ "ownLibrary": false })).await.unwrap().status(), 200);
+    assert_eq!(users().await, [("ann".into(), false, 3), ("ben".into(), true, 3), (USER.into(), false, 3)]);
+    assert_eq!(post("users/nobody/library", json!({ "ownLibrary": true })).await.unwrap().status(), 404);
+    assert_eq!(http.post(api("users/ann/library")).json(&json!({ "ownLibrary": true })).send().await.unwrap().status(), 403, "changes need the header");
+
+    // a personal song nobody has any more: listed, then shared with everyone or deleted for good
+    let all = s.ok("search3", &[("query", ""), ("songCount", "50")]).await["searchResult3"]["song"].clone();
+    let id_of = |title: &str| all.as_array().unwrap().iter().find(|x| x["title"] == title).unwrap()["id"].as_str().unwrap().to_string();
+    let (one, three) = (id_of("One"), id_of("Three"));
+    sqlx::query("DELETE FROM user_track").execute(&s.st.db).await.unwrap();
+    sqlx::query("UPDATE track SET personal = 1 WHERE id IN (?, ?)").bind(&one).bind(&three).execute(&s.st.db).await.unwrap();
+    let listed: Value = http.get(api("personal")).send().await.unwrap().json().await.unwrap();
+    let mut titles: Vec<&str> = listed.as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap()).collect();
+    titles.sort();
+    assert_eq!(titles, ["One", "Three"], "{listed}");
+    // (a song someone has is left alone, whatever the page sends)
+    let two = id_of("Two");
+    let r: Value = post("personal/share", json!({ "ids": [one, two] })).await.unwrap().json().await.unwrap();
+    assert_eq!(r["shared"], 1, "{r}");
+    let r: Value = post("personal/delete", json!({ "ids": [three, two] })).await.unwrap().json().await.unwrap();
+    assert_eq!(r["removed"], 1, "{r}");
+    assert!(!s.music.join("The Beta Band/Second/01 Three.mp3").exists(), "its file is deleted");
+    assert!(s.music.join("Alpha/First Album/02 Two.flac").is_file());
+    assert_eq!(song_titles(&s.ok("search3", &[("query", ""), ("songCount", "50")]).await["searchResult3"]["song"]), ["One", "Two"]);
+    let listed: Value = http.get(api("personal")).send().await.unwrap().json().await.unwrap();
+    assert!(listed.as_array().unwrap().is_empty());
 }

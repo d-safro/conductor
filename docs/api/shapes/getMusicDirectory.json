@@ -101,6 +101,9 @@
   "directory.child[].id": [
     "string"
   ],
+  "directory.child[].inLibrary": [
+    "boolean"
+  ],
   "directory.child[].isDir": [
     "boolean"
   ],

@@ -720,6 +720,8 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             .await?;
         }
         tx.commit().await?;
+        // shelf: the songs of an imported playlist join its owner's library
+        crate::shelf::add_and_tell(st, user, &l.ids).await?;
         st.live.playlist_changed(user, &id, false);
         c.lists.push(ListChange { id: id.clone(), name: l.name.clone(), new, songs: l.ids.len(), missing: l.missing.len() });
         list_ids.insert(l.name.clone(), id);

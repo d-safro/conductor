@@ -26,6 +26,9 @@
   "user.jukeboxRole": [
     "boolean"
   ],
+  "user.ownLibrary": [
+    "boolean"
+  ],
   "user.playlistRole": [
     "boolean"
   ],

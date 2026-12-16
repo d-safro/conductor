@@ -119,6 +119,9 @@
   "playlist.entry[].id": [
     "string"
   ],
+  "playlist.entry[].inLibrary": [
+    "boolean"
+  ],
   "playlist.entry[].isDir": [
     "boolean"
   ],

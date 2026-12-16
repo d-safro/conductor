@@ -19,7 +19,7 @@ fn enabled(c: &Ctx) -> bool {
 }
 
 fn sub(c: &Ctx, p: Params) -> Ctx {
-    Ctx { st: c.st.clone(), user: c.user.clone(), p, headers: c.headers.clone(), client: c.client.clone(), body: c.body.clone() }
+    Ctx { st: c.st.clone(), user: c.user.clone(), p, headers: c.headers.clone(), client: c.client.clone(), body: c.body.clone(), scope: c.scope.clone() }
 }
 
 fn sv<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -373,6 +373,7 @@ async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
 async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
     let mut albums: Vec<String> = vec![];
+    let mut here: Vec<String> = vec![];
     for (k, v) in &c.p.0 {
         let is_item = ["id", "albumId", "artistId"].contains(&k.as_str());
         if !(is_item && is_dz(v)) {
@@ -396,10 +397,16 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
                     }
                     continue;
                 }
-                if catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await.is_none() {
-                    catalog::ask_for_album(&c.st, &k, &c.user.id).await?;
+                match catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await {
+                    None => {
+                        catalog::ask_for_album(&c.st, &k, &c.user.id).await?;
+                    }
+                    Some(s) => here.push(s.id), // the server has it
                 }
             }
+            // the songs of it that are on the server already join your library with the rest
+            crate::shelf::add_and_tell(&c.st, &c.user.id, &here).await?;
+            here.clear();
             // the album as you have it, if you have some of it already
             let al = c.st.catalog.dz.get(&format!("album/{a}"), &[]).await;
             albums.extend(catalog::library_album(&c.st, sv(&al["artist"], "name"), sv(&al, "title")).await);

@@ -212,13 +212,15 @@ struct Lib {
 
 impl Lib {
     async fn load(st: &AppState, uid: &str) -> Lib {
-        let songs: Vec<Song> = sqlx::query_as(
+        // the user's library: their own, or the shared one (crate::shelf)
+        let mine = crate::shelf::Scope::of_user(&st.db, uid).await.track("t");
+        let songs: Vec<Song> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT t.id, t.title, t.artist_name AS artist, al.artist_name AS album_artist, t.album_id, t.genre,
                     COALESCE(an.play_count, 0) AS plays
              FROM track t JOIN album al ON al.id = t.album_id
              LEFT JOIN annotation an ON an.user_id = ? AND an.item_kind = 'track' AND an.item_id = t.id
-             WHERE t.missing_since IS NULL AND t.rel_path NOT LIKE 'Trial/%'",
-        )
+             WHERE t.missing_since IS NULL AND t.rel_path NOT LIKE 'Trial/%' AND {mine}"
+        )))
         .bind(uid)
         .fetch_all(&st.db)
         .await

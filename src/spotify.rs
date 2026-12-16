@@ -335,6 +335,19 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                 .await?;
         }
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&mut *tx).await?;
+        // shelf: the songs of a synced playlist are in its owner's library
+        for id in &ids {
+            sqlx::query(
+                "INSERT OR IGNORE INTO user_track (user_id, track_id, added_at)
+                 SELECT u.id, t.id, ?3 FROM track t JOIN user u ON u.id = ?1
+                  WHERE t.id = ?2 AND t.missing_since IS NULL AND (u.library_mode = 'own' OR t.personal = 1)",
+            )
+            .bind(&owner)
+            .bind(id)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+        }
         if name == LIKED {
             // songs liked in the same second (an album's, together) would tie, and a tie has no order: each one
             // gets a second before the one above it, so the hearts run newest first exactly as Spotify lists them

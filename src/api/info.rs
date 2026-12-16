@@ -44,7 +44,7 @@ async fn related(c: &Ctx, name: &str) -> (Option<Value>, Vec<items::ArtistRow>, 
         }
         match catalog::library_artist_id(&c.st, n).await {
             Some(id) => {
-                if let Ok(mut a) = items::artists_where(c, "ar.id = ?", &[&id], "").await
+                if let Ok(mut a) = items::artists_any(c, "ar.id = ?", &[&id], "").await
                     && !a.is_empty()
                 {
                     mine.push(a.remove(0));
@@ -60,7 +60,7 @@ pub async fn artist_info(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
     let key = if id3 { "artistInfo2" } else { "artistInfo" };
     let id = c.p.req("id")?;
     let count = c.p.int("count").unwrap_or(20).clamp(0, 100) as usize;
-    let Some(a) = items::artists_where(c, "ar.id = ?", &[id], "").await?.into_iter().next() else {
+    let Some(a) = items::artists_any(c, "ar.id = ?", &[id], "").await?.into_iter().next() else {
         return ok(json!({ key: {} }));
     };
     let ((dz, mine, theirs), w) = tokio::join!(related(c, &a.name), wiki::artist(&c.st, &a.name, a.mbid.as_deref(), WAIT));
@@ -101,7 +101,7 @@ pub async fn artist_info(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
             if similar.iter().any(|s| s["id"] == id.as_str()) {
                 continue;
             }
-            if let Some(x) = items::artists_where(c, "ar.id = ?", &[&id], "").await?.into_iter().next() {
+            if let Some(x) = items::artists_any(c, "ar.id = ?", &[&id], "").await?.into_iter().next() {
                 similar.push(items::artist_json(&x));
             }
         }
@@ -123,7 +123,7 @@ pub async fn album_info(c: &Ctx) -> Result<Reply, ApiError> {
         Some("track") => items::track(c, &id).await?.album_id.clone(),
         _ => return Err(ApiError::not_found("Album")),
     };
-    let Some(a) = items::albums_where(c, "al.id = ?", &[&album_id], "").await?.into_iter().next() else {
+    let Some(a) = items::albums_any(c, "al.id = ?", &[&album_id], "").await?.into_iter().next() else {
         return Err(ApiError::not_found("Album"));
     };
     let w = wiki::album(&c.st, first_artist(&a.artist_name), &a.name, a.mbid.as_deref(), WAIT).await;
@@ -154,7 +154,7 @@ pub async fn similar_songs(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
             (t.artist_id.clone(), t.artist_name.clone(), t.genre.clone().unwrap_or_default(), Some(t.id))
         }
         Some("album") => {
-            let a = items::albums_where(c, "al.id = ?", &[&id], "")
+            let a = items::albums_any(c, "al.id = ?", &[&id], "")
                 .await?
                 .into_iter()
                 .next()
@@ -162,7 +162,7 @@ pub async fn similar_songs(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
             (a.artist_id.clone(), a.artist_name.clone(), a.genre.clone().unwrap_or_default(), None)
         }
         Some("artist") => {
-            let a = items::artists_where(c, "ar.id = ?", &[&id], "")
+            let a = items::artists_any(c, "ar.id = ?", &[&id], "")
                 .await?
                 .into_iter()
                 .next()
@@ -180,9 +180,10 @@ pub async fn similar_songs(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
     // 1. songs that sound like it and go with it (AudioMuse, else Conductor's own analysis blended with the artists
     //    that go with it: crate::audio)
     if let Some(t) = &seed_track
-        && let Some(found) = super::sonic::similar_songs(&c.st, t, count).await
+        && let Some(found) = super::sonic::similar_songs(&c.st, t, items::wider(c, count)).await
     {
-        for x in found {
+        // (of your library, like the rest of the radio)
+        for x in items::only_mine(c, found).await.into_iter().take(count) {
             push(&mut ids, x);
         }
     }
