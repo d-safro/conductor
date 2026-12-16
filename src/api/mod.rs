@@ -10,7 +10,9 @@ mod imports;
 mod info;
 mod for_you;
 mod items;
+mod library;
 mod removal;
+pub use removal::remove_for_good;
 mod requests_api;
 mod scrobbling;
 pub(crate) mod media;
@@ -41,6 +43,7 @@ use crate::{
     config::{Config, LibraryConfig},
     db::Db,
     library::ScanStatus,
+    shelf::Scope,
 };
 
 pub const API_VERSION: &str = "1.16.1";
@@ -232,6 +235,16 @@ pub struct Ctx {
     pub client: String,
     /// The raw request body, for the calls that take one that isn't a form (identifySong).
     pub body: axum::body::Bytes,
+    /// What of the server is in the user's library (see `crate::shelf`).
+    pub scope: Scope,
+}
+
+impl Ctx {
+    /// What lists and searches show: the user's library, or with `library=server` everything on the server (for
+    /// picking what to add; each item still says whether it's in the library).
+    pub fn lists(&self) -> Scope {
+        if self.p.get("library") == Some("server") { Scope::All } else { self.scope.clone() }
+    }
 }
 
 #[derive(Debug)]
@@ -349,7 +362,8 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
         let r = imports::upload(&st, &user, p.get("name").unwrap_or("export.zip"), b).await;
         return render(fmt, r);
     }
-    let ctx = Ctx { st, user, p, headers, client, body };
+    let scope = Scope::of(&st.db, &user.id, user.own_library).await;
+    let ctx = Ctx { st, user, p, headers, client, body, scope };
     let r = dispatch(&ctx, &method).await;
     if let Err(e) = &r {
         // which call an app got an error from, and why (RUST_LOG=debug), for finding what an app trips over
@@ -440,6 +454,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.requests", "versions": [1] },
             { "name": "encore.removeSongs", "versions": [1] },
             { "name": "encore.search", "versions": [1] },
+            { "name": "encore.library", "versions": [1] },
         ] })),
         "getMusicFolders" => browse::music_folders(c).await,
         "getArtists" => browse::artists(c, false).await,
@@ -547,6 +562,10 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "setRequestAside" => requests_api::set_request_aside(c).await,
         "searchRequestFiles" => requests_api::search_request_files(c).await,
         "pickRequestFile" => requests_api::pick_request_file(c).await,
+        "getLibrary" => library::get(c).await,
+        "addToLibrary" => library::add(c).await,
+        "removeFromLibrary" => library::remove(c).await,
+        "setLibrary" => library::set(c).await,
         "getSongRemoval" => removal::get_song_removal(c).await,
         "removeSongs" => removal::remove_songs(c).await,
         "getPodcasts" => podcasts::get_podcasts(c).await,

@@ -1,0 +1,20 @@
+{
+  "library": [
+    "object"
+  ],
+  "library.albumCount": [
+    "number"
+  ],
+  "library.artistCount": [
+    "number"
+  ],
+  "library.own": [
+    "boolean"
+  ],
+  "library.serverSongCount": [
+    "number"
+  ],
+  "library.songCount": [
+    "number"
+  ]
+}

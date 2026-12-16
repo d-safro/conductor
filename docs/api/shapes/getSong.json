@@ -98,6 +98,9 @@
   "song.id": [
     "string"
   ],
+  "song.inLibrary": [
+    "boolean"
+  ],
   "song.isDir": [
     "boolean"
   ],

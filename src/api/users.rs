@@ -10,9 +10,11 @@ use sha1::{Digest, Sha1};
 use super::{ApiError, Ctx, Reply, empty, ok, raw};
 use crate::auth;
 
-fn user_json(c: &Ctx, name: &str, admin: bool) -> Value {
+fn user_json(c: &Ctx, name: &str, admin: bool, own_library: bool) -> Value {
     let folders: Vec<i64> = c.st.libs.iter().map(|(id, _)| *id).collect();
     json!({
+        // has a library of its own instead of sharing the server's (encore.library)
+        "ownLibrary": own_library,
         "username": name, "email": "", "scrobblingEnabled": true, "adminRole": admin, "settingsRole": true,
         "downloadRole": true, "uploadRole": false, "playlistRole": true, "coverArtRole": true, "commentRole": false,
         "podcastRole": admin, "streamRole": true, "jukeboxRole": false, "shareRole": c.st.cfg.jam_public_url.is_some(),
@@ -45,6 +47,10 @@ pub(super) async fn find(c: &Ctx, name: &str) -> Result<(String, String, bool), 
         .ok_or_else(|| ApiError::not_found("User"))
 }
 
+async fn own_library(c: &Ctx, user_id: &str) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar("SELECT library_mode = 'own' FROM user WHERE id = ?").bind(user_id).fetch_optional(&c.st.db).await?.unwrap_or(false))
+}
+
 async fn admins(c: &Ctx) -> Result<i64, ApiError> {
     Ok(sqlx::query_scalar("SELECT COUNT(*) FROM user WHERE is_admin = 1").fetch_one(&c.st.db).await?)
 }
@@ -54,15 +60,15 @@ pub async fn get_user(c: &Ctx) -> Result<Reply, ApiError> {
     if !name.eq_ignore_ascii_case(&c.user.name) && !c.user.is_admin {
         return Err(ApiError::new(50, "Only admins can see other users"));
     }
-    let (_, name, admin) = find(c, name).await?;
-    ok(json!({ "user": user_json(c, &name, admin) }))
+    let (id, name, admin) = find(c, name).await?;
+    ok(json!({ "user": user_json(c, &name, admin, own_library(c, &id).await?) }))
 }
 
 pub async fn get_users(c: &Ctx) -> Result<Reply, ApiError> {
     need_admin(c)?;
-    let rows: Vec<(String, bool)> =
-        sqlx::query_as("SELECT name, is_admin FROM user ORDER BY name COLLATE NOCASE").fetch_all(&c.st.db).await?;
-    let list: Vec<Value> = rows.iter().map(|(n, a)| user_json(c, n, *a)).collect();
+    let rows: Vec<(String, bool, bool)> =
+        sqlx::query_as("SELECT name, is_admin, library_mode = 'own' FROM user ORDER BY name COLLATE NOCASE").fetch_all(&c.st.db).await?;
+    let list: Vec<Value> = rows.iter().map(|(n, a, own)| user_json(c, n, *a, *own)).collect();
     ok(json!({ "users": { "user": list } }))
 }
 
@@ -77,8 +83,11 @@ pub async fn create_user(c: &Ctx) -> Result<Reply, ApiError> {
         return Err(ApiError::new(0, "There's already a user with that name"));
     }
     let admin = c.p.bool("adminRole").unwrap_or(false);
-    auth::create_user(&c.st.db, &c.st.secrets, &name, &pass, admin).await?;
-    tracing::info!(user = %name, admin, by = %c.user.name, "user created");
+    // `ownLibrary=true`: the account starts with an empty library of its own; else it shares the server's, as
+    // every account did before 1.10 (encore.library)
+    let own = c.p.bool("ownLibrary").unwrap_or(false);
+    auth::create_user_with(&c.st.db, &c.st.secrets, &name, &pass, admin, own).await?;
+    tracing::info!(user = %name, admin, own_library = own, by = %c.user.name, "user created");
     empty()
 }
 
@@ -96,6 +105,14 @@ pub async fn update_user(c: &Ctx) -> Result<Reply, ApiError> {
             return Err(ApiError::new(50, "That's the only admin: make someone else an admin first"));
         }
         sqlx::query("UPDATE user SET is_admin = ? WHERE id = ?").bind(admin).bind(&id).execute(&c.st.db).await?;
+    }
+    if let Some(own) = c.p.bool("ownLibrary")
+        && own != own_library(c, &id).await?
+    {
+        // (a library of their own starts as the shared one is now, unless `libraryStart=mine`: see setLibrary)
+        let start = if c.p.get("libraryStart") == Some("mine") { crate::shelf::Start::Mine } else { crate::shelf::Start::Shared };
+        crate::shelf::set_mode(&c.st.db, &id, own, start).await?;
+        crate::shelf::changed(&c.st, &id);
     }
     empty()
 }

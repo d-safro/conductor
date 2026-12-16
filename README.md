@@ -46,6 +46,9 @@
   you, in one Docker folder started together: the downloader (inside a VPN with a kill switch, if you like), Lidarr,
   AudioMuse-AI, Pitch, Metronome, and, only if you choose AI, Ollama and Interlude's voice.
 - **Safe to run for years:** a backup every day (database, its key and your settings, in one zip) and `conductor restore` to bring one back.
+- **A library for each person, one set of files:** everyone signs in with their own account and has their own
+  hearts, playlists, plays and mixes. An account can also have its own library: only the songs that person added,
+  out of everything on the server. Nothing is copied.
 - **Share and manage:** share links anyone can play without an account; users managed from any Subsonic app or
   **Podium**, which also changes every setting.
 

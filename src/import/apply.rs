@@ -583,6 +583,8 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         }
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&id).execute(&mut *tx).await?;
         tx.commit().await?;
+        // shelf: the songs of an imported playlist join its owner's library
+        crate::shelf::add_and_tell(st, user, &l.ids).await?;
         st.live.playlist_changed(user, &id, false);
         list_ids.insert(l.name.clone(), id);
     }

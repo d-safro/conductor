@@ -85,6 +85,16 @@ The detailed list. The [README](../README.md) has the short version.
 - **Users** (`getUser`, `getUsers`, `createUser`, `updateUser`, `deleteUser`, `changePassword`, `getAvatar`): admins
   manage users from any app or Podium; everyone can change their own password; the last admin can't be removed or
   demoted. Two kinds of user, admins and everyone else; `getAvatar` draws a simple picture per user.
+- **A library per account** (`encore.library`): an account shares the server's library (as every account did, and
+  every account made before 1.11 still does) or has its own, which lists only the songs it added: by a heart, a
+  rating of 4 or 5, a hearted album, a playlist of its own, a song it asked for, or `addToLibrary`. One set of files:
+  nothing is copied, and a song can be in as many libraries as want it. Lists, search-everything, genres, mixes,
+  radio and smart playlists give the account's library; a search with words finds the rest of the server too, marked
+  `inLibrary: false`, and `library=server` lists all of it, so anything on the server can be found, played and added.
+  A song fetched only for accounts with their own library is theirs, not part of the shared library; when nobody has
+  it any more, Podium › Users lists it to delete or add to the shared library. `createUser` / `updateUser` take
+  `ownLibrary`; `conductor user add NAME --own-library`; Podium chooses it when adding a user and changes it later
+  (keeping everything the account sees, or only its hearts and playlists).
 - **Shares** (`getShares`, `createShare`, `updateShare`, `deleteShare`): a link to songs, albums or playlists that
   anyone can play without an account, on the Jam listener at `jam_public_url`. The songs are fixed when the share is
   made; visitors get them by their place in the list, never an id, rate-limited per address; expiry and visit counts.
@@ -218,7 +228,7 @@ The detailed list. The [README](../README.md) has the short version.
   ListenBrainz / Last.fm if you linked them there.
 - **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
 - **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get, Lidarr albums,
-  users (add, set password, new API key),
+  users (add, with their own library or the shared one; set password, new API key, change the library),
   and **Settings**: every setting from the settings reference, changed in place (keys and passwords kept in
   secrets.toml and never shown; a restart uses them).
 - `GET /health` says `ok` or `degraded` (a music folder isn't connected).

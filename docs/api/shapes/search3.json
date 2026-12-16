@@ -62,6 +62,9 @@
   "searchResult3.album[].id": [
     "string"
   ],
+  "searchResult3.album[].inLibrary": [
+    "boolean"
+  ],
   "searchResult3.album[].isCompilation": [
     "boolean"
   ],
@@ -151,6 +154,9 @@
   ],
   "searchResult3.artist[].id": [
     "string"
+  ],
+  "searchResult3.artist[].inLibrary": [
+    "boolean"
   ],
   "searchResult3.artist[].musicBrainzId": [
     "string"
@@ -274,6 +280,9 @@
   ],
   "searchResult3.song[].id": [
     "string"
+  ],
+  "searchResult3.song[].inLibrary": [
+    "boolean"
   ],
   "searchResult3.song[].isDir": [
     "boolean"

@@ -70,8 +70,8 @@ pub async fn identify_song(c: &Ctx) -> Result<Reply, ApiError> {
     let (lib, rel) = from_helper_path(&c.st, v["path"].as_str().unwrap_or(""));
     let found = match lib {
         _ if rel.is_empty() => vec![],
-        Some(id) => items::tracks_where(c, "t.rel_path = ? AND t.library_id = ?", &[&rel, &id.to_string()], "LIMIT 1").await?,
-        None => items::tracks_where(c, "t.rel_path = ?", &[&rel], "LIMIT 1").await?,
+        Some(id) => items::tracks_any(c, "t.rel_path = ? AND t.library_id = ?", &[&rel, &id.to_string()], "LIMIT 1").await?,
+        None => items::tracks_any(c, "t.rel_path = ?", &[&rel], "LIMIT 1").await?,
     };
     let Some(t) = found.first() else {
         let st: Value = match http.get(format!("{base}/status")).timeout(std::time::Duration::from_secs(5)).send().await {

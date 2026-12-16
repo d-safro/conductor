@@ -5,7 +5,7 @@
 //!   conductor [--config FILE] setup link        the one-time /setup link of the server running without an admin
 //!   conductor [--config FILE] scan [--full]     scan the libraries once and exit
 //!   conductor [--config FILE] health            is the server answering? (exit 0 / 1; Docker's health check)
-//!   conductor [--config FILE] user add NAME [--admin] [--if-missing]   password from CONDUCTOR_PASSWORD or stdin
+//!   conductor [--config FILE] user add NAME [--admin] [--own-library] [--if-missing]   password from CONDUCTOR_PASSWORD or stdin
 //!                                                         (--if-missing: a user that's there is left as it is)
 //!   conductor [--config FILE] user passwd NAME
 //!   conductor [--config FILE] apikey NAME [LABEL]          prints a new API key
@@ -45,7 +45,8 @@ conductor setup [PART] [--yes ...]          Prelude, the setup wizard (conductor
 conductor setup link                        the one-time link to make the first admin in a browser
 conductor scan [--full]                     scan the music folders once
 conductor health                            is the server answering? (exit 0 / 1, for health checks)
-conductor user add NAME [--admin] [--if-missing]   (password from CONDUCTOR_PASSWORD or typed)
+conductor user add NAME [--admin] [--own-library] [--if-missing]   (password from CONDUCTOR_PASSWORD or typed;
+                                                   --own-library: their own library, empty to begin with)
 conductor user passwd NAME
 conductor apikey NAME [LABEL]               print a new API key
 conductor backup [FILE]                     everything needed to come back, in one zip
@@ -197,7 +198,7 @@ pub async fn run(args: Vec<String>, config_path: Option<PathBuf>, shutdown: Shut
                 }
             }
             let pw = read_password()?;
-            auth::create_user(&pool, &secrets, name, &pw, rest.contains(&"--admin")).await?;
+            auth::create_user_with(&pool, &secrets, name, &pw, rest.contains(&"--admin"), rest.contains(&"--own-library")).await?;
             println!("user {name} added");
             Ok(())
         }

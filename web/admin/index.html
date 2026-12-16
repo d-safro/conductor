@@ -132,8 +132,14 @@
       <div class="card"><h2>Users</h2><table id="userList"></table></div>
       <div class="card"><h2>Add a user</h2>
         <form class="row" id="addUser"><input id="nu" autocapitalize="none" autocorrect="off" spellcheck="false" aria-label="Name" placeholder="Name" required><input id="np" type="password" aria-label="Password (6+)" placeholder="Password (6+)" required>
+          <label>Library <select id="nl"><option value="own">Their own (starts empty)</option><option value="shared">The shared one (everything)</option></select></label>
           <label><input type="checkbox" id="na"> admin</label><button>Add</button></form>
+        <p class="muted">Someone with their own library sees only the songs they add (by hearting, adding to a playlist, or asking for a download). Everyone plays the same files.</p>
         <div class="err" id="userErr" role="alert"></div><div id="keyOut"></div></div>
+      <div class="card" id="personalCard" hidden><h2>Songs in nobody's library</h2>
+        <p class="muted">Fetched for someone's own library, and since taken out of it. Nobody sees them now.</p>
+        <div class="row"><button class="act" id="personalShare">Add all to the shared library</button> <button class="act" id="personalDelete">Delete all</button></div>
+        <table id="personalList"></table></div>
     </section>
     <section id="settings" hidden>
       <div class="card"><h2>Settings</h2>
@@ -368,10 +374,18 @@ async function loadGrabs() {
      <td class="num">${g.searches}</td><td>${g.status === 'done' ? '' : `<button class="act" data-lretry="${g.id}">Retry</button>`}</td></tr>`).join('')
     || '<tr><td class="muted">Nothing from Lidarr yet (or Lidarr isn\'t set up).</td></tr>';
 }
+let personal = [];
 async function loadUsers() {
   const rows = await api('users');
-  $('userList').innerHTML = '<tr><th>Name</th><th>Role</th><th></th></tr>' + rows.map((u) =>
-    `<tr><td>${esc(u.name)}</td><td>${u.admin ? 'admin' : 'user'}</td><td><button class="act" data-pw="${esc(u.name)}">Set password</button> <button class="act" data-key="${esc(u.name)}">New API key</button></td></tr>`).join('');
+  $('userList').innerHTML = '<tr><th>Name</th><th>Role</th><th>Library</th><th></th></tr>' + rows.map((u) =>
+    `<tr><td>${esc(u.name)}</td><td>${u.admin ? 'admin' : 'user'}</td><td>${u.ownLibrary ? 'their own' : 'shared'}<br><span class="muted">${u.songs} songs</span></td>
+     <td><button class="act" data-pw="${esc(u.name)}">Set password</button> <button class="act" data-key="${esc(u.name)}">New API key</button>
+     ${u.ownLibrary ? `<button class="act" data-lib="${esc(u.name)}" data-own="0">Give the shared library</button>`
+       : `<button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="shared">Own library, keeping everything</button> <button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="mine">Own library, only their hearts and playlists</button>`}</td></tr>`).join('');
+  personal = await api('personal');
+  $('personalCard').hidden = !personal.length;
+  $('personalList').innerHTML = '<tr><th>Song</th><th>Album</th><th>Size</th></tr>' + personal.map((t) =>
+    `<tr><td>${esc(t.artist)} – ${esc(t.title)}</td><td>${esc(t.album)}</td><td>${(t.size / 1048576).toFixed(1)} MB</td></tr>`).join('');
 }
 async function loadSettings() {
   const r = await api('settings');
@@ -434,6 +448,7 @@ document.addEventListener('click', async (e) => {
     if (d.retry) { await api(`requests/${encodeURIComponent(d.retry)}/retry`, { method: 'POST' }); loadReqs(); }
     if (d.cancel) { await api(`requests/${encodeURIComponent(d.cancel)}`, { method: 'DELETE' }); loadReqs(); }
     if (d.lretry) { await api(`lidarr/${d.lretry}/retry`, { method: 'POST' }); loadGrabs(); }
+    if (d.lib) { await api(`users/${encodeURIComponent(d.lib)}/library`, { method: 'POST', body: JSON.stringify({ ownLibrary: d.own === '1', start: d.start || 'shared' }) }); loadUsers(); }
     if (d.key) { const k = await api(`users/${encodeURIComponent(d.key)}/apikey`, { method: 'POST' }); $('keyOut').innerHTML = `New API key for ${esc(d.key)} (shown once): <code>${esc(k.key)}</code>`; }
   } catch (x) { $('userErr').textContent = x.message; }
 });
@@ -454,9 +469,21 @@ document.addEventListener('submit', async (e) => {
 $('addUser').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('userErr').textContent = '';
-  try { await api('users', { method: 'POST', body: JSON.stringify({ name: $('nu').value, password: $('np').value, admin: $('na').checked }) }); e.target.reset(); loadUsers(); }
+  try { await api('users', { method: 'POST', body: JSON.stringify({ name: $('nu').value, password: $('np').value, admin: $('na').checked, ownLibrary: $('nl').value === 'own' }) }); e.target.reset(); loadUsers(); }
   catch (x) { $('userErr').textContent = x.message; }
 });
+for (const [id, path] of [['personalShare', 'share'], ['personalDelete', 'delete']]) {
+  $(id).addEventListener('click', async (e) => {
+    $('userErr').textContent = '';
+    const b = e.target;
+    // deleting can't be undone: the second click does it
+    if (path === 'delete' && !b.dataset.sure) { b.dataset.sure = '1'; b.textContent = `Delete ${personal.length} songs for good?`; return; }
+    delete b.dataset.sure;
+    if (path === 'delete') b.textContent = 'Delete all';
+    try { await api(`personal/${path}`, { method: 'POST', body: JSON.stringify({ ids: personal.map((t) => t.id) }) }); loadUsers(); }
+    catch (x) { $('userErr').textContent = x.message; }
+  });
+}
 api('status').then(() => { show(true); go('status'); }).catch(() => show(false));
 let searching = 0;
 document.addEventListener('submit', (e) => { if (e.target.dataset.search) { searching++; setTimeout(() => searching--, 20000); } }, true);

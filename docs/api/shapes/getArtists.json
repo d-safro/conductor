@@ -26,6 +26,9 @@
   "artists.index[].artist[].id": [
     "string"
   ],
+  "artists.index[].artist[].inLibrary": [
+    "boolean"
+  ],
   "artists.index[].artist[].musicBrainzId": [
     "string"
   ],

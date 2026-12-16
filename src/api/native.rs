@@ -79,7 +79,7 @@ async fn user_of(st: &Shared, h: &HeaderMap) -> Option<User> {
         let t = st.native_tokens.lock().await;
         t.get(tok).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())?
     };
-    sqlx::query_as("SELECT id, name, password_enc, is_admin FROM user WHERE id = ?")
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
         .bind(uid)
         .fetch_optional(&st.db)
         .await

@@ -4,6 +4,26 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.11.0 (2026-12-16)
+
+### Added
+- **A library for each account** (`encore.library`): one server, one set of files, and each person can have their own
+  library on it. An account with its own library starts empty and lists only what that person adds: a song they
+  heart or rate 4 or 5, an album they heart, a song in a playlist of theirs, a song they ask for (⬇), or "Add to my
+  library" (`addToLibrary`); `removeFromLibrary` takes one out again. Their lists, genres, mixes, radio and smart
+  playlists are made from it. They still find everything on the server by searching (marked `inLibrary: false`, after
+  their own), can list all of it (`library=server`) and can play any of it; nothing is copied.
+- **Your account and every account you already have are unchanged:** they share the server's library, as before,
+  with every song, album, heart, playlist and play they had. The upgrade only adds to the database (migration 32);
+  it moves, retags and deletes nothing. An upgrade test from a 1.9.0 database checks exactly this.
+- **Choosing the kind of library:** Podium › Users asks when you add someone (their own library is preselected) and
+  switches an account later, to its own library keeping everything it sees now or only its hearts and playlists, and
+  back. Also `createUser` / `updateUser` with `ownLibrary`, `setLibrary`, and `conductor user add NAME --own-library`.
+  Accounts made by an app that doesn't say share the library, as accounts always did.
+- **Songs fetched for someone's own library stay out of the shared one.** If everyone who had such a song takes it
+  out, Podium › Users lists it under "Songs in nobody's library", to delete or to add to the shared library.
+- The `library` event tells an account's devices when its library changed.
+
 ## 1.9.0 (2026-12-15)
 
 ### Added

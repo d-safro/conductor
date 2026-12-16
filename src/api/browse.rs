@@ -9,7 +9,11 @@ use super::{
     items::{self, album_json, artist_json, song_json},
     ok,
 };
-use crate::{db::iso, library};
+use crate::{
+    db::iso,
+    library,
+    shelf::{Has, Kind},
+};
 
 fn clamp(v: Option<i64>, default: i64, max: i64) -> i64 {
     v.unwrap_or(default).clamp(0, max)
@@ -110,8 +114,8 @@ pub async fn artists(c: &Ctx, old_style: bool) -> Result<Reply, ApiError> {
 pub async fn artist(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?;
     let a =
-        items::artists_where(c, "ar.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Artist"))?;
-    let albums = items::albums_where(c, "al.artist_id = ?", &[id], "ORDER BY al.year, al.sort_name").await?;
+        items::artists_any(c, "ar.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Artist"))?;
+    let albums = artist_albums(c, id).await?;
     let mut v = artist_json(&a);
     v["album"] = albums.iter().map(album_json).collect();
     ok(json!({ "artist": v }))
@@ -120,11 +124,27 @@ pub async fn artist(c: &Ctx) -> Result<Reply, ApiError> {
 pub async fn album(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?;
     let a =
-        items::albums_where(c, "al.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Album"))?;
-    let songs = items::tracks_where(c, "t.album_id = ?", &[id], "ORDER BY COALESCE(t.disc, 1), t.number, t.sort_title").await?;
+        items::albums_any(c, "al.id = ?", &[id], "").await?.into_iter().next().ok_or_else(|| ApiError::not_found("Album"))?;
+    let songs = album_songs(c, id, "ORDER BY COALESCE(t.disc, 1), t.number, t.sort_title").await?;
     let mut v = album_json(&a);
+    v["songCount"] = songs.len().into();
+    v["duration"] = (songs.iter().map(|t| t.duration_ms).sum::<i64>() / 1000).into();
     v["song"] = songs.iter().map(song_json).collect();
     ok(json!({ "album": v }))
+}
+
+/// An artist's albums: the ones in your library; when none is (you came from a search, a playlist…), all of them
+/// (`library=server`: always all, each saying whether it's in your library).
+async fn artist_albums(c: &Ctx, id: &str) -> Result<Vec<items::AlbumRow>, ApiError> {
+    let order = "ORDER BY al.year, al.sort_name";
+    let mine = items::albums_where(c, "al.artist_id = ?", &[id], order).await?;
+    if mine.is_empty() { items::albums_any(c, "al.artist_id = ?", &[id], order).await } else { Ok(mine) }
+}
+
+/// An album's songs: the ones in your library; when none is, all of them (`library=server`: always all).
+async fn album_songs(c: &Ctx, id: &str, order: &str) -> Result<Vec<items::TrackRow>, ApiError> {
+    let mine = items::tracks_where(c, "t.album_id = ?", &[id], order).await?;
+    if mine.is_empty() { items::tracks_any(c, "t.album_id = ?", &[id], order).await } else { Ok(mine) }
 }
 
 pub async fn song(c: &Ctx) -> Result<Reply, ApiError> {
@@ -137,13 +157,13 @@ pub async fn directory(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?;
     match items::kind_of(c, id).await? {
         Some("artist") => {
-            let a = items::artists_where(c, "ar.id = ?", &[id], "")
+            let a = items::artists_any(c, "ar.id = ?", &[id], "")
                 .await?
                 .into_iter()
                 .next()
                 .ok_or_else(|| ApiError::not_found("Artist"))?;
-            let albums = items::albums_where(c, "al.artist_id = ?", &[id], "ORDER BY al.year, al.sort_name").await?;
-            let mut d = json!({ "id": a.id, "name": a.name, "albumCount": a.album_count, "userRating": a.rating.unwrap_or(0),
+            let albums = artist_albums(c, id).await?;
+            let mut d = json!({ "id": a.id, "name": a.name, "albumCount": albums.len(), "userRating": a.rating.unwrap_or(0),
                 "child": albums.iter().map(album_json).collect::<Vec<_>>() });
             if let Some(s) = a.starred_at {
                 d["starred"] = iso(s).into();
@@ -151,13 +171,13 @@ pub async fn directory(c: &Ctx) -> Result<Reply, ApiError> {
             ok(json!({ "directory": d }))
         }
         Some("album") => {
-            let a = items::albums_where(c, "al.id = ?", &[id], "")
+            let a = items::albums_any(c, "al.id = ?", &[id], "")
                 .await?
                 .into_iter()
                 .next()
                 .ok_or_else(|| ApiError::not_found("Album"))?;
-            let songs = items::tracks_where(c, "t.album_id = ?", &[id], "ORDER BY COALESCE(t.disc, 1), t.number").await?;
-            let mut d = json!({ "id": a.id, "name": a.name, "parent": a.artist_id, "songCount": a.song_count,
+            let songs = album_songs(c, id, "ORDER BY COALESCE(t.disc, 1), t.number").await?;
+            let mut d = json!({ "id": a.id, "name": a.name, "parent": a.artist_id, "songCount": songs.len(),
                 "playCount": a.play_count.unwrap_or(0), "userRating": a.rating.unwrap_or(0),
                 "child": songs.iter().map(song_json).collect::<Vec<_>>() });
             if let Some(p) = a.last_played {
@@ -244,9 +264,10 @@ pub async fn genres(c: &Ctx) -> Result<Reply, ApiError> {
     // then split (a few thousand rows, not one per song)
     // (Navidrome counts in the folders an app picked, too)
     let in_folders = Folders::of(c)?.tracks();
+    let mine = c.lists().track("t");
     let rows: Vec<(String, String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT genre, album_id, COUNT(*) FROM track t WHERE genre IS NOT NULL AND genre != '' AND missing_since IS NULL
-         AND {in_folders} GROUP BY genre, album_id"
+         AND {in_folders} AND {mine} GROUP BY genre, album_id"
     )))
     .fetch_all(&c.st.db)
     .await?;
@@ -302,11 +323,12 @@ async fn everything(c: &Ctx, folders: &Folders) -> Result<Value, ApiError> {
     let albums = items::albums_where(c, &folders.albums(), &[], &format!("ORDER BY al.sort_name, al.id {}", limits("album"))).await?;
     // the page's ids first (from the name-order index), then only those songs in full: apps that fetch the whole
     // library 500 at a time would otherwise sort every song for every page (1 s a page at 100,000 songs; now ~10 ms)
-    let songs = items::tracks_where(
+    let songs = items::tracks_any(
         c,
         &format!(
-            "t.id IN (SELECT t.id FROM track t WHERE t.missing_since IS NULL AND {} ORDER BY t.sort_title, t.id {})",
+            "t.id IN (SELECT t.id FROM track t WHERE t.missing_since IS NULL AND {} AND {} ORDER BY t.sort_title, t.id {})",
             folders.tracks(),
+            c.lists().track("t"),
             limits("song")
         ),
         &[],
@@ -342,7 +364,7 @@ where
 pub(crate) async fn songs_in_order(c: &Ctx, ids: &[String]) -> Result<Vec<items::TrackRow>, ApiError> {
     in_order(ids, |t: &items::TrackRow| &t.id, |chunk| async move {
         let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
-        items::tracks_where(c, &format!("t.id IN {}", marks(ids.len())), &ids, "").await
+        items::tracks_any(c, &format!("t.id IN {}", marks(ids.len())), &ids, "").await
     })
     .await
 }
@@ -375,10 +397,33 @@ async fn matching(c: &Ctx, q: &crate::search::Query, folders: &Folders) -> Resul
         tokio::task::spawn_blocking(move || (names.find(&q, &want, &plays), names)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
     };
     let cut = |list: &[u32], (count, offset): (usize, usize)| list.iter().skip(offset).take(count).copied().collect::<Vec<u32>>();
+    // what's in your library comes first; then what else the server has (marked `inLibrary: false`: it plays, and
+    // hearting it or adding it to a playlist puts it in your library)
+    let lists = c.lists();
+    let (my_songs, my_albums, my_artists) = if lists.is_all() {
+        (Has::All, Has::All, Has::All)
+    } else {
+        (lists.has(&c.st.db, Kind::Song).await, lists.has(&c.st.db, Kind::Album).await, lists.has(&c.st.db, Kind::Artist).await)
+    };
+    fn mine_first(ids: Vec<String>, mine: &Has) -> Vec<String> {
+        let (a, b): (Vec<String>, Vec<String>) = ids.into_iter().partition(|id| mine.has(id));
+        a.into_iter().chain(b).collect()
+    }
+    // a page of the songs / albums / artists found, yours first
+    let page_of = |found: &[u32], page: (usize, usize), mine: &Has, ids: &dyn Fn(&[u32]) -> Vec<String>| -> Vec<String> {
+        if mine.is_all() {
+            ids(&cut(found, page))
+        } else {
+            mine_first(ids(found), mine).into_iter().skip(page.1).take(page.0).collect()
+        }
+    };
+    let (song_ids_of, album_ids_of, artist_ids_of) =
+        (|l: &[u32]| names.song_ids(l), |l: &[u32]| names.album_ids(l), |l: &[u32]| names.artist_ids(l));
+    let mine_sql = lists.track("t");
 
     let lyrics_too = c.p.bool("lyrics").unwrap_or(true);
     let lyric_songs = async |text: &str, count: usize, offset: usize| {
-        let hits = crate::search::lyric_hits(&c.st, text, folders.csv(), count, offset).await;
+        let hits = crate::search::lyric_hits(&c.st, text, folders.csv(), Some(&mine_sql), count, offset).await;
         hits.into_iter().map(|h| h.track_id).collect::<Vec<String>>()
     };
     let song_ids = if let Some(text) = &q.lyrics {
@@ -392,7 +437,7 @@ async fn matching(c: &Ctx, q: &crate::search::Query, folders: &Folders) -> Resul
         }
     } else if (found.songs.is_empty() || found.loose) && want.songs && lyrics_too && !q.terms.is_empty() {
         // no song is called quite that: perhaps it's a line of one (after the songs whose names are near)
-        let mut ids = names.song_ids(&found.songs[..found.songs.len().min(song_page.0 + song_page.1)]);
+        let mut ids = page_of(&found.songs, (song_page.0 + song_page.1, 0), &my_songs, &song_ids_of);
         for id in lyric_songs(&q.terms.join(" "), song_page.0 + song_page.1, 0).await {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -400,25 +445,25 @@ async fn matching(c: &Ctx, q: &crate::search::Query, folders: &Folders) -> Resul
         }
         ids.into_iter().skip(song_page.1).take(song_page.0).collect()
     } else {
-        names.song_ids(&cut(&found.songs, song_page))
+        page_of(&found.songs, song_page, &my_songs, &song_ids_of)
     };
     let songs = songs_in_order(c, &song_ids).await?;
 
     // albums and artists: of the picked music folders only (looked at in the database, so the page is cut after)
     let (album_ids, artist_ids) = if folders.all() {
-        (names.album_ids(&cut(&found.albums, album_page)), names.artist_ids(&cut(&found.artists, artist_page)))
+        (page_of(&found.albums, album_page, &my_albums, &album_ids_of), page_of(&found.artists, artist_page, &my_artists, &artist_ids_of))
     } else {
-        let most = |list: &[u32]| list[..list.len().min(3000)].to_vec();
-        (names.album_ids(&most(&found.albums)), names.artist_ids(&most(&found.artists)))
+        let most = (3000, 0);
+        (page_of(&found.albums, most, &my_albums, &album_ids_of), page_of(&found.artists, most, &my_artists, &artist_ids_of))
     };
     let mut albums = in_order(&album_ids, |a: &items::AlbumRow| &a.id, |chunk| async move {
         let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
-        items::albums_where(c, &format!("al.id IN {} AND {}", marks(ids.len()), folders.albums()), &ids, "").await
+        items::albums_any(c, &format!("al.id IN {} AND {}", marks(ids.len()), folders.albums()), &ids, "").await
     })
     .await?;
     let mut artists = in_order(&artist_ids, |a: &items::ArtistRow| &a.id, |chunk| async move {
         let ids: Vec<&str> = chunk.iter().map(String::as_str).collect();
-        items::artists_where(c, &format!("ar.id IN {} AND ar.album_count > 0 AND {}", marks(ids.len()), folders.artists()), &ids, "").await
+        items::artists_any(c, &format!("ar.id IN {} AND ar.album_count > 0 AND {}", marks(ids.len()), folders.artists()), &ids, "").await
     })
     .await?;
     if !folders.all() {
@@ -438,7 +483,7 @@ pub async fn search_lyrics(c: &Ctx) -> Result<Reply, ApiError> {
     let folders = Folders::of(c)?;
     let count = clamp(c.p.int("count"), 20, 100) as usize;
     let offset = c.p.int("offset").unwrap_or(0).max(0) as usize;
-    let hits = crate::search::lyric_hits(&c.st, &text, folders.csv(), count, offset).await;
+    let hits = crate::search::lyric_hits(&c.st, &text, folders.csv(), Some(&c.lists().track("t")), count, offset).await;
     let ids: Vec<String> = hits.iter().map(|h| h.track_id.clone()).collect();
     let songs = songs_in_order(c, &ids).await?;
     let matches: Vec<Value> = hits
@@ -455,12 +500,13 @@ pub async fn starred(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
     };
     let me = [c.user.id.as_str()];
     let f = Folders::of(c)?;
+    // (whatever you hearted, in your library or not: an artist you follow may have no album in it)
     let artists =
-        items::artists_where(c, &format!("{} AND {}", mine("artist", "ar.id"), f.artists()), &me, "ORDER BY an.starred_at DESC").await?;
+        items::artists_any(c, &format!("{} AND {}", mine("artist", "ar.id"), f.artists()), &me, "ORDER BY an.starred_at DESC").await?;
     let albums =
-        items::albums_where(c, &format!("{} AND {}", mine("album", "al.id"), f.albums()), &me, "ORDER BY an.starred_at DESC").await?;
+        items::albums_any(c, &format!("{} AND {}", mine("album", "al.id"), f.albums()), &me, "ORDER BY an.starred_at DESC").await?;
     let songs =
-        items::tracks_where(c, &format!("{} AND {}", mine("track", "t.id"), f.tracks()), &me, "ORDER BY an.starred_at DESC").await?;
+        items::tracks_any(c, &format!("{} AND {}", mine("track", "t.id"), f.tracks()), &me, "ORDER BY an.starred_at DESC").await?;
     let body = json!({
         "artist": artists.iter().map(artist_json).collect::<Vec<_>>(),
         "album": albums.iter().map(album_json).collect::<Vec<_>>(),
@@ -472,13 +518,15 @@ pub async fn starred(c: &Ctx, id3: bool) -> Result<Reply, ApiError> {
 pub async fn top_songs(c: &Ctx) -> Result<Reply, ApiError> {
     let artist = c.p.req("artist")?;
     let count = clamp(c.p.int("count"), 50, 500);
-    let rows = items::tracks_where(
-        c,
+    let (cond, tail) = (
         "t.artist_name = ? COLLATE NOCASE OR al.artist_name = ? COLLATE NOCASE",
-        &[artist, artist],
-        &format!("ORDER BY COALESCE(an.play_count, 0) DESC, an.rating DESC, t.year LIMIT {count}"),
-    )
-    .await?;
+        format!("ORDER BY COALESCE(an.play_count, 0) DESC, an.rating DESC, t.year LIMIT {count}"),
+    );
+    // the artist's songs in your library; when you have none, the server's
+    let mut rows = items::tracks_where(c, cond, &[artist, artist], &tail).await?;
+    if rows.is_empty() {
+        rows = items::tracks_any(c, cond, &[artist, artist], &tail).await?;
+    }
     ok(json!({ "topSongs": { "song": rows.iter().map(song_json).collect::<Vec<_>>() } }))
 }
 

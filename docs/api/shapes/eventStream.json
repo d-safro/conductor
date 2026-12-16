@@ -32,6 +32,9 @@
   "jam": [
     "object"
   ],
+  "library": [
+    "object"
+  ],
   "nowPlaying": [
     "object"
   ],
