@@ -140,6 +140,26 @@ fn lyrics() {
 }
 
 #[test]
+fn search_queries() {
+    // what's typed into a search box: taken apart, folded, compared; a line of lyrics picked
+    let seeds = [
+        "bohemian rhapsody by queen",
+        "artist:\"pink floyd\" year:1973-1979 genre:rock dark side",
+        "lyrics: is this the real life",
+        "year:90s title:\"let it be\" album:",
+        "AC/DC P!nk Ke$ha Beyoncé Кино 日本",
+        "\"\" \" :: artist: year:- lyrics:\"",
+    ];
+    survive("search::Query::parse", |r| text_input(r, &seeds), |s| {
+        let q = crate::search::Query::parse(s);
+        let _ = (q.is_empty(), q.has_names(), q.plain());
+        let folded = crate::search::fold(s);
+        assert!(!folded.starts_with(' ') && !folded.ends_with(' ') && !folded.contains("  "), "{folded:?}");
+        let _ = crate::search::plain(s);
+    });
+}
+
+#[test]
 fn podcast_feeds() {
     let seeds = [r#"<?xml version="1.0"?><rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><title>T</title>
 <itunes:author>A</itunes:author><itunes:image href="http://x/c.png"/><item><title>E</title><guid>g</guid>

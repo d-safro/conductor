@@ -86,6 +86,9 @@ pub struct Config {
     pub lidarr_match_ratio: f64,
     /// Lyrics from LRCLIB for songs that have none (no .lrc, nothing in the tags).
     pub lyrics_online: bool,
+    /// With `lyrics_online`: also look up the lyrics of the songs nobody has opened yet, one every few seconds in
+    /// the background, so every song can be found by its words.
+    pub lyrics_fetch_all: bool,
     pub lrclib_url: String,
     /// Save a cover.jpg (from iTunes, then Deezer) into album folders that have no picture.
     pub covers_fetch: bool,
@@ -227,6 +230,7 @@ impl Default for Config {
             lidarr_albums_per_run: 20,
             lidarr_match_ratio: 0.8,
             lyrics_online: true,
+            lyrics_fetch_all: true,
             lrclib_url: "https://lrclib.net".into(),
             covers_fetch: true,
             itunes_url: "https://itunes.apple.com".into(),

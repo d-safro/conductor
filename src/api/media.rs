@@ -549,19 +549,20 @@ fn parse_stamp(tag: &str) -> Option<i64> {
     Some(m * 60_000 + (s * 1000.0).round() as i64)
 }
 
+/// A song file's own lyrics: the .lrc beside it, else what its tags hold.
+pub fn own_lyrics(file: &std::path::Path) -> Option<String> {
+    if let Ok(s) = std::fs::read_to_string(file.with_extension("lrc"))
+        && !s.trim().is_empty()
+    {
+        return Some(s);
+    }
+    let tf = lofty::read_from_path(file).ok()?;
+    tf.tags().iter().find_map(|t| t.get_string(&ItemKey::Lyrics).map(str::to_string)).filter(|s| !s.trim().is_empty())
+}
+
 async fn lyrics_text(c: &Ctx, t: &items::TrackRow) -> Result<Option<String>, ApiError> {
     let file = file_of(c, t)?;
-    let own = tokio::task::spawn_blocking(move || {
-        if let Ok(s) = std::fs::read_to_string(file.with_extension("lrc"))
-            && !s.trim().is_empty()
-        {
-            return Some(s);
-        }
-        let tf = lofty::read_from_path(&file).ok()?;
-        tf.tags().iter().find_map(|t| t.get_string(&ItemKey::Lyrics).map(str::to_string)).filter(|s| !s.trim().is_empty())
-    })
-    .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
+    let own = tokio::task::spawn_blocking(move || own_lyrics(&file)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
     if own.is_some() {
         return Ok(own);
     }

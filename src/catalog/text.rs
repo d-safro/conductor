@@ -192,9 +192,35 @@ pub fn same_artist(a: &str, b: &str) -> bool {
 }
 
 /// Does what you typed appear in these fields (in any alphabet)?
+/// A word of 4 letters or more may be misspelt as search allows (one slip; two from 6 letters, the first letter
+/// right): "beatls" mentions The Beatles.
 pub fn mentions(query: &str, fields: &[&str]) -> bool {
     let hay: String = fields.iter().map(|f| format!("{} {}", norm(&translit(f)), norm(f))).collect::<Vec<_>>().join(" ");
-    norm(&translit(query)).split_whitespace().all(|w| hay.contains(w))
+    // word by word (norm takes the spaces out, so the whole query at once would have to be in one field as typed:
+    // "queen bohemian rhapsody" mentioned nothing)
+    let mut words = query.split_whitespace().map(|w| norm(&translit(w))).filter(|w| !w.is_empty()).peekable();
+    words.peek().is_some() && words.all(|w| hay.contains(&w) || nearly(&hay, &w))
+}
+
+/// Whether `w` is somewhere in `hay` with a slip or two.
+fn nearly(hay: &str, w: &str) -> bool {
+    let n = w.chars().count();
+    let max = match n {
+        0..=3 => return false,
+        4..=5 => 1,
+        _ => 2,
+    };
+    let first = w.chars().next();
+    hay.split(' ').any(|part| {
+        let chars: Vec<char> = part.chars().collect();
+        (0..chars.len()).any(|start| {
+            (n.saturating_sub(max)..=n + max).filter(|len| start + len <= chars.len()).any(|len| {
+                let piece: String = chars[start..start + len].iter().collect();
+                let d = strsim::osa_distance(&piece, w);
+                d == 1 || (d == 2 && max == 2 && chars[start..].first().copied() == first)
+            })
+        })
+    })
 }
 
 /// Same artist? Exact, contained, or close enough after folding transliteration differences.
@@ -229,6 +255,15 @@ mod tests {
         assert!(!same_artist("Muse", "Blur"));
         assert!(same_artist("Abba", "Black Sabbath")); // as in music-lookup: a 4-letter name inside another counts
         assert!(mentions("talking heads", &["Talking Heads", "Remain in Light"]));
+        // misspelt as search forgives; nothing like it is still not a mention
+        assert!(mentions("beatls yesterday", &["The Beatles", "Yesterday"]));
+        assert!(mentions("bohemain rapsody", &["Queen", "Bohemian Rhapsody"]));
+        assert!(!mentions("metallica", &["Megadeth", "Rust in Peace"]));
+        assert!(!mentions("abba", &["ABC", "The Lexicon of Love"]));
+        // the words may be in different fields, in any order
+        assert!(mentions("queen bohemian rhapsody", &["Queen", "Bohemian Rhapsody", "A Night at the Opera"]));
+        assert!(mentions("rhapsody queen", &["Queen", "Bohemian Rhapsody"]));
+        assert!(!mentions("queen yesterday", &["Queen", "Bohemian Rhapsody"]));
         assert!(names_match("krematoriy", "krematorij"));
         assert_eq!(lead_artist("Андрей Макаревич & Папоротник").as_deref(), Some("Андрей Макаревич"));
         assert_eq!(lead_artist("Андрей Макаревич и группа 'Папоротник'").as_deref(), Some("Андрей Макаревич"));

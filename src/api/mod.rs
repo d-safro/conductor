@@ -2,7 +2,6 @@
 
 mod bridges;
 mod browse;
-pub(crate) use browse::word_conditions;
 mod catalog_api;
 mod dj;
 mod encore;
@@ -83,6 +82,8 @@ pub struct AppState {
     pub for_you: std::sync::Mutex<HashMap<String, (i64, Vec<String>)>>,
     /// conversions working right now (see media::transcoded)
     pub transcode_slots: crate::transcode::Slots,
+    /// the library's names as search compares them, and the words of the lyrics (see `crate::search`)
+    pub search: crate::search::Search,
 }
 
 impl AppState {
@@ -111,6 +112,7 @@ impl AppState {
             sound: Default::default(),
             for_you: Default::default(),
             transcode_slots,
+            search: Default::default(),
         }
     }
 }
@@ -437,6 +439,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.events", "versions": [1] },
             { "name": "encore.requests", "versions": [1] },
             { "name": "encore.removeSongs", "versions": [1] },
+            { "name": "encore.search", "versions": [1] },
         ] })),
         "getMusicFolders" => browse::music_folders(c).await,
         "getArtists" => browse::artists(c, false).await,
@@ -452,6 +455,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "getGenres" => browse::genres(c).await,
         "search3" => browse::search(c, 3).await,
         "search2" => browse::search(c, 2).await,
+        "searchLyrics" => browse::search_lyrics(c).await,
         "getStarred2" => browse::starred(c, true).await,
         "getStarred" => browse::starred(c, false).await,
         "getTopSongs" => browse::top_songs(c).await,
