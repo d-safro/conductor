@@ -1,0 +1,59 @@
+{
+  "songTags": [
+    "object"
+  ],
+  "songTags.albumId": [
+    "string"
+  ],
+  "songTags.albumSongs": [
+    "number"
+  ],
+  "songTags.canEdit": [
+    "boolean"
+  ],
+  "songTags.canUndo": [
+    "boolean"
+  ],
+  "songTags.coverArt": [
+    "string"
+  ],
+  "songTags.duration": [
+    "number"
+  ],
+  "songTags.edited": [
+    "boolean"
+  ],
+  "songTags.id": [
+    "string"
+  ],
+  "songTags.ignored": [
+    "boolean"
+  ],
+  "songTags.inFile": [
+    "boolean"
+  ],
+  "songTags.library": [
+    "string"
+  ],
+  "songTags.path": [
+    "string"
+  ],
+  "songTags.problems": [
+    "array"
+  ],
+  "songTags.problems[]": [
+    "string"
+  ],
+  "songTags.suffix": [
+    "string"
+  ],
+  "songTags.tags": [
+    "object"
+  ],
+  "songTags.tags.title": [
+    "string"
+  ],
+  "songTags.writesFiles": [
+    "boolean"
+  ]
+}

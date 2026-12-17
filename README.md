@@ -32,10 +32,16 @@
 - **Gets music you don't have, if you want it** (everything else works without it):
   - Prelude sets the downloader up as one Docker container, optionally inside a VPN;
   - search shows what you don't have, and hearting fetches it from Soulseek through slskd (**Stagehand**);
+  - a song it couldn't find is yours to settle: search Soulseek your own way and pick a file, say which song in
+    your library it is, or send a file of your own;
   - songs you only try out come and go as **Auditions**;
   - Lidarr's wanted albums too.
 - **Made for you, no AI needed:** a daily mix from what you play; Discover Weekly, Release Radar, Daily Mixes and the
   Daylist (**Repertoire**); concerts near you (**Marquee**); your year in review (**Curtain Call**).
+- **Fix what's wrong with a song's details:** title, artist, album and the rest, changed from Encore or Podium and
+  written into the file. Conductor lists the songs that look wrong ("Artist - Title" as the title, "(Official
+  Video)", garbled letters, no artist), suggests the fix (its own rules, Deezer, MusicBrainz, the file's name), and
+  every change can be undone.
 - **Sound levelling:** songs play at the same loudness in every app that does ReplayGain, also the ones whose files
   don't say how loud they are: Conductor measures those itself, quietly in the background.
 - **Converts as apps ask** (any format, any bitrate) with ffmpeg, keeping the result for the next time and never

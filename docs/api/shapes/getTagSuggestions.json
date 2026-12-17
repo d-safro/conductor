@@ -1,0 +1,71 @@
+{
+  "tagSuggestions": [
+    "object"
+  ],
+  "tagSuggestions.id": [
+    "string"
+  ],
+  "tagSuggestions.online": [
+    "boolean"
+  ],
+  "tagSuggestions.query": [
+    "string"
+  ],
+  "tagSuggestions.sources": [
+    "array"
+  ],
+  "tagSuggestions.sources[]": [
+    "string"
+  ],
+  "tagSuggestions.suggestion": [
+    "array"
+  ],
+  "tagSuggestions.suggestion[]": [
+    "object"
+  ],
+  "tagSuggestions.suggestion[].changes": [
+    "array"
+  ],
+  "tagSuggestions.suggestion[].changes[]": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].confidence": [
+    "number"
+  ],
+  "tagSuggestions.suggestion[].coverUrl": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].name": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].source": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags": [
+    "object"
+  ],
+  "tagSuggestions.suggestion[].tags.album": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags.albumArtist": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags.artist": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags.disc": [
+    "number"
+  ],
+  "tagSuggestions.suggestion[].tags.genre": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags.title": [
+    "string"
+  ],
+  "tagSuggestions.suggestion[].tags.track": [
+    "number"
+  ],
+  "tagSuggestions.suggestion[].tags.year": [
+    "number"
+  ]
+}

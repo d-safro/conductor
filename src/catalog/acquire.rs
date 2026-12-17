@@ -457,12 +457,12 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
 }
 
 /// The library songs are filed into (the first one, unless `import_library` names another).
-fn import_root(st: &AppState) -> Option<(i64, PathBuf)> {
+pub(crate) fn import_root(st: &AppState) -> Option<(i64, PathBuf)> {
     let pick = st.cfg.import_library.as_deref();
     st.libs.iter().find(|(_, l)| pick.is_none_or(|p| l.name.eq_ignore_ascii_case(p))).map(|(id, l)| (*id, l.path.clone()))
 }
 
-async fn file_it(st: &AppState, r: &Req, src: &Path) -> Result<String> {
+pub(crate) async fn file_it(st: &AppState, r: &Req, src: &Path) -> Result<String> {
     let (_, root) = import_root(st).ok_or_else(|| anyhow!("no music folder to file songs into"))?;
     let lib = st.libs.iter().find(|(_, l)| l.path == root).map(|(_, l)| l.clone()).unwrap();
     if !library::is_online(&lib) {
@@ -494,7 +494,7 @@ async fn file_it(st: &AppState, r: &Req, src: &Path) -> Result<String> {
 /// A song missing from one of your albums (listed there ⬇) joins it when it arrives: the download is tagged with the
 /// album's name, artist, year and genre and the song's disc and track number on it (its title and artist stay the
 /// download's). Otherwise it would be an album of its own, named and numbered however whoever shared it tagged it.
-async fn tag_into_album(st: &AppState, key: &str, src: &Path) {
+pub(crate) async fn tag_into_album(st: &AppState, key: &str, src: &Path) {
     let Some(into) = super::albums::filed_into(st, key).await else { return };
     let path = src.to_path_buf();
     let what = into.clone();
@@ -562,11 +562,18 @@ pub(crate) async fn move_into(src: &Path, dst: &Path) -> Result<()> {
 
 /// Heart it / add it to playlists for whoever asked, now that it's in the library.
 pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
-    let wants: Vec<(String, bool, bool, String)> =
-        sqlx::query_as("SELECT user_id, star, album, playlist_id FROM request_want WHERE key = ? AND done = 0")
-            .bind(key)
-            .fetch_all(&st.db)
-            .await?;
+    apply_wants_of(st, key, local, None).await
+}
+
+/// `apply_wants` for one of those who asked (`only`: their id), or for all of them.
+pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<&str>) -> Result<()> {
+    let wants: Vec<(String, bool, bool, String)> = sqlx::query_as(
+        "SELECT user_id, star, album, playlist_id FROM request_want WHERE key = ?1 AND done = 0 AND (?2 IS NULL OR user_id = ?2)",
+    )
+    .bind(key)
+    .bind(only)
+    .fetch_all(&st.db)
+    .await?;
     for (user, star, album, pid) in wants {
         // whoever asked has it in their library (its heart or playlist follows); a song one of their mixes found
         // is only in the mix, and a song asked into someone else's playlist is in that one's library

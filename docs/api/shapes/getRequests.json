@@ -68,6 +68,9 @@
   "requests.request[].asked": [
     "string"
   ],
+  "requests.request[].canMatch": [
+    "boolean"
+  ],
   "requests.request[].duration": [
     "number"
   ],

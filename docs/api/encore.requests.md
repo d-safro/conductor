@@ -7,8 +7,8 @@ The songs asked for (Stagehand: hearted or added ⬇ songs, synced playlists; Au
 - `id` is a song's `dz-t-…` id (the one `lookupSongs` and the ⬇ songs have) or `lidarr-<n>` for a Lidarr album.
 - `state`: `searching` (being looked for), `queued` (a file is chosen; waiting for the peer: `transfer` is slskd's word for it), `downloading` (`progress` 0–100), `done` (filed; `songId` once the scan has it), `notfound` (Soulseek didn't have it), `failed` (it was found, but no one sent it; a Lidarr album that wouldn't import), `setAside` (by an admin). A song that's here and has a better copy on its way (`upgrading`) is `queued` or `downloading` and has its `songId`.
 - `reasons`: why it was asked for: `heart`, `playlist`, `trial` (played, queued or picked by autoplay: on trial, deleted unless kept), `mix` (one of Repertoire's mixes: `mix` says which), `discovery` (a ListenBrainz playlist), `lidarr`; `users`: who asked. `trial` / `kept`: on trial now, or for keeps; `folder`: Songs, Trial or Discovery.
-- `actions`: what the caller may do with it now (`retry`, `cancel`, `setAside`, `bringBack`, `search`, `pick`); always empty for anyone but an admin. `canPick`: Soulseek can be searched (slskd set up, not read-only). Admins also get `from` (the peer), `file` and `path` (where it was filed).
-- Errors: an action by anyone but an admin, or another user's list, is code 50; an unknown `id` or `username` 70; an action that doesn't apply now (it's here, it isn't set aside, it isn't waiting for a file, Soulseek can't be searched) code 0 with why.
+- `actions`: what the caller may do with it now (`retry`, `cancel`, `setAside`, `bringBack`, `search`, `pick`, and from version 2 `upload`: uploadRequestFile takes a file for it); always empty for anyone but an admin. `canPick`: Soulseek can be searched (slskd set up, not read-only). `canMatch` (version 2): the caller may say which song in the library it is (matchRequest); false for Lidarr's albums. Admins also get `from` (the peer), `file` and `path` (where it was filed).
+- Errors: an action by anyone but an admin, or another user's list, is code 50; an unknown `id` or `username` 70; an action that doesn't apply now (it's here, it isn't set aside, it isn't waiting for a file, Soulseek can't be searched, the file sent isn't audio) code 0 with why.
 
 ## `getRequests`
 
@@ -41,6 +41,7 @@ Parameters: `state`, `type`, `username`, `offset`, `count`.
 | `requests.request[].artists` | array |
 | `requests.request[].artists[]` | string |
 | `requests.request[].asked` | string |
+| `requests.request[].canMatch` | boolean |
 | `requests.request[].duration` | number |
 | `requests.request[].file` | string |
 | `requests.request[].folder` | string |
@@ -84,6 +85,7 @@ Parameters: `id` (required).
 | `request.artists` | array |
 | `request.artists[]` | string |
 | `request.asked` | string |
+| `request.canMatch` | boolean |
 | `request.duration` | number |
 | `request.file` | string |
 | `request.folder` | string |
@@ -132,6 +134,7 @@ Parameters: `id` (required), `aside`.
 | `request.artists` | array |
 | `request.artists[]` | string |
 | `request.asked` | string |
+| `request.canMatch` | boolean |
 | `request.duration` | number |
 | `request.file` | string |
 | `request.folder` | string |
@@ -202,6 +205,7 @@ Parameters: `id` (required), `user` (required), `file` (required), `size`.
 | `request.artists` | array |
 | `request.artists[]` | string |
 | `request.asked` | string |
+| `request.canMatch` | boolean |
 | `request.duration` | number |
 | `request.file` | string |
 | `request.folder` | string |
@@ -217,6 +221,58 @@ Parameters: `id` (required), `user` (required), `file` (required), `size`.
 | `request.reasons` | array |
 | `request.reasons[]` | string |
 | `request.searches` | number |
+| `request.state` | string |
+| `request.title` | string |
+| `request.transfer` | string |
+| `request.trial` | boolean |
+| `request.type` | string |
+| `request.upgrading` | boolean |
+| `request.users` | array |
+| `request.users[]` | string |
+
+## `matchRequest`
+
+`id`, `songId` (a song in the library): "I already have it". An admin: the request is done with that song, for keeps, and it's hearted / added to their playlists for everyone who asked. Anyone else: only for what they asked for themselves (their heart, their playlists); the others who asked go on waiting. Nothing is downloaded, and a download on its way is left alone. Version 2.
+
+Parameters: `id` (required), `songId` (required).
+
+| Field | Type |
+|---|---|
+| `matched` | object |
+| `matched.id` | string |
+| `matched.songId` | string |
+
+## `uploadRequestFile`
+
+Admins. `POST`, the audio file as the body, with `id` and `name` (its file name, for the format) as query parameters: a file of your own for a song that's waiting for one. It's checked (it must be audio), tagged with what was asked for, filed, added to the library at once and hearted / added like any download. The request as listed. Version 2.
+
+| Field | Type |
+|---|---|
+| `request` | object |
+| `request.actions` | array |
+| `request.album` | string |
+| `request.arrived` | string |
+| `request.artist` | string |
+| `request.artists` | array |
+| `request.artists[]` | string |
+| `request.asked` | string |
+| `request.canMatch` | boolean |
+| `request.duration` | number |
+| `request.file` | string |
+| `request.folder` | string |
+| `request.found` | boolean |
+| `request.from` | string |
+| `request.id` | string |
+| `request.kept` | boolean |
+| `request.manual` | boolean |
+| `request.note` | string |
+| `request.path` | string |
+| `request.progress` | number |
+| `request.query` | string |
+| `request.reasons` | array |
+| `request.reasons[]` | string |
+| `request.searches` | number |
+| `request.songId` | string |
 | `request.state` | string |
 | `request.title` | string |
 | `request.transfer` | string |

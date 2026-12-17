@@ -23,6 +23,9 @@
   "request.asked": [
     "string"
   ],
+  "request.canMatch": [
+    "boolean"
+  ],
   "request.duration": [
     "number"
   ],

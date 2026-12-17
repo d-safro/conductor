@@ -245,7 +245,7 @@ async fn listed_as_podium_shows_them() {
     let s = Server::start().await;
     let exts = s.ok("getOpenSubsonicExtensions", &[]).await;
     let ext = exts["openSubsonicExtensions"].as_array().unwrap().iter().find(|e| e["name"] == "encore.requests").cloned();
-    assert_eq!(ext.expect("encore.requests listed")["versions"], json!([1]));
+    assert_eq!(ext.expect("encore.requests listed")["versions"], json!([1, 2]));
 
     let all = s.list(USER, &[("count", "500")]).await;
     assert_eq!(all["total"], 14, "11 songs and 3 albums: {all}");
@@ -296,8 +296,8 @@ async fn listed_as_podium_shows_them() {
     assert!(here["songId"].is_string() && here["arrived"] == "1970-01-01T00:07:30Z", "{here}");
     assert_eq!((here["artist"].as_str(), here["artists"].clone()), (Some("Beta, Guest"), json!(["Beta", "Guest"])));
     assert_eq!(here["actions"], json!([]), "nothing to do: it's here");
-    assert_eq!(find(&all, "dz-t-5")["actions"], json!(["retry", "cancel", "setAside", "search", "pick"]));
-    assert_eq!(find(&all, "dz-t-7")["actions"], json!(["retry", "cancel", "bringBack", "search", "pick"]));
+    assert_eq!(find(&all, "dz-t-5")["actions"], json!(["retry", "cancel", "setAside", "search", "pick", "upload"]));
+    assert_eq!(find(&all, "dz-t-7")["actions"], json!(["retry", "cancel", "bringBack", "search", "pick", "upload"]));
     assert_eq!(find(&all, "lidarr-33")["note"], "Lidarr refused the import");
     assert_eq!(find(&all, "dz-t-11")["query"], "Alpha Four");
 
@@ -372,7 +372,7 @@ async fn admin_actions() {
     let s = Server::start().await;
     // set aside and bring back
     let r = s.ok("setRequestAside", &[("id", "dz-t-5")]).await;
-    assert_eq!((r["request"]["state"].as_str(), r["request"]["actions"].clone()), (Some("setAside"), json!(["retry", "cancel", "bringBack", "search", "pick"])));
+    assert_eq!((r["request"]["state"].as_str(), r["request"]["actions"].clone()), (Some("setAside"), json!(["retry", "cancel", "bringBack", "search", "pick", "upload"])));
     assert_eq!(s.fails_as(USER, "setRequestAside", &[("id", "dz-t-5")]).await, 0, "already set aside");
     assert_eq!(s.ok("setRequestAside", &[("id", "dz-t-5"), ("aside", "false")]).await["request"]["state"], "notfound");
     assert_eq!(s.fails_as(USER, "setRequestAside", &[("id", "dz-t-2")]).await, 0, "a download under way isn't set aside");
@@ -413,6 +413,118 @@ async fn admin_actions() {
     assert_eq!((four["group"].as_str(), four["status"].as_str()), (Some("downloading"), Some("queued")));
 }
 
+#[tokio::test]
+async fn a_song_that_wasnt_found_is_one_you_have_or_a_file_you_send() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one: String = sqlx::query_scalar("SELECT id FROM track LIMIT 1").fetch_one(&s.st.db).await.unwrap();
+    let them = s.uid(OTHER).await;
+    let by_id = |v: &Value, id: &str| v["requests"]["request"].as_array().unwrap().iter().find(|r| r["id"] == id).cloned();
+
+    // what can be done says so: anyone may say "I have it" of a song of theirs that waits for a file; an admin may send one
+    let all = s.ok("getRequests", &[]).await;
+    let nowhere = by_id(&all, "dz-t-5").unwrap();
+    assert_eq!(nowhere["canMatch"], true);
+    assert!(nowhere["actions"].as_array().unwrap().contains(&json!("upload")), "{nowhere}");
+    for (id, why) in [("dz-t-4", "here"), ("dz-t-2", "on its way"), ("lidarr-33", "an album")] {
+        let r = by_id(&all, id).unwrap();
+        assert_eq!(r["canMatch"], false, "{why}");
+        assert!(!r["actions"].as_array().unwrap().contains(&json!("upload")), "{why}");
+    }
+    let theirs = s.ok_as(OTHER, "getRequests", &[]).await;
+    let r = by_id(&theirs, "dz-t-5").unwrap();
+    assert_eq!((r["canMatch"].clone(), r["actions"].clone()), (json!(true), json!([])));
+
+    // the user has it already (it was to go into a playlist of theirs): the song is in the playlist, and they stop
+    // waiting; the admin, who hearted it, still waits
+    let pl = s.ok_as(OTHER, "createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE request_want SET playlist_id = ? WHERE key = 'dz-t-5' AND user_id = ?").bind(&pl).bind(&them).execute(&s.st.db).await.unwrap();
+    assert_eq!(s.fails_as(OTHER, "matchRequest", &[("id", "dz-t-1"), ("songId", &one)]).await, 70, "not theirs");
+    assert_eq!(s.fails_as(OTHER, "matchRequest", &[("id", "dz-t-5"), ("songId", "nope")]).await, 70);
+    assert_eq!(s.fails_as(OTHER, "matchRequest", &[("id", "dz-t-2"), ("songId", &one)]).await, 0, "on its way");
+    let r = s.ok_as(OTHER, "matchRequest", &[("id", "dz-t-5"), ("songId", &one)]).await;
+    assert_eq!(r["matched"], json!({ "id": "dz-t-5", "songId": one }));
+    let in_pl = s.ok_as(OTHER, "getPlaylist", &[("id", &pl)]).await;
+    assert_eq!(in_pl["playlist"]["entry"][0]["id"], json!(one));
+    assert!(by_id(&s.ok_as(OTHER, "getRequests", &[]).await, "dz-t-5").is_none());
+    let still = by_id(&s.ok("getRequests", &[]).await, "dz-t-5").unwrap();
+    assert_eq!((still["state"].as_str(), still["users"].clone()), (Some("notfound"), json!([USER])));
+    // a song only they played: nobody waits for it any more
+    s.ok_as(OTHER, "matchRequest", &[("id", "dz-t-8"), ("songId", &one)]).await;
+    assert!(by_id(&s.ok("getRequests", &[]).await, "dz-t-8").is_none());
+
+    // the admin has it: done for everyone who asked, the song hearted, and it's never treated as a download
+    assert!(s.ok("getSong", &[("id", &one)]).await["song"].get("starred").is_none());
+    s.ok("matchRequest", &[("id", "dz-t-5"), ("songId", &one)]).await;
+    let done = by_id(&s.ok("getRequests", &[]).await, "dz-t-5").unwrap();
+    assert_eq!((done["state"].as_str(), done["songId"].as_str(), done["canMatch"].as_bool(), done["trial"].as_bool()), (Some("done"), Some(one.as_str()), Some(false), Some(false)));
+    assert!(s.ok("getSong", &[("id", &one)]).await["song"]["starred"].is_string());
+    assert_eq!(s.fails_as(USER, "matchRequest", &[("id", "dz-t-5"), ("songId", &one)]).await, 0, "already here");
+    assert_eq!(s.fails_as(USER, "matchRequest", &[("id", "lidarr-33"), ("songId", &one)]).await, 0);
+    assert_eq!(s.fails_as(USER, "matchRequest", &[("id", "dz-t-999"), ("songId", &one)]).await, 70);
+
+    // a file of the admin's own for "Four": filed where a download would be, in the library at once, hearted
+    let music = s.st.libs[0].1.path.clone();
+    let mine = music.parent().unwrap().join("mine.flac");
+    tone(&mine, "Four", 4);
+    let send = |user: &'static str, id: &'static str, name: &'static str, body: Vec<u8>| {
+        let url = s.url(user, "uploadRequestFile", &[("id", id), ("name", name)]);
+        let http = s.http.clone();
+        async move {
+            let r: Value = http.post(url).body(body).send().await.unwrap().json().await.unwrap();
+            let r = r["subsonic-response"].clone();
+            contract::observe("uploadRequestFile", &r);
+            r
+        }
+    };
+    let bytes = std::fs::read(&mine).unwrap();
+    assert_eq!(send(OTHER, "dz-t-11", "four.flac", bytes.clone()).await["error"]["code"], 50);
+    assert_eq!(send(USER, "dz-t-11", "four.txt", bytes.clone()).await["error"]["code"], 0, "not a song's name");
+    assert_eq!(send(USER, "dz-t-11", "four.flac", b"not a song at all".to_vec()).await["error"]["code"], 0);
+    assert_eq!(send(USER, "dz-t-2", "four.flac", bytes.clone()).await["error"]["code"], 0, "on its way");
+    assert_eq!(send(USER, "dz-t-999", "four.flac", bytes.clone()).await["error"]["code"], 70);
+    assert!(!music.join("Songs").exists(), "nothing was filed for what was refused");
+    let r = send(USER, "dz-t-11", "My Four.FLAC", bytes).await;
+    assert_eq!(r["status"], "ok", "{r}");
+    let four = r["request"].clone();
+    assert_eq!((four["state"].as_str(), four["path"].as_str(), four["manual"].as_bool()), (Some("done"), Some("Songs/Alpha/Alpha - Four.flac"), Some(true)));
+    assert!(music.join("Songs/Alpha/Alpha - Four.flac").is_file());
+    let song = s.ok("getSong", &[("id", four["songId"].as_str().unwrap())]).await["song"].clone();
+    assert_eq!(song["title"], "Four");
+    assert!(song["starred"].is_string(), "{song}");
+    let uploads = s.st.cfg.data_dir.join("imports");
+    assert!(std::fs::read_dir(&uploads).map(|d| d.count()).unwrap_or(0) == 0, "nothing left behind in {}", uploads.display());
+
+    // Podium does both too (it's the same code)
+    for key in ["dz-t-70", "dz-t-71"] {
+        sqlx::query(
+            "INSERT INTO request (key, title, artists_json, album, duration_ms, folder, asked_at, status)
+             VALUES (?, 'Seventy', '[\"Alpha\"]', 'First', 2000, 'Songs', 0, 'notfound')",
+        )
+        .bind(key)
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    }
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let api = |p: &str| format!("{}/admin/api/{p}", s.base);
+    let login = json!({ "username": USER, "password": PASS });
+    assert_eq!(http.post(api("login")).header("X-Conductor", "1").json(&login).send().await.unwrap().status(), 200);
+    let it = json!({ "song": one });
+    assert_eq!(http.post(api("pick/dz-t-70/match")).json(&it).send().await.unwrap().status(), 403, "no header");
+    assert_eq!(http.post(api("pick/dz-t-70/match")).header("X-Conductor", "1").json(&json!({ "song": "nope" })).send().await.unwrap().status(), 404);
+    assert_eq!(http.post(api("pick/dz-t-70/match")).header("X-Conductor", "1").json(&it).send().await.unwrap().status(), 200);
+    assert_eq!(by_id(&s.ok("getRequests", &[]).await, "dz-t-70").unwrap()["songId"], json!(one));
+    let sent = http.post(api("pick/dz-t-71/upload?name=seventy.flac")).header("X-Conductor", "1").body(std::fs::read(&mine).unwrap()).send().await.unwrap();
+    assert_eq!(sent.status(), 200);
+    assert_eq!(by_id(&s.ok("getRequests", &[]).await, "dz-t-71").unwrap()["path"], "Songs/Alpha/Alpha - Seventy.flac");
+    let pick: Value = http.get(api("pick")).send().await.unwrap().json().await.unwrap();
+    let groups: Vec<&str> = pick["songs"].as_array().unwrap().iter().filter(|x| x["title"] == "Seventy").map(|x| x["group"].as_str().unwrap()).collect();
+    assert_eq!(groups, ["done", "done"], "{pick}");
+}
+
 /// The answers' shapes, recorded in docs/api/shapes/ and checked as tests/api.rs's `contract` module does (a field
 /// may be added, never dropped or retyped). Record: CONDUCTOR_BLESS=1 cargo test --test requests.
 mod contract {
@@ -450,7 +562,8 @@ mod contract {
     }
 
     /// Only this extension's calls: the others are recorded by tests/api.rs.
-    const CALLS: &[&str] = &["getRequests", "retryRequest", "cancelRequest", "setRequestAside", "searchRequestFiles", "pickRequestFile"];
+    const CALLS: &[&str] =
+        &["getRequests", "retryRequest", "cancelRequest", "setRequestAside", "searchRequestFiles", "pickRequestFile", "matchRequest", "uploadRequestFile"];
 
     pub fn observe(method: &str, r: &Value) {
         if !CALLS.contains(&method) || r["status"] != "ok" {

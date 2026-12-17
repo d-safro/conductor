@@ -53,6 +53,13 @@
   .results { margin-top:8px; }
   .results td.file { word-break:break-word; max-width:420px; }
   .yes { color:var(--ok); } .no { color:var(--muted); }
+  .fields { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px 14px; margin:10px 0; }
+  .fields label { display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted); }
+  .fields label.wide { grid-column:1 / -1; flex-direction:row; align-items:center; gap:8px; color:var(--fg); }
+  .fields .row { grid-column:1 / -1; display:flex; gap:8px; flex-wrap:wrap; }
+  .fixes { margin:4px 0 0; } .fixes s { color:var(--muted); }
+  .song .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .sug { border-top:1px solid var(--line); padding:10px 0; }
   .setting { display:grid; grid-template-columns:minmax(0, 1fr) minmax(220px, 340px); gap:8px 16px; padding:10px 0; border-top:1px solid var(--line); align-items:start; }
   .setting:first-of-type { border-top:0; }
   .setting p { margin:2px 0 0; font-size:13px; }
@@ -80,6 +87,7 @@
       <button data-tab="status" aria-current="page">Status</button>
       <button data-tab="downloads" title="Downloads and better copies">Stagehand</button>
       <button data-tab="pick">Pick by hand</button>
+      <button data-tab="fix" title="Songs whose title, artist or album is wrong">Fix details</button>
       <button data-tab="import" title="Bring your music in from other services">Transpose</button>
       <button data-tab="lidarr">Lidarr albums</button>
       <button data-tab="users">Users</button>
@@ -102,11 +110,26 @@
       <div class="card"><h2>Pick a file by hand</h2>
         <p class="muted">Songs the automatic search couldn't get. Search Soulseek in your own words, see every audio file it finds,
           and choose one; it's filed like any download. Ticks: the song's title is in the file name, an artist is in its path,
-          it's from the album asked from. "Fits" means the automatic search would take it too.</p>
+          it's from the album asked from. "Fits" means the automatic search would take it too.
+          Or say which song in your library it is ("I already have it"), or send a file of your own.</p>
         <p class="err" id="pickErr" role="alert"></p>
         <div id="pickList"></div></div>
       <div class="card"><h2>On their way</h2><table id="pickDl"></table></div>
       <div class="card"><h2>Set aside</h2><table id="pickSkipped"></table></div>
+    </section>
+    <section id="fix" hidden>
+      <div class="card"><h2>Fix a song's details</h2>
+        <p class="muted">Title, artist, album, album artist, track, disc, year and genre. A change is written into the song's file,
+          so every app sees it, and it can be undone. Find any song by name, or pick one from the list below.</p>
+        <form class="row" id="fixFind"><input id="fixQ" aria-label="Find a song by name" placeholder="Find a song by name" size="36"><button>Find</button>
+          <span class="muted" id="fixFindNote"></span></form>
+        <p class="err" id="fixErr" role="alert"></p><p id="fixOk" role="status"></p>
+        <div id="fixFound"></div></div>
+      <div class="card" id="fixEdit" hidden></div>
+      <div class="card"><h2>Songs whose details look wrong</h2>
+        <div class="row" id="fixKinds" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+        <div id="fixList"></div>
+        <p><button class="act" id="fixMore" hidden>Show more</button></p></div>
     </section>
     <section id="import" hidden>
       <div class="card"><h2>Transpose: bring your music in</h2>
@@ -216,15 +239,53 @@ function resultsTable(key, res) {
       <td><button class="act primary" data-take="${esc(key)}" data-i="${i}">Pick</button></td></tr>`).join('') + '</table>' +
     (res.total > res.results.length ? `<p class="muted">${res.total - res.results.length} more not shown; narrow the search.</p>` : '');
 }
+const have = {};
+const songLine = (t) => `<b>${esc(t.artist || 'Unknown artist')} – ${esc(t.title || 'No title')}</b> <span class="muted">${esc(t.album || '')}</span>`;
+function haveTable(key, res) {
+  if (!res) return '';
+  if (!res.length) return '<p class="muted">Nothing in your library by those words. Try the title alone.</p>';
+  return '<table class="results"><tr><th>Song</th><th>Length</th><th>File</th><th></th></tr>' + res.map((x) =>
+    `<tr><td>${songLine(x.tags)}</td><td class="num">${secs(x.duration)}</td><td class="file muted">${esc(x.path)}</td>
+     <td><button class="act primary" data-match="${esc(key)}" data-song="${esc(x.id)}">It's this one</button></td></tr>`).join('') + '</table>';
+}
+document.addEventListener('submit', async (e) => {
+  const f = e.target, key = f.dataset.have || f.dataset.send;
+  if (!key) return;
+  e.preventDefault();
+  const wait = f.querySelector('[data-wait]');
+  $('pickErr').textContent = '';
+  if (f.dataset.have) {
+    try {
+      have[key] = (await api('songs?q=' + encodeURIComponent(f.querySelector('input').value))).songs;
+      f.parentElement.querySelector('[data-have-res]').innerHTML = haveTable(key, have[key]);
+    } catch (x) { wait.textContent = x.message; }
+    return;
+  }
+  const file = f.querySelector('input').files[0];
+  if (!file) return;
+  const x = new XMLHttpRequest();
+  x.open('POST', `/admin/api/pick/${encodeURIComponent(key)}/upload?name=${encodeURIComponent(file.name)}`);
+  x.setRequestHeader('X-Conductor', '1');
+  x.upload.onprogress = (p) => { if (p.lengthComputable) wait.textContent = `uploading ${pct(p.loaded / p.total)}`; };
+  x.onload = () => {
+    let j = {}; try { j = JSON.parse(x.responseText); } catch {}
+    if (x.status !== 200) { wait.textContent = ''; $('pickErr').textContent = j.error || x.statusText; return; }
+    f.reset(); loadPick();
+  };
+  x.onerror = () => { wait.textContent = ''; $('pickErr').textContent = 'the upload failed'; };
+  x.send(file);
+});
 async function loadPick() {
   const d = await api('pick');
   const songs = d.songs || [];
-  const note = !d.slskd ? '<p class="muted">slskd isn\'t set up (slskd_url, slskd_api_key), so there is nothing to search.</p>'
+  const note = !d.slskd ? '<p class="muted">slskd isn\'t set up (slskd_url, slskd_api_key), so Soulseek can\'t be searched. You can still say which song you already have, or send a file.</p>'
     : d.readOnly ? '<p class="muted">Read-only: you can search, but nothing is downloaded.</p>' : '';
   const picks = songs.filter((s) => s.group === 'pick');
   // keep what's being typed and shown while the list refreshes
   const typed = {};
   document.querySelectorAll('#pickList form[data-search]').forEach((f) => (typed[f.dataset.search] = f.querySelector('input').value));
+  const typedHave = {};
+  document.querySelectorAll('#pickList form[data-have]').forEach((f) => (typedHave[f.dataset.have] = f.querySelector('input').value));
   $('pickList').innerHTML = note + (picks.map((s) => `<div class="song" id="song-${esc(s.key)}">
       <div class="head"><b>${esc(s.artist)} – ${esc(s.title)}</b><span class="muted">${esc(s.album)} ${s.ms ? '· ' + secs(s.ms / 1000) : ''}</span>
         ${pill(s.status)} <span class="muted">${s.searches} search${s.searches === 1 ? '' : 'es'}${s.found ? ', someone has it' : ''}</span>
@@ -232,10 +293,15 @@ async function loadPick() {
       ${s.note ? `<p class="err">${esc(s.note)}</p>` : ''}
       <form class="row" data-search="${esc(s.key)}"><input aria-label="Search Soulseek for ${esc(s.title)}" value="${esc(typed[s.key] ?? s.query)}"><button>Search Soulseek</button>
         <span class="muted" data-wait></span></form>
-      <div data-res>${resultsTable(s.key, results[s.key])}</div></div>`).join('') || '<p class="muted">Nothing to pick: every song asked for was found.</p>');
+      <div data-res>${resultsTable(s.key, results[s.key])}</div>
+      <form class="row" data-have="${esc(s.key)}"><input aria-label="Find ${esc(s.title)} in your library" value="${esc(typedHave[s.key] ?? s.query)}"><button class="act">I already have it</button>
+        <span class="muted" data-wait></span></form>
+      <div data-have-res>${haveTable(s.key, have[s.key])}</div>
+      ${d.readOnly ? '' : `<form class="row" data-send="${esc(s.key)}"><input type="file" aria-label="A file of your own for ${esc(s.title)}" accept="audio/*,.flac,.mp3,.m4a,.ogg,.opus,.wav,.aiff,.ape,.wv" required><button class="act">Send this file</button>
+        <span class="muted" data-wait></span></form>`}</div>`).join('') || '<p class="muted">Nothing to pick: every song asked for was found.</p>');
   const dl = songs.filter((s) => s.group === 'downloading' || s.group === 'done');
   $('pickDl').innerHTML = dl.length ? '<tr><th>Song</th><th>File</th><th>From</th><th>State</th></tr>' + dl.map((s) =>
-    `<tr><td>${esc(s.artist)} – ${esc(s.title)}${s.note ? `<br><span class="muted">${esc(s.note)}</span>` : ''}</td><td class="file">${esc(s.group === 'done' ? s.rel : s.file)}</td><td>${esc(s.user || '')}</td>
+    `<tr><td>${esc(s.artist)} – ${esc(s.title)}${s.note ? `<br><span class="muted">${esc(s.note)}</span>` : ''}</td><td class="file">${esc(s.group === 'done' ? s.rel || 'a song you already had' : s.file)}</td><td>${esc(s.user || '')}</td>
      <td>${s.group === 'done' ? pill('done') : `${esc(s.state)} <span class="bar"><i style="width:${s.percent}%"></i></span>`}</td></tr>`).join('')
     : '<tr><td class="muted">Nothing picked by hand is downloading.</td></tr>';
   const sk = songs.filter((s) => s.group === 'skipped');
@@ -258,9 +324,14 @@ document.addEventListener('submit', async (e) => {
 });
 document.addEventListener('click', async (e) => {
   const d = e.target.dataset || {};
-  if (!(d.take || d.skip || d.unskip)) return;
+  if (!(d.take || d.skip || d.unskip || d.match)) return;
   $('pickErr').textContent = '';
   try {
+    if (d.match) {
+      e.target.disabled = true;
+      await api(`pick/${encodeURIComponent(d.match)}/match`, { method: 'POST', body: JSON.stringify({ song: d.song }) });
+      delete have[d.match];
+    }
     if (d.take) {
       const f = results[d.take].results[+d.i];
       e.target.disabled = true;
@@ -428,7 +499,129 @@ document.addEventListener('submit', (e) => {
   saveSetting(f.dataset.setting, f.dataset.kind === 'bool' ? (v === '' ? null : v === 'true') : v === '' ? null : v);
 });
 document.addEventListener('click', (e) => { if (e.target.dataset && e.target.dataset.clear) saveSetting(e.target.dataset.clear, null); });
-const loaders = { status: loadStatus, downloads: loadReqs, pick: loadPick, import: loadImport, lidarr: loadGrabs, users: loadUsers, settings: loadSettings };
+const FIELDS = [['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['albumArtist', 'Album artist'], ['track', 'Track'], ['disc', 'Disc'], ['year', 'Year'], ['genre', 'Genre']];
+const FIELD = Object.fromEntries(FIELDS);
+const PROBLEMS = { noTitle: 'The title is the file\'s name', noArtist: 'No artist', garbled: 'Garbled letters', artistInTitle: 'Artist in the title', numberInTitle: 'Track number in the title',
+  junk: 'Junk in the name', spelling: 'Spelt another way elsewhere', noAlbum: 'No album' };
+let fixKind = '', fixIgnored = false, fixCount = 50, fixSongs = [], fixOpen = null, fixSug = null, fixFound = null;
+// what a fix would change: the old value struck out, then the new one
+const fixLine = (now, fix) => Object.entries(fix).map(([k, v]) =>
+  `${esc(FIELD[k] || k)}: ${now[k] === undefined || now[k] === '' ? '' : `<s>${esc(now[k])}</s> → `}<b>${v === '' ? '(nothing)' : esc(v)}</b>`).join(' · ');
+const problemPills = (ks) => (ks || []).map((k) => `<span class="pill warn">${esc(PROBLEMS[k] || k)}</span>`).join('');
+async function loadFix() {
+  const d = await api(`tags?count=${fixCount}&ignored=${fixIgnored}${fixKind ? '&kind=' + fixKind : ''}`);
+  fixSongs = d.song || [];
+  const kinds = Object.entries(PROBLEMS).filter(([k]) => (d.counts || {})[k]);
+  $('fixKinds').innerHTML = `<button class="act${!fixKind && !fixIgnored ? ' primary' : ''}" data-kind="">Everything</button>` +
+    kinds.map(([k, l]) => `<button class="act${fixKind === k && !fixIgnored ? ' primary' : ''}" data-kind="${k}">${esc(l)} (${d.counts[k]})</button>`).join('') +
+    (d.ignored || fixIgnored ? `<button class="act${fixIgnored ? ' primary' : ''}" data-kind="ignored">Left as they are (${d.ignored})</button>` : '');
+  $('fixList').innerHTML = fixSongs.map((x, i) => `<div class="song">
+      <div class="head">${songLine(x.tags)} ${problemPills(x.problems)}</div>
+      <div class="muted file">${esc(x.path)}</div>
+      ${Object.keys(x.fix).length ? `<p class="fixes">Suggested: ${fixLine(x.tags, x.fix)}</p>` : ''}
+      <div class="row">${Object.keys(x.fix).length && !fixIgnored ? `<button class="act primary" data-fix="${i}">Fix it</button>` : ''}
+        <button class="act" data-edit="${esc(x.id)}">Edit and see more suggestions</button>
+        <button class="act" data-fine="${esc(x.id)}" data-on="${!fixIgnored}">${fixIgnored ? 'Look at it again' : 'It\'s fine as it is'}</button></div></div>`).join('')
+    || `<p class="muted">${fixIgnored ? 'Nothing was left as it is.' : 'Nothing looks wrong.'}</p>`;
+  $('fixMore').hidden = fixSongs.length >= (d.total || 0);
+  $('fixMore').textContent = `Show more (${(d.total || 0) - fixSongs.length} left)`;
+}
+function showFix() {
+  const s = fixOpen;
+  $('fixEdit').hidden = !s;
+  if (!s) return;
+  const num = { track: 1, disc: 1, year: 1 };
+  const where = s.edited ? (s.inFile ? ' · changed here' : ' · changed here, kept on the server (the file can\'t be written)') : '';
+  $('fixEdit').innerHTML = `<h2>${songLine(s.tags)}</h2>
+    <p class="muted"><code>${esc(s.library)}/${esc(s.path)}</code>${where}</p>
+    ${s.problems.length ? `<p>${problemPills(s.problems)}</p>` : ''}
+    ${s.canEdit ? '' : '<p class="err">This song\'s music folder isn\'t connected, so it can\'t be changed now.</p>'}
+    <form class="fields" id="fixForm">${FIELDS.map(([k, l]) =>
+      `<label>${l}<input name="${k}" value="${esc(s.tags[k] ?? '')}"${num[k] ? ' inputmode="numeric"' : ''} autocomplete="off"></label>`).join('')}
+      ${s.albumSongs > 1 ? `<label class="wide"><input type="checkbox" name="wholeAlbum"> Use the album, album artist, year and genre for all ${s.albumSongs} songs of this album</label>` : ''}
+      <div class="row"><button${s.canEdit ? '' : ' disabled'}>Save</button>
+        ${s.canUndo ? `<button type="button" class="act" data-undo="${esc(s.id)}">Undo what was changed here</button>` : ''}
+        <button type="button" class="act" data-close>Close</button></div></form>
+    <h2>Suggested fixes</h2>
+    <form class="row" id="fixLook"><input aria-label="Look it up by other words" placeholder="Look it up by other words (artist and title)" size="40"><button class="act">Look up</button>
+      <span class="muted" id="fixLookNote"></span></form>
+    <div id="fixSug"></div>`;
+  showSug();
+}
+function showSug() {
+  if (!$('fixSug')) return;
+  const g = fixSug;
+  $('fixSug').innerHTML = !g ? '<p class="muted">Looking…</p>' : (g.suggestion.map((x, i) => `<div class="sug">
+      <div><b>${esc(x.name)}</b> <span class="muted">${x.confidence}% sure</span></div>
+      <p class="fixes">${fixLine(fixOpen.tags, Object.fromEntries(x.changes.map((k) => [k, x.tags[k] ?? ''])))}</p>
+      <button class="act" data-use="${i}">Use these</button></div>`).join('') || '<p class="muted">No suggestions: nothing found that differs from what the song says now.</p>')
+    + (g.online ? '' : '<p class="muted">Looking songs up online is off (tags_online), so these are only what Conductor can tell by itself.</p>');
+}
+async function openFix(id, query) {
+  if (!query) { fixOpen = await api('tags/' + encodeURIComponent(id)); fixSug = null; showFix(); $('fixEdit').scrollIntoView({ block: 'nearest' }); }
+  const mine = fixOpen;
+  try {
+    const g = await api(`tags/${encodeURIComponent(id)}/suggest${query ? '?q=' + encodeURIComponent(query) : ''}`);
+    if (fixOpen === mine) { fixSug = g; showSug(); }
+  } catch (x) { if (fixOpen === mine && $('fixSug')) $('fixSug').innerHTML = `<p class="err">${esc(x.message)}</p>`; }
+}
+function fixSaid(r, id) {
+  $('fixOk').innerHTML = `${r.changed === 1 ? 'Changed.' : `Changed ${r.changed} songs.`} ${esc(r.note || '')} <button class="act" data-undo="${esc(id)}">Undo</button>`;
+}
+function showFound() {
+  $('fixFound').innerHTML = !fixFound ? '' : fixFound.length ? '<table class="results">' + fixFound.map((x) =>
+    `<tr><td>${songLine(x.tags)}</td><td class="num">${secs(x.duration)}</td><td class="file muted">${esc(x.path)}</td>
+     <td><button class="act" data-edit="${esc(x.id)}">Edit</button></td></tr>`).join('') + '</table>' : '<p class="muted">No song by those words.</p>';
+}
+document.addEventListener('submit', async (e) => {
+  const f = e.target;
+  if (!['fixFind', 'fixForm', 'fixLook'].includes(f.id)) return;
+  e.preventDefault();
+  $('fixErr').textContent = ''; $('fixOk').textContent = '';
+  try {
+    if (f.id === 'fixFind') { fixFound = (await api('songs?q=' + encodeURIComponent($('fixQ').value))).songs; showFound(); }
+    if (f.id === 'fixLook') { fixSug = null; showSug(); await openFix(fixOpen.id, f.querySelector('input').value.trim() || null); }
+    if (f.id === 'fixForm') {
+      // only what was changed is sent; a field emptied is taken out of the song
+      const tags = {};
+      for (const [k] of FIELDS) { const v = f.elements[k].value.trim(); if (v !== String(fixOpen.tags[k] ?? '')) tags[k] = v; }
+      const whole = !!(f.elements.wholeAlbum && f.elements.wholeAlbum.checked);
+      if (whole) for (const k of ['album', 'albumArtist', 'year', 'genre']) { const v = f.elements[k].value.trim(); if (v) tags[k] = v; }
+      if (!Object.keys(tags).length) { $('fixErr').textContent = 'Nothing was changed.'; return; }
+      const id = fixOpen.id;
+      const r = await api('tags/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ tags, wholeAlbum: whole }) });
+      fixSaid(r, id); fixFound = null; showFound();
+      await openFix(id); loadFix();
+    }
+  } catch (x) { $('fixErr').textContent = x.message; }
+});
+document.addEventListener('click', async (e) => {
+  const d = e.target.dataset || {};
+  if (!$('fix').contains(e.target) || !(d.kind !== undefined || d.fix || d.edit || d.fine || d.undo || d.use || d.close !== undefined || e.target.id === 'fixMore')) return;
+  $('fixErr').textContent = '';
+  try {
+    if (d.kind !== undefined) { fixIgnored = d.kind === 'ignored'; fixKind = fixIgnored ? '' : d.kind; fixCount = 50; await loadFix(); }
+    if (e.target.id === 'fixMore') { fixCount += 50; await loadFix(); }
+    if (d.close !== undefined) { fixOpen = null; showFix(); }
+    if (d.edit) await openFix(d.edit);
+    if (d.use) { const x = fixSug.suggestion[+d.use]; for (const k of x.changes) $('fixForm').elements[k].value = x.tags[k] ?? ''; $('fixForm').elements.title.focus(); }
+    if (d.fix) {
+      const x = fixSongs[+d.fix];
+      e.target.disabled = true;
+      fixSaid(await api('tags/' + encodeURIComponent(x.id), { method: 'POST', body: JSON.stringify({ tags: x.fix }) }), x.id);
+      if (fixOpen && fixOpen.id === x.id) await openFix(x.id);
+      await loadFix();
+    }
+    if (d.fine) { await api(`tags/${encodeURIComponent(d.fine)}/ignore`, { method: 'POST', body: JSON.stringify({ on: d.on === 'true' }) }); await loadFix(); }
+    if (d.undo) {
+      await api(`tags/${encodeURIComponent(d.undo)}/undo`, { method: 'POST' });
+      $('fixOk').textContent = 'Changed back.';
+      if (fixOpen && fixOpen.id === d.undo) await openFix(d.undo);
+      await loadFix();
+    }
+  } catch (x) { $('fixErr').textContent = x.message; e.target.disabled = false; }
+});
+const loaders = { status: loadStatus, downloads: loadReqs, pick: loadPick, fix: loadFix, import: loadImport, lidarr: loadGrabs, users: loadUsers, settings: loadSettings };
 let current = 'status';
 function go(tab) {
   current = tab;
@@ -493,7 +686,8 @@ document.addEventListener('submit', (e) => { if (e.target.dataset.search) { sear
 // refresh the open tab, but not while you're typing or a search is running on the pick tab
 setInterval(() => {
   if ($('app').hidden || current === 'users' || current === 'settings') return;
-  if (current === 'pick' && (searching > 0 || $('pickList').contains(document.activeElement))) return;
+  if (current === 'pick' && (searching > 0 || $('pickList').contains(document.activeElement) || [...document.querySelectorAll('#pickList input[type=file]')].some((i) => i.files.length))) return;
+  if (current === 'fix' && $('fix').contains(document.activeElement)) return;
   if (current === 'import' && $('import').contains(document.activeElement)) return;
   loaders[current]().catch(() => {});
 }, 15000);

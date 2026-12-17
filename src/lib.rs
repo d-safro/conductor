@@ -30,6 +30,7 @@ pub mod page;
 pub mod similar;
 pub mod transcode;
 pub mod spotify;
+pub mod tags;
 pub mod vpn;
 pub mod wiki;
 

@@ -228,6 +228,141 @@ pub async fn pick_file(st: &AppState, key: &str, user: &str, filename: &str, siz
     Ok(())
 }
 
+/// "I have it already": a song that's waiting for a file is this library song. An admin settles it for everyone
+/// who asked (the request is done, the song is theirs: hearted, added to their playlists, at its place in a
+/// playlist read from a link). Anyone else settles only their own asking: their heart or playlist goes on the song
+/// and they stop waiting, while the others who asked go on waiting.
+pub async fn match_song(st: &AppState, viewer: &User, key: &str, song_id: &str) -> Result<(), Refusal> {
+    let Some(r) = request(st, key).await else { return Err(Refusal::NotFound("unknown song".into())) };
+    let fail = |e: sqlx::Error| Refusal::Upstream(format!("the database: {e}"));
+    let failed = |e: anyhow::Error| Refusal::Upstream(format!("{e:#}"));
+    let (trial_user, here): (Option<String>, bool) =
+        sqlx::query_as("SELECT trial_user, local_id IS NOT NULL FROM request WHERE key = ?").bind(key).fetch_one(&st.db).await.map_err(fail)?;
+    let mine: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ? AND user_id = ?")
+        .bind(key)
+        .bind(&viewer.id)
+        .fetch_one(&st.db)
+        .await
+        .map_err(fail)?;
+    let tried_it = trial_user.as_deref() == Some(viewer.id.as_str());
+    if !viewer.is_admin && mine == 0 && !tried_it {
+        return Err(Refusal::NotFound("unknown song".into()));
+    }
+    let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track WHERE id = ? AND missing_since IS NULL")
+        .bind(song_id)
+        .fetch_one(&st.db)
+        .await
+        .map_err(fail)?;
+    if known == 0 {
+        return Err(Refusal::Bad("that song isn't in the library".into()));
+    }
+    if here {
+        return Err(Refusal::Conflict("it's already here".into()));
+    }
+    if !matches!(r.status.as_str(), "retry" | "notfound" | "skipped") {
+        return Err(Refusal::Conflict("this song isn't waiting for a file: it's on its way".into()));
+    }
+    if viewer.is_admin {
+        // done, as a download that arrived is, but the file is yours: never on trial, never swapped for another copy
+        sqlx::query(
+            "UPDATE request SET status = 'done', local_id = ?, arrived_at = ?, manual = 1, trial = 0, keep = 0, kept_at = ?,
+                    skipped_from = NULL, rel = NULL, slsk_user = NULL, slsk_file = NULL
+             WHERE key = ? AND local_id IS NULL",
+        )
+        .bind(song_id)
+        .bind(now())
+        .bind(now())
+        .bind(key)
+        .execute(&st.db)
+        .await
+        .map_err(fail)?;
+        acquire::apply_wants(st, key, song_id).await.map_err(failed)?;
+    } else {
+        acquire::apply_wants_of(st, key, song_id, Some(&viewer.id)).await.map_err(failed)?;
+        sqlx::query("DELETE FROM request_want WHERE key = ? AND user_id = ?").bind(key).bind(&viewer.id).execute(&st.db).await.map_err(fail)?;
+        if tried_it {
+            sqlx::query("UPDATE request SET trial_user = NULL WHERE key = ?").bind(key).execute(&st.db).await.map_err(fail)?;
+        }
+        // nobody else is waiting for it: it's no longer asked for
+        sqlx::query(
+            "DELETE FROM request WHERE key = ?1 AND local_id IS NULL AND trial_user IS NULL AND mix IS NULL
+               AND NOT EXISTS (SELECT 1 FROM request_want w WHERE w.key = ?1)",
+        )
+        .bind(key)
+        .execute(&st.db)
+        .await
+        .map_err(fail)?;
+    }
+    st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(song = %r.title, by = %viewer.name, library_song = song_id, "a song asked for was matched to one in the library");
+    Ok(())
+}
+
+/// "Here's the file": a file of your own (sent as the request's body; `name` is its name, for its kind) for a song
+/// that's waiting for one. It's checked (a song Conductor can read), filed where a download would be, and the song
+/// is in the library at once, hearted and added to playlists for whoever asked.
+pub async fn upload_file(st: &AppState, key: &str, name: &str, body: axum::body::Body) -> Result<(), Refusal> {
+    if st.cfg.read_only {
+        return Err(Refusal::Conflict("read-only: nothing is filed into the music folder".into()));
+    }
+    let Some(r) = request(st, key).await else { return Err(Refusal::NotFound("unknown song".into())) };
+    if !matches!(r.status.as_str(), "retry" | "notfound" | "skipped") {
+        return Err(Refusal::Conflict("this song isn't waiting for a file".into()));
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();
+    if !acquire::is_audio(&ext) {
+        return Err(Refusal::Bad("send a song: a .flac, .mp3, .m4a, .ogg, .opus or .aac file (name says which)".into()));
+    }
+    let Some((lib_id, root)) = acquire::import_root(st) else { return Err(Refusal::Conflict("no music folder to file songs into".into())) };
+    let saved = crate::import::jobs::save_upload_stream(st, name, body).await.map_err(|e| Refusal::Bad(format!("{e:#}")))?;
+    let tmp = crate::import::upload_dir(&st.cfg.data_dir).join(&saved);
+    let filed: Result<String, Refusal> = async {
+        let probe = tmp.clone();
+        let secs = tokio::task::spawn_blocking(move || {
+            use lofty::file::AudioFile as _;
+            lofty::read_from_path(&probe).map(|f| f.properties().duration().as_secs_f64())
+        })
+        .await
+        .map_err(|e| Refusal::Upstream(e.to_string()))?;
+        if !secs.is_ok_and(|s| s > 1.0) {
+            return Err(Refusal::Bad("that file isn't a song Conductor can read".into()));
+        }
+        acquire::tag_into_album(st, key, &tmp).await;
+        acquire::file_it(st, &r, &tmp).await.map_err(|e| Refusal::Conflict(format!("it couldn't be filed: {e:#}")))
+    }
+    .await;
+    let rel = match filed {
+        Ok(rel) => rel,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+    };
+    let fail = |e: sqlx::Error| Refusal::Upstream(format!("the database: {e}"));
+    sqlx::query(
+        "UPDATE request SET status = 'done', rel = ?, arrived_at = ?, manual = 1, skipped_from = NULL, slsk_user = NULL, slsk_file = NULL
+         WHERE key = ?",
+    )
+    .bind(&rel)
+    .bind(now())
+    .bind(key)
+    .execute(&st.db)
+    .await
+    .map_err(fail)?;
+    tracing::info!(song = %r.title, file = %rel, "a file sent for a song asked for was filed");
+    // in the library now (without waiting for a scan, or for the download worker, which only runs with slskd)
+    let failed = |e: anyhow::Error| Refusal::Upstream(format!("{e:#}"));
+    if let Some(id) = crate::library::reread_file(&st.db, lib_id, &root, &rel, None).await.map_err(failed)? {
+        sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(key).execute(&st.db).await.map_err(fail)?;
+        crate::shelf::arrived(st, key, &id).await.map_err(failed)?;
+        acquire::apply_wants(st, key, &id).await.map_err(failed)?;
+        crate::library::refresh_counts(&st.db).await.map_err(failed)?;
+        st.search.stale();
+    }
+    st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 // ───────────── the list (encore.requests) ─────────────
 
 /// What to list.
@@ -349,6 +484,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
     let busy = songs.iter().any(|r| r.status == "queued" || r.status == "upgrading") || albums.iter().any(|a| a.status == "downloading");
     let live = if busy { transfers(st).await } else { HashMap::new() };
     let can_pick = admin && slskd(st).is_some() && !st.cfg.read_only;
+    let can_file = admin && !st.cfg.read_only && acquire::import_root(st).is_some();
 
     // (sort key, state, item)
     let mut all: Vec<(i64, &'static str, Value)> = vec![];
@@ -406,14 +542,19 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             if can_pick && matches!(r.status.as_str(), "retry" | "notfound" | "skipped") {
                 actions.extend(["search", "pick"]);
             }
+            if can_file && matches!(r.status.as_str(), "retry" | "notfound" | "skipped") {
+                actions.push("upload");
+            }
         }
+        // "I have it already": anyone, for a song of theirs that's waiting for a file
+        let can_match = !here && matches!(r.status.as_str(), "retry" | "notfound" | "skipped");
         let mut v = json!({
             "id": r.key, "type": "song", "title": r.title, "artist": artists.join(", "), "artists": artists.clone(),
             "album": r.album, "duration": r.duration_ms / 1000, "state": state, "progress": progress, "transfer": transfer,
             "reasons": reasons, "users": users, "trial": r.trial, "kept": !r.trial || r.keep, "folder": place,
             "asked": iso(r.asked_at), "searches": r.searches, "found": r.found, "manual": r.manual,
             "upgrading": r.status == "upgrading", "note": note(&r.status, r.manual, r.tried),
-            "query": pick_query(&r.title, &artists), "actions": actions,
+            "query": pick_query(&r.title, &artists), "actions": actions, "canMatch": can_match,
         });
         if let Some(t) = r.arrived_at {
             v["arrived"] = iso(t).into();
@@ -454,7 +595,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             "searches": a.searches, "found": a.tried_json != "[]" || matches!(a.status.as_str(), "downloading" | "importing" | "done"),
             "manual": false, "upgrading": false, "note": a.error, "query": format!("{} {}", a.artist, a.title).trim(),
             "actions": if a.status != "done" { vec!["retry"] } else { vec![] },
-            "from": peer, "file": a.folder.as_deref().map(file_name).unwrap_or_default(), "path": "",
+            "from": peer, "file": a.folder.as_deref().map(file_name).unwrap_or_default(), "path": "", "canMatch": false,
         });
         all.push((a.since.max(a.last_search), state, v));
     }

@@ -1,5 +1,6 @@
 //! The admin page at /admin (admins only): status, scan, downloads (retry / cancel), picking a Soulseek file by
-//! hand for songs the automatic search couldn't get, Lidarr albums, users.
+//! hand for songs the automatic search couldn't get (or a song that's here already, or a file sent), fixing
+//! songs' details, Lidarr albums, users.
 //! Sign-in sets an HttpOnly, SameSite=Strict cookie (kept in memory for 12 hours); every change also needs the
 //! `X-Conductor: 1` header, which other sites can't send.
 
@@ -22,7 +23,7 @@ use crate::{
     auth::{self, User},
     catalog::requests,
     db::{self, now},
-    library,
+    library, tags,
 };
 
 const PAGE: &str = include_str!("../web/admin/index.html");
@@ -60,6 +61,14 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/pick/{key}/search", post(pick_search))
         .route("/admin/api/pick/{key}/skip", post(pick_skip))
         .route("/admin/api/pick/{key}", post(pick_file))
+        .route("/admin/api/pick/{key}/match", post(pick_match))
+        .route("/admin/api/pick/{key}/upload", post(pick_upload))
+        .route("/admin/api/songs", get(song_search))
+        .route("/admin/api/tags", get(tag_problems))
+        .route("/admin/api/tags/{id}", get(tag_song).post(tag_set))
+        .route("/admin/api/tags/{id}/suggest", get(tag_suggest))
+        .route("/admin/api/tags/{id}/undo", post(tag_undo))
+        .route("/admin/api/tags/{id}/ignore", post(tag_ignore))
         .route("/admin/api/import", get(import_list))
         .route("/admin/api/import/upload", post(import_upload))
         .route("/admin/api/import/online", post(import_online))
@@ -343,6 +352,173 @@ async fn pick_skip(State(st): State<Shared>, h: HeaderMap, Path(key): Path<Strin
     need_admin!(st, h, true);
     requests::set_aside(&st, &key, b.on).await;
     Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct Match {
+    song: String,
+}
+
+/// "It's this one": a song that's in the library already is what was asked for.
+async fn pick_match(State(st): State<Shared>, h: HeaderMap, Path(key): Path<String>, Json(b): Json<Match>) -> Response {
+    let u = need_admin!(st, h, true);
+    if tags::song(&st.db, &b.song).await.ok().flatten().is_none() {
+        return err(StatusCode::NOT_FOUND, "no such song");
+    }
+    match requests::match_song(&st, &u, &key, &b.song).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(r) => refused(r),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQ {
+    name: String,
+}
+
+/// A file of the admin's own for a song that's waiting for one (the file is the body).
+async fn pick_upload(
+    State(st): State<Shared>,
+    h: HeaderMap,
+    Path(key): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<FileQ>,
+    body: axum::body::Body,
+) -> Response {
+    need_admin!(st, h, true);
+    match requests::upload_file(&st, &key, &q.name, body).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(r) => refused(r),
+    }
+}
+
+// ───────────── songs' details (encore.tags) ─────────────
+
+#[derive(Deserialize)]
+struct SongQ {
+    q: String,
+}
+
+/// Songs in the library by name, the best match first: to say which one a request is, or to fix one's details.
+async fn song_search(State(st): State<Shared>, h: HeaderMap, axum::extract::Query(q): axum::extract::Query<SongQ>) -> Response {
+    need_admin!(st, h, false);
+    let mut out = vec![];
+    for id in crate::search::song_ids(&st, &q.q, 25, crate::shelf::Has::All).await {
+        if let Ok(Some(s)) = tags::song(&st.db, &id).await {
+            out.push(json!({ "id": s.id, "tags": s.tags(), "path": s.rel_path, "duration": s.duration_ms / 1000 }));
+        }
+    }
+    Json(json!({ "songs": out })).into_response()
+}
+
+fn tag_refused(r: tags::Refusal) -> Response {
+    use tags::Refusal::*;
+    match r {
+        NotFound => err(StatusCode::NOT_FOUND, "no such song"),
+        Bad(m) => err(StatusCode::BAD_REQUEST, &m),
+        Conflict(m) => err(StatusCode::CONFLICT, &m),
+        Server(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+fn failed(e: anyhow::Error) -> Response {
+    err(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}"))
+}
+
+#[derive(Deserialize)]
+struct ProblemsQ {
+    kind: Option<String>,
+    count: Option<usize>,
+    #[serde(default)]
+    ignored: bool,
+}
+
+/// The songs whose details look wrong: the first 50, or as many as asked for.
+async fn tag_problems(State(st): State<Shared>, h: HeaderMap, axum::extract::Query(q): axum::extract::Query<ProblemsQ>) -> Response {
+    need_admin!(st, h, false);
+    let kind = q.kind.as_deref().and_then(|k| tags::problems::KINDS.iter().find(|x| **x == k).copied());
+    match tags::problems::list(&st, kind, q.ignored, 0, q.count.unwrap_or(50).min(500)).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn tag_shown(st: &Shared, id: &str) -> Response {
+    match tags::song(&st.db, id).await {
+        Ok(Some(s)) => match tags::shown(st, &s).await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => failed(e),
+        },
+        Ok(None) => err(StatusCode::NOT_FOUND, "no such song"),
+        Err(e) => failed(e),
+    }
+}
+
+async fn tag_song(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    need_admin!(st, h, false);
+    tag_shown(&st, &id).await
+}
+
+#[derive(Deserialize)]
+struct SuggestQ {
+    q: Option<String>,
+}
+
+async fn tag_suggest(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>, axum::extract::Query(q): axum::extract::Query<SuggestQ>) -> Response {
+    need_admin!(st, h, false);
+    let s = match tags::song(&st.db, &id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no such song"),
+        Err(e) => return failed(e),
+    };
+    let query = q.q.as_deref().map(str::trim).filter(|x| !x.is_empty() && x.chars().count() <= 200);
+    match tags::suggest::suggest(&st, &s, query).await {
+        Ok((found, asked)) => {
+            let now = s.tags();
+            let list: Vec<Value> = found.iter().map(|x| tags::suggest::json_of(&now, x)).collect();
+            Json(json!({ "online": st.cfg.tags_online, "sources": asked, "suggestion": list })).into_response()
+        }
+        Err(e) => failed(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TagSet {
+    tags: tags::Patch,
+    #[serde(default, rename = "wholeAlbum")]
+    whole_album: bool,
+}
+
+/// Change a song's details: only the fields sent change.
+async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<TagSet>) -> Response {
+    let u = need_admin!(st, h, true);
+    let patch: tags::Patch = b.tags.into_iter().filter(|(k, _)| tags::FIELDS.contains(&k.as_str())).collect();
+    if patch.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "nothing to change");
+    }
+    match tags::set(&st, &u.name, &id, &patch, b.whole_album).await {
+        Ok(done) => {
+            let note = if done.kept_here > 0 { format!("The file couldn't be written ({}), so the change is kept on the server", done.why) } else { String::new() };
+            Json(json!({ "ok": true, "changed": done.ids.len(), "keptOnServer": done.kept_here, "note": note })).into_response()
+        }
+        Err(r) => tag_refused(r),
+    }
+}
+
+async fn tag_undo(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Response {
+    let u = need_admin!(st, h, true);
+    match tags::undo(&st, &u.name, &id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(r) => tag_refused(r),
+    }
+}
+
+/// These details are fine the way they are (or, `on: false`, look at them again).
+async fn tag_ignore(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>, Json(b): Json<Skip>) -> Response {
+    need_admin!(st, h, true);
+    match tags::problems::ignore(&st.db, &[id.as_str()], b.on).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => failed(e),
+    }
 }
 
 // ───────────── imports from other services ─────────────

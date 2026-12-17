@@ -141,3 +141,35 @@ pub async fn pick_request_file(c: &Ctx) -> Result<Reply, ApiError> {
     requests::pick_file(&c.st, id, user, file, size).await.map_err(refused)?;
     one(c, id).await
 }
+
+/// "I have it already": this library song (`songId`) is the song asked for (`id`). Anyone, for what they asked for
+/// (then only their own heart or playlist is settled); an admin for everyone who asked.
+pub async fn match_request(c: &Ctx) -> Result<Reply, ApiError> {
+    let id = c.p.req("id")?;
+    let song = c.p.req("songId")?;
+    if id.starts_with("lidarr-") {
+        return Err(ApiError::new(0, "Lidarr's albums are matched in Lidarr"));
+    }
+    let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track WHERE id = ? AND missing_since IS NULL").bind(song).fetch_one(&c.st.db).await?;
+    if known == 0 {
+        return Err(ApiError::not_found("Song"));
+    }
+    requests::match_song(&c.st, &c.user, id, song).await.map_err(refused)?;
+    ok(json!({ "matched": { "id": id, "songId": song } }))
+}
+
+/// A file of the admin's own for a song that's waiting for one: `POST uploadRequestFile?id=&name=<its file name>`
+/// with the file as the body. The request as listed (done, with its `songId`).
+pub async fn upload(st: &super::Shared, user: &crate::auth::User, p: &super::Params, body: axum::body::Body) -> Result<Reply, ApiError> {
+    if !user.is_admin {
+        return Err(ApiError::new(50, "Only admins can change what's asked for"));
+    }
+    let id = p.req("id")?;
+    let name = p.req("name")?;
+    requests::upload_file(st, id, name, body).await.map_err(refused)?;
+    let v = requests::list(st, user, &Filter { id: Some(id), ..Default::default() }, 0, 1).await?;
+    match v["request"].get(0) {
+        Some(r) => ok(json!({ "request": r })),
+        None => Err(ApiError::not_found("Request")),
+    }
+}

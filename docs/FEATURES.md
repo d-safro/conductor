@@ -125,6 +125,28 @@ The detailed list. The [README](../README.md) has the short version.
   kept), a page at a time and by state; an admin sees everything, anyone else only what they asked for. Admins also
   retry, cancel, set aside / bring back, search Soulseek their own way and pick a file (`retryRequest`,
   `cancelRequest`, `setRequestAside`, `searchRequestFiles`, `pickRequestFile`), the same as Podium does.
+- **A song that wasn't found, settled by hand** (`encore.requests` version 2): besides searching Soulseek and
+  picking a file, "I already have it" (`matchRequest`) says which song in the library is the one asked for: it's
+  hearted and put in the playlists it was asked for, and nothing is downloaded. An admin settles it for everyone who
+  asked; anyone else only for themselves. An admin can also send a file of their own (`uploadRequestFile`): it's
+  checked, tagged as what was asked for, filed like a download and in the library at once. Both also in Podium's
+  "Pick by hand", and they need no slskd.
+- **A song's details, fixed by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year
+  and genre (`getSongTags`, `setSongTags`), one song or the album's details on all its songs. The change is written
+  into the file's own tags (MP3, FLAC, M4A, Ogg, Opus, WAV…), so every app and a later scan see it; where the file
+  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. The
+  song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too. `undoSongTags`
+  brings back what the file said before the first change.
+- **Suggested fixes** (`getTagSuggestions`), the likeliest first, each with how sure it is: what was asked for when
+  the song was downloaded, Deezer (by the file's ISRC, else by name and length), MusicBrainz, Conductor's own rules
+  ("Artist - Title" in the title, a track number in it, "(Official Video)" / "[320kbps]" / a site's name, letters
+  garbled by the wrong character set), how the rest of the library spells the artist or album, and the file's name
+  and folders. Or look the song up by words of your own. `tags_online = false` keeps it to what Conductor can tell
+  by itself.
+- **Songs whose details look wrong** (`getTagProblems`): no title or artist, garbled letters, the artist or a
+  track number in the title, junk in a name, an artist or album spelt another way than on most of its songs, no
+  album; each with the fix the rules would make, to apply in one go, and "it's fine as it is"
+  (`ignoreTagProblems`). In Podium's "Fix details" tab and in Encore. Every app hears `songsChanged`.
 - **Chorus** (collaborative playlists): `playlistShareStart/End`, `playlistShares`; friends open the link (on the Jam
   listener, `/jam/pl/<token>`), search your library and add songs to the real playlist; they can take out only
   their own. Links last 30 days.
@@ -247,7 +269,8 @@ The detailed list. The [README](../README.md) has the short version.
     YouTube Music and Amazon Music links aren't read (their exports are).
   - Each is an import like the others: it can be undone, and each user's linked playlists are their own.
 - **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
-- **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get, Lidarr albums,
+- **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get (or saying which song you already have, or sending a file),
+  fixing songs' details (the songs that look wrong, suggested fixes, undo), Lidarr albums,
   users (add, with their own library or the shared one; set password, new API key, change the library),
   and **Settings**: every setting from the settings reference, changed in place (keys and passwords kept in
   secrets.toml and never shown; a restart uses them).

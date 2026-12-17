@@ -1,0 +1,11 @@
+{
+  "matched": [
+    "object"
+  ],
+  "matched.id": [
+    "string"
+  ],
+  "matched.songId": [
+    "string"
+  ]
+}
