@@ -266,7 +266,7 @@ fn in_page(body: &str) -> Option<Link> {
     })
 }
 
-fn client(st: &AppState, redirects: bool) -> Result<reqwest::Client> {
+pub(crate) fn client(st: &AppState, redirects: bool) -> Result<reqwest::Client> {
     let b = reqwest::Client::builder().timeout(Duration::from_secs(30)).user_agent(crate::wiki::UA);
     let b = if redirects { b } else { b.redirect(reqwest::redirect::Policy::none()) };
     Ok(crate::net::with_proxy(b, crate::net::metadata_proxy(&st.cfg).as_deref()).build()?)
@@ -312,7 +312,7 @@ pub async fn resolve(st: &AppState, text: &str) -> Result<Link> {
 
 /// JSON from an API. None: it isn't there, or may not be seen (400, 401, 403, 404). Waits and asks again when
 /// told to slow down.
-async fn json(c: &reqwest::Client, url: &str, bearer: Option<&str>, what: &str) -> Result<Option<Value>> {
+pub(crate) async fn json(c: &reqwest::Client, url: &str, bearer: Option<&str>, what: &str) -> Result<Option<Value>> {
     for attempt in 0..4 {
         let mut rq = c.get(url);
         if let Some(b) = bearer {
@@ -377,7 +377,7 @@ fn plain(s: &str) -> String {
 }
 
 /// "PT3M2S", "PT1H2M3.5S" → milliseconds.
-fn iso_duration_ms(s: &str) -> i64 {
+pub(crate) fn iso_duration_ms(s: &str) -> i64 {
     static D: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$").unwrap());
     let Some(c) = D.captures(s.trim()) else { return 0 };
     let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<f64>().ok()).unwrap_or(0.0);
@@ -682,7 +682,7 @@ async fn deezer(st: &AppState, l: &Link) -> Result<Read> {
 
 // ───────────── TIDAL ─────────────
 
-async fn tidal_token(st: &AppState, c: &reqwest::Client) -> Result<String> {
+pub(crate) async fn tidal_token(st: &AppState, c: &reqwest::Client) -> Result<String> {
     let (Some(id), Some(secret)) = (&st.cfg.tidal_client_id, &st.cfg.tidal_client_secret) else {
         bail!("{}", Service::Tidal.ready(st).err().unwrap_or("TIDAL isn't set up"));
     };
@@ -701,7 +701,7 @@ async fn tidal_token(st: &AppState, c: &reqwest::Client) -> Result<String> {
     v["access_token"].as_str().map(String::from).context("TIDAL gave no access")
 }
 
-fn query(pairs: &[(&str, &str)]) -> String {
+pub(crate) fn query(pairs: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
 }
 

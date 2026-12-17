@@ -91,7 +91,9 @@ pub fn note(status: &str, manual: bool, tried: bool) -> &'static str {
 /// Look for a song again from the start (any file, any peer). False when it's already here or unknown.
 pub async fn retry(st: &AppState, key: &str) -> bool {
     let r = sqlx::query(
-        "UPDATE request SET status = 'retry', searches = 0, last_search = 0, tried_json = '[]' WHERE key = ? AND local_id IS NULL",
+        "UPDATE request SET status = 'retry', searches = 0, last_search = 0, tried_json = '[]', youtube_tries = 0, youtube_at = 0,
+            tidal_tries = 0, tidal_at = 0
+         WHERE key = ? AND local_id IS NULL",
     )
     .bind(key)
     .execute(&st.db)
@@ -214,7 +216,8 @@ pub async fn pick_file(st: &AppState, key: &str, user: &str, filename: &str, siz
     }
     let same = acquire::same_album(&r, filename);
     let _ = sqlx::query(
-        "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, manual = 1, same_album = ?, skipped_from = NULL
+        "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, manual = 1, same_album = ?, skipped_from = NULL,
+            source = 'soulseek'
          WHERE key = ?",
     )
     .bind(user)
@@ -269,6 +272,7 @@ struct SongRow {
     up_user: Option<String>,
     up_file: Option<String>,
     tried: bool,
+    source: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -313,7 +317,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
         songs = sqlx::query_as(
             "SELECT r.key, r.title, r.artists_json, r.album, r.duration_ms, r.status, r.found, r.searches, r.manual, r.trial,
                     r.keep, r.trial_at, r.trial_user, r.mix, r.folder, r.rel, r.local_id, r.asked_at, r.arrived_at,
-                    r.slsk_user, r.slsk_file, r.up_user, r.up_file, r.tried_json != '[]' AS tried
+                    r.slsk_user, r.slsk_file, r.up_user, r.up_file, r.tried_json != '[]' AS tried, r.source
              FROM request r
              WHERE (?1 IS NULL OR r.trial_user = ?1 OR EXISTS (SELECT 1 FROM request_want w WHERE w.key = r.key AND w.user_id = ?1))
                AND (?2 IS NULL OR r.key = ?2)
@@ -414,6 +418,12 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             "asked": iso(r.asked_at), "searches": r.searches, "found": r.found, "manual": r.manual,
             "upgrading": r.status == "upgrading", "note": note(&r.status, r.manual, r.tried),
             "query": pick_query(&r.title, &artists), "actions": actions,
+            // where its file is from (or is coming from): soulseek · youtube · tidal; "" while it's looked for
+            "source": match (&r.source, &u) {
+                (Some(s), _) if file.is_some() => s.as_str(),
+                (None, Some(_)) => "soulseek", // from before there was more than one place
+                _ => "",
+            },
         });
         if let Some(t) = r.arrived_at {
             v["arrived"] = iso(t).into();
@@ -455,6 +465,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             "manual": false, "upgrading": false, "note": a.error, "query": format!("{} {}", a.artist, a.title).trim(),
             "actions": if a.status != "done" { vec!["retry"] } else { vec![] },
             "from": peer, "file": a.folder.as_deref().map(file_name).unwrap_or_default(), "path": "",
+            "source": if a.slsk_user.is_some() { "soulseek" } else { "" },
         });
         all.push((a.since.max(a.last_search), state, v));
     }
@@ -470,6 +481,8 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
     Ok(json!({
         "total": total, "offset": offset, "counts": counts, "onTrial": on_trial,
         "downloadsPaused": crate::vpn::paused(st), "canPick": can_pick, "request": page,
+        // the places songs come from, in the order they're asked
+        "sources": super::sources::order(&st.cfg).iter().map(|s| s.word()).collect::<Vec<_>>(),
     }))
 }
 

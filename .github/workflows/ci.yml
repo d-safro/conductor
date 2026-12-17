@@ -93,6 +93,22 @@ jobs:
             conductor setup --help | head -1; id conductor; test -d /var/lib/conductor; test -f /usr/lib/systemd/system/conductor.service
             mkdir -p /run/systemd/system; printf "#!/bin/sh\necho \"\$*\" >> /tmp/systemctl.log\n" > /usr/bin/systemctl; chmod +x /usr/bin/systemctl
             pacman -R --noconfirm conductor >/dev/null; test ! -e /usr/bin/conductor; grep -q "daemon-reload$" /tmp/systemctl.log'
+      - name: the Docker image
+        # the published image (deploy/Dockerfile.release) from this build's program, run as some other user, as a
+        # container with PUID:PGID is: Conductor and what it runs are there (ffmpeg; yt-dlp with deno and its
+        # YouTube scripts; tiddl)
+        run: |
+          mkdir -p bin && install -m 755 target/x86_64-unknown-linux-musl/release/conductor bin/conductor-amd64
+          docker build -f deploy/Dockerfile.release -t conductor:ci .
+          docker run --rm --user 1234:1234 -e TIDDL_PATH=/tmp/tiddl --entrypoint sh conductor:ci -euc '
+            conductor setup --help | head -1; ffmpeg -version | head -1; deno --version | head -1
+            yt-dlp --version; tiddl --help | head -4
+            yt-dlp -v 2>&1 | grep -E "JS runtimes|yt_dlp_ejs" || true
+            yt-dlp -v 2>&1 | grep -q "JS runtimes: deno"; yt-dlp -v 2>&1 | grep -q "yt_dlp_ejs"'
+      - uses: docker/setup-qemu-action@v3
+      - name: the image's tools on arm64
+        # the release builds the image for arm64 too: yt-dlp and tiddl install there as well
+        run: docker build --platform linux/arm64 --target tools -f deploy/Dockerfile.release .
   windows-service:
     # The release build installed as a Windows service with install.ps1 (as a user would, no questions asked),
     # checked from outside, restarted, then removed with uninstall.ps1.

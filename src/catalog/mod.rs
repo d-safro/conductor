@@ -9,6 +9,7 @@ pub mod albums;
 pub mod deezer;
 pub mod lidarr;
 pub mod requests;
+pub mod sources;
 pub mod text;
 pub mod trial;
 
@@ -743,7 +744,7 @@ async fn ask_into(
         return Ok(false);
     } else if known.as_deref() == Some("notfound") {
         // asked again later: look once more
-        sqlx::query("UPDATE request SET status = 'retry', searches = 0, last_search = 0 WHERE key = ? AND last_search < ?")
+        sqlx::query("UPDATE request SET status = 'retry', searches = 0, last_search = 0, youtube_tries = 0, tidal_tries = 0 WHERE key = ? AND last_search < ?")
             .bind(key)
             .bind(now() - again_after)
             .execute(&st.db)
@@ -860,7 +861,7 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
                 .await?;
         }
         Some("notfound") => {
-            sqlx::query("UPDATE request SET status = 'retry', searches = 0, last_search = 0 WHERE key = ? AND last_search < ?")
+            sqlx::query("UPDATE request SET status = 'retry', searches = 0, last_search = 0, youtube_tries = 0, tidal_tries = 0 WHERE key = ? AND last_search < ?")
                 .bind(key)
                 .bind(now() - 3600)
                 .execute(&st.db)

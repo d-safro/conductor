@@ -207,7 +207,9 @@ they were; plays, ratings, stars, playlists (with smart rules and pictures), pla
 | A web app (Feishin's web version…) can't connect | Use the server's full address with `http://` or `https://`; Conductor allows web apps on other addresses. |
 | Some formats don't play in an app, or no smaller files | Install ffmpeg (or set `ffmpeg` to its path). |
 | Downloads stay paused | The VPN check fails and the kill switch is on: Podium › Status shows why. `conductor setup vpn` checks it again. |
-| Songs you don't have (⬇) don't show | They need a downloader (slskd or Lidarr); without one they're off unless `catalog = true`. |
+| Songs you don't have (⬇) don't show | They need a place to download from (slskd, Lidarr, `youtube_music` or `tidal_downloads`); without one they're off unless `catalog = true`. |
+| YouTube Music or TIDAL shows a problem in Podium › Status | The line says which: yt-dlp or tiddl isn't installed (they are in the Docker image; elsewhere `pipx install "yt-dlp[default]"` with deno, and `pipx install tiddl`, or set `ytdlp` / `tiddl` to where they are); TIDAL isn't signed in (`conductor tidal login`, in Docker `docker exec -it conductor conductor tidal login`) or has no API key (`tidal_client_id`, `tidal_client_secret`); or the kill switch holds them (set `proxy` to your VPN's proxy, e.g. gluetun's HTTP proxy). |
+| YouTube Music stops giving songs | YouTube changes often and yt-dlp follows: update it (pull the newest Conductor image, or `pipx upgrade yt-dlp`). When YouTube asks to sign in, give yt-dlp cookies with `ytdlp_args`. |
 | Podcasts from your own network won't add | Feeds come only from the internet unless `podcast_local = true`. |
 
 **Logs:** in the terminal it runs in; `journalctl --user -u conductor` (systemd user service); `docker logs conductor`;
