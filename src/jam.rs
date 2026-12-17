@@ -54,6 +54,7 @@ pub fn router(st: Shared) -> Router {
             h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
             r
         }))
+        .layer(crate::api::compression()) // the guest pages and their lists, gzipped like the rest
         .with_state(st)
 }
 

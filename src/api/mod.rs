@@ -147,7 +147,7 @@ fn cors() -> tower_http::cors::CorsLayer {
 /// or songs is about a tenth the size. Only those types, by name: music, pictures and downloads are compressed
 /// already, and the event stream must not wait in a compressor. Small answers aren't worth it. The fastest level:
 /// nearly all of the saving for a fraction of the work, on a small server too.
-fn compression() -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+pub(crate) fn compression() -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
     use tower_http::compression::{CompressionLayer, CompressionLevel, Predicate, predicate::SizeAbove};
     #[derive(Clone, Copy)]
     struct Text;

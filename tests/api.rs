@@ -742,6 +742,11 @@ async fn encore_extensions() {
     let page = s.http.get(format!("{jbase}/jam/{tok}")).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    assert!(page.headers().get("content-encoding").is_none());
+    // gzipped for a browser that asks, like the pages on the main listener
+    let packed = s.http.get(format!("{jbase}/jam/{tok}")).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(packed.headers()["content-encoding"], "gzip");
+    assert!(packed.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
     let st: Value = s.http.get(format!("{jbase}/jam/{tok}/state?g=guest1&n=Bob")).send().await.unwrap().json().await.unwrap();
     assert_eq!(st["guests"], 1);
     assert_eq!(st["host"], "Tester");
