@@ -4,7 +4,7 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
-## 1.12.0 (2026-12-17)
+## 1.13.0 (2026-12-18)
 
 ### Added
 - **Fix a song's details by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year and
