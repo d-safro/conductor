@@ -8,6 +8,11 @@
 //! that the song plays from your own copy, which has arrived by then. When YouTube Music's turn comes in
 //! `download_order`, this file is the one that's kept: nothing is downloaded twice.
 //!
+//! Without YouTube Music (or for a song it doesn't have), a Soulseek download is played while it arrives: slskd
+//! writes it into its incomplete folder (`slskd_incomplete`) from the first byte on, in order, and what's there is
+//! copied into the cache as it comes and sent the same way. That starts when the other person's upload does, which
+//! can be seconds or (in a queue) much longer, so it's a way to hear it sooner, not at once.
+//!
 //! Only the cache is written, never the music folder. The kill switch (`downloads_require_vpn`) holds here as it
 //! does for YouTube Music's downloads: through `proxy` only, and not at all while the VPN check fails.
 
@@ -27,7 +32,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
-use tokio::{io::AsyncReadExt, io::AsyncSeekExt, sync::watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    sync::watch,
+};
 use tracing::{info, warn};
 
 use super::{
@@ -48,8 +56,18 @@ const MAX_KEPT: usize = 200;
 /// At most this many songs are being fetched at once.
 const AT_ONCE: usize = 4;
 const NOT_THERE: &str = "YouTube Music doesn't have it";
+/// A Soulseek download is waited for this long to begin (as long as one counts as begun a moment ago).
+const LIVE_START_SECS: u64 = 600;
+/// Nobody has asked for the song this long after its stream did: it isn't being downloaded.
+const LIVE_ASKED_SECS: u64 = 15;
+/// A Soulseek download is heard once this much of it is here.
+const LIVE_FIRST: u64 = 96 << 10;
+/// An app that was sent silence is told "failed" for this long at least (Encore asks every 4 seconds).
+const LATE_SAID_SECS: i64 = 9;
+/// Files that play from their beginning while the rest is still missing (an .m4a's index can be at its end).
+const LIVE_KINDS: &[&str] = &["flac", "mp3", "ogg", "opus", "wav", "aac"];
 
-/// A song as it's played: the file yt-dlp writes, and what it is.
+/// A song as it's played: the file in the cache (yt-dlp writes it, or it's copied from slskd's), and what it is.
 #[derive(Debug)]
 pub struct Media {
     pub file: PathBuf,
@@ -57,7 +75,7 @@ pub struct Media {
     pub mime: &'static str,
     /// the whole file's size, when YouTube said it before the first byte
     pub total: Option<u64>,
-    /// the video's id
+    /// the video's id (empty: it's a Soulseek download, copied as it arrives)
     pub video: String,
     pub album: Option<String>,
     pub year: Option<u32>,
@@ -82,11 +100,18 @@ pub struct Session {
     state: watch::Sender<State>,
     began: i64,
     used: AtomicI64,
+    /// when an app that holds was sent silence because there was nothing of it to hear yet (0: never)
+    late: AtomicI64,
 }
 
 impl Session {
     pub fn state(&self) -> State {
         self.state.borrow().clone()
+    }
+    /// Its stream was answered with silence: `lookupSongs` says "failed" until there's something to hear (and for
+    /// `LATE_SAID_SECS` at least, so the app that holds that silence hears of it before it hears "playing").
+    pub fn too_late(&self) {
+        self.late.store(now(), Ordering::Relaxed);
     }
     fn touch(&self) {
         self.used.store(now(), Ordering::Relaxed);
@@ -115,7 +140,7 @@ fn root(cfg: &Config) -> PathBuf {
     cfg.cache_dir().join("instant")
 }
 
-/// Why songs can't be played at once right now. None: they can.
+/// Why songs can't be played at once from YouTube Music right now. None: they can.
 pub fn problem(st: &AppState) -> Option<&'static str> {
     if !st.cfg.instant_play {
         return Some("instant_play is off");
@@ -126,17 +151,52 @@ pub fn problem(st: &AppState) -> Option<&'static str> {
     sources::held(st)
 }
 
+/// A Soulseek download can be heard while it arrives: slskd is set up, and its incomplete folder can be read.
+pub fn soulseek(st: &AppState) -> bool {
+    st.cfg.instant_play && st.cfg.slskd_incomplete.is_some() && super::requests::slskd(st).is_some()
+}
+
+/// Songs you don't have are heard before their download is over: at once from YouTube Music, or from Soulseek as
+/// the download arrives.
 pub fn available(st: &AppState) -> bool {
-    problem(st).is_none()
+    problem(st).is_none() || soulseek(st)
+}
+
+/// Is it worth looking for this song to play now: YouTube Music is asked for any song; a Soulseek download is only
+/// there to hear when the song was asked for (`asked`: the app says it does, or it already has).
+pub async fn worth(st: &AppState, key: &str, asked: bool) -> bool {
+    if problem(st).is_none() {
+        return true;
+    }
+    soulseek(st)
+        && (asked
+            // (asked for in the last minutes, or its download began then: not one that has waited for days)
+            || sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM request WHERE key = ?1 AND local_id IS NULL
+                 AND ((status = 'queued' AND since > ?2 - 600) OR (status = 'retry' AND asked_at > ?2 - 120))",
+            )
+            .bind(key)
+            .bind(now())
+            .fetch_one(&st.db)
+            .await
+            .is_ok_and(|n| n > 0))
 }
 
 /// How playing this song at once is going, as `lookupSongs` says it: finding · playing · failed. None: nobody asked.
 pub fn word(st: &AppState, key: &str) -> Option<&'static str> {
     let s = st.instant.sessions.lock().unwrap().get(key).cloned()?;
     Some(match s.state() {
-        State::Finding => "finding",
-        State::Playing(_) | State::Done(..) => "playing",
         State::Failed(_) => "failed",
+        state => {
+            let late = s.late.load(Ordering::Relaxed);
+            let said = if st.cfg.slskd_fast_test { 1 } else { LATE_SAID_SECS };
+            match state {
+                _ if late > 0 && now() - late < said => "failed",
+                State::Finding if late > 0 => "failed",
+                State::Finding => "finding",
+                _ => "playing",
+            }
+        }
     })
 }
 
@@ -161,6 +221,7 @@ pub fn open(st: &Arc<AppState>, key: &str) -> Arc<Session> {
         state: watch::Sender::new(State::Finding),
         began: now(),
         used: AtomicI64::new(now()),
+        late: AtomicI64::new(0),
     });
     if let Some(old) = all.insert(key.to_string(), s.clone()) {
         forget(vec![old.work.clone()]);
@@ -181,7 +242,6 @@ fn forget(folders: Vec<PathBuf>) {
 }
 
 async fn run(st: Arc<AppState>, s: Arc<Session>) {
-    let _slot = st.instant.slots.clone().acquire_owned().await;
     let t0 = std::time::Instant::now();
     match fetch(&st, &s, t0).await {
         Ok(()) => {}
@@ -256,9 +316,23 @@ async fn size(file: &Path) -> u64 {
 }
 
 async fn fetch(st: &AppState, s: &Session, t0: std::time::Instant) -> Result<()> {
-    if let Some(why) = problem(st) {
-        bail!(why);
+    match problem(st) {
+        None => {
+            let slot = st.instant.slots.clone().acquire_owned().await;
+            match from_youtube(st, s, t0).await {
+                // nothing of it was heard: its Soulseek download can still be
+                Err(e) if soulseek(st) && s.media().is_none() => info!(key = %s.key, "{e:#}: its Soulseek download is played as it arrives"),
+                other => return other,
+            }
+            drop(slot);
+        }
+        Some(why) if !soulseek(st) => bail!(why),
+        Some(_) => {}
     }
+    from_soulseek(st, s, t0).await
+}
+
+async fn from_youtube(st: &AppState, s: &Session, t0: std::time::Instant) -> Result<()> {
     let r = song(st, &s.key).await?.ok_or_else(|| anyhow!("Deezer doesn't know the song"))?;
     tokio::fs::create_dir_all(&s.work).await?;
     let Some(mut got) = youtube::start(st, &r, &s.work).await? else { bail!(NOT_THERE) };
@@ -306,6 +380,139 @@ async fn fetch(st: &AppState, s: &Session, t0: std::time::Instant) -> Result<()>
         bail!("YouTube Music's download failed: {}", sources::Ran { ok: false, out: String::new(), err: said }.problem());
     }
     s.state.send_replace(State::Done(media, len));
+    Ok(())
+}
+
+// ───────────── a Soulseek download, as it arrives ─────────────
+
+/// A name as slskd may have made it safe for the filesystem: compared without what isn't a letter or a digit.
+fn plain(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// A download's file in slskd's incomplete folder. slskd puts it at `<the person>/<their folders>/<the file>`
+/// (older versions: `<the last folder>/<the file>`), with names made safe for the filesystem: it's found by its
+/// name, under that person's folder when several have one of that name.
+pub fn part_file(incomplete: &Path, user: &str, remote: &str) -> Option<PathBuf> {
+    let name = plain(remote.rsplit(['\\', '/']).next()?);
+    let user = plain(user);
+    let mut found: Vec<PathBuf> = walkdir::WalkDir::new(incomplete)
+        .max_depth(16)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && plain(&e.file_name().to_string_lossy()) == name)
+        .map(|e| e.into_path())
+        .collect();
+    let theirs = |p: &PathBuf| {
+        p.strip_prefix(incomplete).ok().and_then(|p| p.components().next()).is_some_and(|c| plain(&c.as_os_str().to_string_lossy()) == user)
+    };
+    match found.iter().position(theirs) {
+        Some(i) => Some(found.swap_remove(i)),
+        None if found.len() == 1 => found.pop(),
+        None => None,
+    }
+}
+
+/// The song's Soulseek download, when one is under way: (the person, their file).
+async fn transfer(st: &AppState, key: &str) -> Result<Option<(String, String)>> {
+    let Some(r) = sqlx::query_as::<_, Req>("SELECT * FROM request WHERE key = ?").bind(key).fetch_optional(&st.db).await? else {
+        return Ok(None);
+    };
+    if sqlx::query_scalar::<_, Option<String>>("SELECT local_id FROM request WHERE key = ?").bind(key).fetch_one(&st.db).await?.is_some() {
+        bail!("your copy is here");
+    }
+    Ok(match (r.status.as_str(), r.slsk_user, r.slsk_file) {
+        ("queued", Some(user), Some(file)) => Some((user, file)),
+        ("queued" | "retry", ..) => None,
+        _ => bail!("it isn't being downloaded from Soulseek"),
+    })
+}
+
+/// How big slskd says the whole file is.
+async fn whole(sl: &super::acquire::Slskd, user: &str, file: &str) -> Option<u64> {
+    let all = sl.get("/transfers/downloads").await.ok()?;
+    all.as_array()?
+        .iter()
+        .filter(|u| u["username"] == user)
+        .flat_map(|u| u["directories"].as_array().into_iter().flatten())
+        .flat_map(|d| d["files"].as_array().into_iter().flatten())
+        .find(|f| f["filename"] == file)
+        .and_then(|f| f["size"].as_u64())
+        .filter(|n| *n > 0)
+}
+
+async fn from_soulseek(st: &AppState, s: &Session, t0: std::time::Instant) -> Result<()> {
+    let (Some(dir), Some(sl)) = (st.cfg.slskd_incomplete.clone(), super::requests::slskd(st)) else { bail!("slskd_incomplete isn't set") };
+    // its download begins: someone with it was found, and their first part of it is in slskd's folder
+    let mut total = None;
+    let (user, file, part, total) = loop {
+        match transfer(st, &s.key).await? {
+            Some((user, file)) => {
+                let ext = file.rsplit('.').next().unwrap_or("").to_lowercase();
+                if !LIVE_KINDS.contains(&ext.as_str()) {
+                    bail!("a .{ext} file can't be heard before all of it is here");
+                }
+                let (d, u, f) = (dir.clone(), user.clone(), file.clone());
+                if let Some(part) = tokio::task::spawn_blocking(move || part_file(&d, &u, &f)).await? {
+                    if total.is_none() {
+                        total = whole(&sl, &user, &file).await;
+                    }
+                    if let Some(total) = total
+                        && size(&part).await >= LIVE_FIRST.min(total)
+                    {
+                        break (user, file, part, total);
+                    }
+                }
+            }
+            None if t0.elapsed() > Duration::from_secs(LIVE_ASKED_SECS)
+                && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM request WHERE key = ?").bind(&s.key).fetch_one(&st.db).await? == 0 =>
+            {
+                bail!("nobody asked for it, so it isn't being downloaded");
+            }
+            None => total = None, // (another person's file next time)
+        }
+        if t0.elapsed() > Duration::from_secs(LIVE_START_SECS) {
+            bail!("its Soulseek download hasn't begun in {} minutes", LIVE_START_SECS / 60);
+        }
+        tokio::time::sleep(Duration::from_millis(if st.cfg.slskd_fast_test { 20 } else { 300 })).await;
+    };
+    // copied as it arrives: slskd moves its file away the moment it's whole, and the copy here is what every
+    // listener is sent, the same bytes whenever they ask
+    let ext = file.rsplit('.').next().unwrap_or("").to_lowercase();
+    tokio::fs::create_dir_all(&s.work).await?;
+    let media = Arc::new(Media { file: s.work.join(format!("song.{ext}")), mime: mime(&ext), ext, total: Some(total), video: String::new(), album: None, year: None });
+    let mut src = tokio::fs::File::open(&part).await?;
+    let mut dst = tokio::fs::File::create(&media.file).await?;
+    let (mut copied, mut grew, mut looked) = (0u64, std::time::Instant::now(), std::time::Instant::now());
+    let mut buf = vec![0u8; 256 << 10];
+    while copied < total {
+        let n = src.read(&mut buf).await?;
+        if n == 0 {
+            // nothing new: still coming, unless that download was given up (the next person's is another file)
+            if looked.elapsed() > Duration::from_secs(2) {
+                looked = std::time::Instant::now();
+                let now_from = transfer(st, &s.key).await.unwrap_or(None);
+                // (one that's whole has left slskd's folder by now: what's unread of it is still in the open file)
+                if now_from != Some((user.clone(), file.clone())) && src.metadata().await.map(|m| m.len()).unwrap_or(0) <= copied {
+                    bail!("its Soulseek download broke off");
+                }
+            }
+            if grew.elapsed() > Duration::from_secs(120) {
+                bail!("its Soulseek download stood still");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        dst.write_all(&buf[..n]).await?;
+        dst.flush().await?;
+        if copied == 0 {
+            s.state.send_replace(State::Playing(media.clone()));
+            info!(key = %s.key, from = %user, after_ms = t0.elapsed().as_millis() as u64, "playing its Soulseek download as it arrives");
+        }
+        copied += n as u64;
+        grew = std::time::Instant::now();
+    }
+    s.state.send_replace(State::Done(media, copied));
     Ok(())
 }
 
@@ -489,6 +696,9 @@ pub async fn keep(st: &AppState, r: &Req, work: &Path) -> Option<(String, Option
         _ => return None,
     };
     let State::Done(m, _) = state else { return None };
+    if m.video.is_empty() {
+        return None; // (a Soulseek download that was heard as it arrived: not YouTube Music's file)
+    }
     match keep_file(st, r, &m, work).await {
         Ok(()) => Some((m.video.clone(), m.album.clone())),
         Err(e) => {

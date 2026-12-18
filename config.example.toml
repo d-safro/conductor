@@ -35,6 +35,8 @@ catalog_skip_clients = ["symfonium", "audiomuse"]   # AudioMuse analyses files: 
 # slskd_url = "http://127.0.0.1:5030"
 # slskd_api_key = "…"                       # or CONDUCTOR_SLSKD_API_KEY
 # slskd_downloads = "/srv/soulseek/complete"
+# slskd_incomplete = "/srv/soulseek/incomplete"   # slskd's incomplete folder (reading is enough): with it, a song you
+#                                                 # don't have is heard while its Soulseek download arrives
 # More places to get the songs from, each asked in its turn (the ones that are set up; any works without the others):
 # YouTube Music through yt-dlp (lossy, quick), and TIDAL with your own account through tiddl (FLAC). Both programs are
 # in the Docker image; elsewhere install them. Sign tiddl in to TIDAL once with `conductor tidal login`.

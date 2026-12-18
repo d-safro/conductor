@@ -203,7 +203,12 @@ The detailed list. The [README](../README.md) has the short version.
   that was played is the one kept (not fetched twice), and when TIDAL or Soulseek bring the song, what was played is
   thrown away. It's only in the cache (`cache/instant`, two hours at most). Apps that hold (`hold=true`) add
   `instant=true`; `lookupSongs` says `instant` (the server plays songs at once) and each song's `instant`
-  (finding, playing, failed). Podium › Status says whether it's on, and why not.
+  (finding, playing, failed). Podium › Status says whether it's on, and why not. **A Soulseek download is heard
+  while it arrives** when `slskd_incomplete` is set (slskd's incomplete folder as Conductor sees it), where YouTube
+  Music is off or doesn't have the song: slskd writes a download in order from its first byte, and what's there is
+  copied into the cache as it comes and sent the same way, so the song (the file itself: FLAC, MP3) starts when the
+  other person's upload does. One waiting in a queue is silence for an app that holds, which is told `failed`, then
+  `playing` once the download has begun. An .m4a waits until it's whole.
 - **Stagehand**: better copies (`upgrades`, on): when there's nothing else to download, a song it filed from another album than
   the one asked for is looked for once on that album, and a lossy one as FLAC. The new file is checked (it reads, the
   right length) before it replaces the old one; the song keeps its id, hearts, plays and playlists. Only songs in

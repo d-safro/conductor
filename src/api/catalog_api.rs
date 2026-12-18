@@ -341,6 +341,10 @@ async fn cover(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
 /// (An app that gives up sooner asks again, and joins the same download.)
 const INSTANT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
+fn instant_wait(c: &Ctx) -> std::time::Duration {
+    if c.st.cfg.slskd_fast_test { std::time::Duration::from_secs(2) } else { INSTANT_WAIT }
+}
+
 /// Your copy once it's here. Until then the whole song at once, from YouTube Music, while it's downloaded
 /// (`instant_play`); and where that can't be, Deezer's 30-second preview, or silence for an app that waits itself.
 async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
@@ -353,7 +357,7 @@ async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
     // of the song an app asks for (after a seek, or a dropped connection) is the rest of that file, not of another
     if at_once
         && let Some(s) = instant::playing(&c.st, id)
-        && let Some(r) = instant::reply(&s, &c.headers, INSTANT_WAIT).await
+        && let Some(r) = instant::reply(&s, &c.headers, instant_wait(c)).await
     {
         return Ok(Reply::Raw(r));
     }
@@ -362,15 +366,20 @@ async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
     if let Some(l) = local {
         return own_copy(c, l).await;
     }
-    if at_once && instant::available(&c.st) {
-        if let Some(r) = instant::reply(&instant::open(&c.st, id), &c.headers, INSTANT_WAIT).await {
+    // (an app that holds asks for the song as it plays it: its Soulseek download is on its way)
+    if at_once && instant::worth(&c.st, id, hold).await {
+        let s = instant::open(&c.st, id);
+        if let Some(r) = instant::reply(&s, &c.headers, instant_wait(c)).await {
             return Ok(Reply::Raw(r));
         }
-        // YouTube Music didn't give it; your own copy may have arrived while it was asked
+        // nothing of it to hear yet; your own copy may have arrived meanwhile
         let local: Option<String> =
             sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?").bind(id).fetch_optional(&c.st.db).await?.flatten();
         if let Some(l) = local {
             return own_copy(c, l).await;
+        }
+        if hold {
+            s.too_late(); // the app is told (lookupSongs), so it waits and doesn't play the silence out
         }
     }
     if hold {

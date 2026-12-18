@@ -55,10 +55,11 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `slskd_url` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_api_key` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). |
+| `slskd_incomplete` | (not set) | slskd's incomplete-downloads folder, as Conductor sees it. With it, a Soulseek download is heard while it arrives (`instant_play`): reading it is enough. |
 | `youtube_music` | false | YouTube Music as a place to get songs asked for, through yt-dlp (which must be installed, with ffmpeg). Lossy (Opus or AAC), and quick. Fetched over Conductor's own connection, or through `proxy` when one is set. |
 | `ytdlp` | (not set) | yt-dlp, for YouTube Music; found on PATH when not set. |
 | `ytdlp_args` | [] | More arguments for every yt-dlp run, e.g. ["--cookies", "/data/youtube-cookies.txt"] when YouTube asks to sign in. |
-| `instant_play` | true | Hear a song you don't have at once: it plays from YouTube Music (through yt-dlp, so `youtube_music` must be on) while the copy to keep is still being downloaded from wherever `download_order` says. What was played is kept only in the cache, for an hour or two; with this off, such a song waits until its download has arrived. |
+| `instant_play` | true | Hear a song you don't have at once: it plays from YouTube Music (through yt-dlp, so `youtube_music` must be on) while the copy to keep is still being downloaded from wherever `download_order` says. Without YouTube Music (or for a song it doesn't have), a Soulseek download is heard while it arrives, when `slskd_incomplete` is set. What was played is kept only in the cache, for an hour or two; with this off, such a song waits until its download has arrived. |
 | `tidal_downloads` | false | TIDAL as a place to get songs asked for, with your own TIDAL account, through tiddl (which must be installed, and signed in: `conductor tidal login`). Finding a song there needs TIDAL's API key (`tidal_client_id`, `tidal_client_secret`). Fetched over Conductor's own connection, or through `proxy` (an HTTP one) when set. |
 | `tiddl` | (not set) | tiddl, for TIDAL; found on PATH when not set. |
 | `tidal_quality` | "high" | What TIDAL gives: "low" (AAC 96 kbit/s), "normal" (AAC 320 kbit/s), "high" (FLAC, CD quality) or "max" (FLAC, up to 24-bit 192 kHz). |

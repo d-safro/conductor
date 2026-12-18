@@ -22,6 +22,12 @@ What changed in each release, newest first. The full notes for each are on the
     `instant=true` to get it (apps that only send `hold=true` get silence as before). `lookupSongs` says whether
     the server plays songs at once (`instant`) and how each one is going (`instant`: finding, playing, failed).
   - Podium › Status says whether songs you don't have play at once, and why not.
+- **A Soulseek download is heard while it arrives.** With `slskd_incomplete` set (slskd's incomplete folder, as
+  Conductor sees it; reading is enough), a song you don't have plays from what has arrived of it as soon as the
+  other person's upload begins: the file itself, FLAC or MP3, from its beginning, while the rest follows. It's used
+  where YouTube Music is off, or doesn't have the song. A song still waiting in someone's queue is waited for as
+  before, and starts the moment its download does (Encore is told: `instant` goes from `failed` to `playing`). An
+  .m4a can't be played before it's whole, and waits.
 
 ### Changed
 - **Soulseek downloads are there sooner.** A search's results are used the moment it ends (the 12-second gap
@@ -30,7 +36,8 @@ What changed in each release, newest first. The full notes for each are on the
   was noticed 15 seconds late on average).
 
 ### Unchanged
-- Nothing plays from YouTube Music unless `youtube_music` is on. No change to the database.
+- Nothing plays from YouTube Music unless `youtube_music` is on, and nothing is read from slskd's incomplete folder
+  unless `slskd_incomplete` is set. No change to the database.
 
 ## 1.12.0 (2026-12-17)
 

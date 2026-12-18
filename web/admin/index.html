@@ -197,6 +197,7 @@ async function loadStatus() {
     `<span class="pill ${x.ready ? 'ok' : 'bad'}" title="${esc(x.detail || '')}">${esc(x.name)}</span>${x.ready ? '' : ` <span class="muted">(${esc(x.problem)})</span>`}`).join(', then ') + '</p>' : '';
   if (s.instant) $('sourcesLine').innerHTML += s.instant.on
     ? '<p>Songs you don\'t have <span class="pill ok">play at once</span> from YouTube Music while they\'re downloaded.</p>'
+    : s.instant.soulseek ? '<p>Songs you don\'t have <span class="pill ok">play as they arrive</span> from Soulseek, as soon as their download begins.</p>'
     : `<p>Songs you don't have wait for their download before they play <span class="muted">(${esc(s.instant.problem)})</span>.</p>`;
   $('services').innerHTML = Object.entries(s.services).map(([k, v]) => `<span class="pill ${v ? 'ok' : ''}">${esc(k)}: ${v ? 'on' : 'off'}</span>`).join(' ');
 }

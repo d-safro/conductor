@@ -2973,6 +2973,163 @@ async fn music_lookup_requests_come_over() {
     assert_eq!((again.requests, again.requests_already_there), (0, 4));
 }
 
+/// Without YouTube Music, a song you don't have is heard from its Soulseek download while that arrives: slskd's
+/// incomplete file, from its first part on. One still waiting in someone's queue is silence for an app that holds,
+/// which is told so, and told again when there's something to hear.
+#[tokio::test]
+async fn a_soulseek_download_is_heard_while_it_arrives() {
+    use conductor::catalog::instant;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (downloads, incomplete) = (tmp.path().join("complete"), tmp.path().join("incomplete"));
+    tone(&tmp.path().join("pk.flac"), "Psycho Killer", "Talking Heads", "Talking Heads: 77", 4, 240);
+    let flac = std::fs::read(tmp.path().join("pk.flac")).unwrap();
+    let first = 150_000;
+    assert!(flac.len() > 2 * first, "the test's song is too small to arrive in two parts: {}", flac.len());
+    let pk = r"Music\Talking Heads\Talking Heads 77\04 Psycho Killer.flac";
+    let uh = r"Music\Talking Heads\Talking Heads 77\05 Uh-Oh, Love Comes to Town.flac";
+    // where slskd keeps a download while it arrives: <the person>/<their folders>/<the file>
+    let part = |remote: &str| incomplete.join("peer").join(remote.replace('\\', "/"));
+    let (pk_part, uh_part) = (part(pk), part(uh));
+    // Psycho Killer: 0 not asked for · 1 arriving · 2 whole, moved to the finished folder
+    let stage = Arc::new(AtomicU8::new(0));
+    let (stage2, part2, flac2) = (stage.clone(), pk_part.clone(), flac.clone());
+    let (base, _) = stand_in(move |path, _q, body| {
+        let asked = String::from_utf8_lossy(body).to_string();
+        Some(match path {
+            "/api/v0/application" => json!({ "server": { "isLoggedIn": true } }),
+            "/api/v0/searches" => json!({}),
+            p if p.ends_with("/responses") => json!([{ "username": "peer", "hasFreeUploadSlot": true, "uploadSpeed": 1_000_000, "files": [
+                { "filename": pk, "size": flac2.len(), "bitRate": 0, "length": 3, "extension": "flac" },
+                { "filename": uh, "size": flac2.len(), "bitRate": 0, "length": 3, "extension": "flac" }] }]),
+            p if p.starts_with("/api/v0/searches/") => json!({ "isComplete": true }),
+            // the peer sends Psycho Killer's first part at once; the other song waits in their queue
+            "/api/v0/transfers/downloads/peer" if asked.contains("Psycho") => {
+                std::fs::create_dir_all(part2.parent().unwrap()).unwrap();
+                std::fs::write(&part2, &flac2[..first]).unwrap();
+                stage2.store(1, SeqCst);
+                json!({})
+            }
+            "/api/v0/transfers/downloads" => {
+                let mut files = vec![json!({ "id": "t2", "filename": uh, "size": flac2.len(), "state": "Queued, Remotely" })];
+                match stage2.load(SeqCst) {
+                    0 => {}
+                    1 => files.push(json!({ "id": "t1", "filename": pk, "size": flac2.len(), "state": "InProgress" })),
+                    _ => files.push(json!({ "id": "t1", "filename": pk, "size": flac2.len(), "state": "Completed, Succeeded" })),
+                }
+                json!([{ "username": "peer", "directories": [{ "files": files }] }])
+            }
+            _ => json!({}),
+        })
+    })
+    .await;
+    let (dz, _) = fake_services(tmp.path().join("unused"), vec![]).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.slskd_url = Some(base.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_downloads = Some(downloads.clone());
+        c.slskd_incomplete = Some(incomplete.clone());
+        c.slskd_fast_test = true;
+    })
+    .await;
+    tokio::spawn(conductor::catalog::acquire::worker(s.st.clone()));
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+
+    // a song nobody asked for, in an app that doesn't hold: its preview at once, as ever (nothing is waited for)
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(r.bytes().await.unwrap()[..], [0xffu8, 0xfb, 0x90, 0x00, 1, 2, 3]);
+
+    // Encore plays it: it asks for the song, and for its stream at the same moment
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900"), ("fetch", "true")]).await;
+    assert_eq!(r["lookupSongs"]["instant"], true, "{r}");
+    let mut playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert_eq!(playing.status(), 200);
+    let h = playing.headers();
+    assert_eq!(
+        (h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()),
+        ("audio/flac", flac.len().to_string().as_str(), "bytes")
+    );
+    // what has arrived is heard; the rest isn't here yet
+    let mut heard = vec![];
+    while heard.len() < first {
+        heard.extend_from_slice(&playing.chunk().await.unwrap().unwrap());
+    }
+    assert!(heard[..] == flac[..first], "{} bytes", heard.len());
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)), "its download isn't over");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "playing", "{r}");
+
+    // the rest arrives, and slskd moves the whole file to its finished folder: the listener gets all of it
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&pk_part).unwrap().write_all(&flac[first..]).unwrap();
+    }
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == flac, "{} of {} bytes", heard.len(), flac.len());
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "all of it to be here").await;
+    std::fs::create_dir_all(downloads.join("Talking Heads 77")).unwrap();
+    std::fs::rename(&pk_part, downloads.join("Talking Heads 77/04 Psycho Killer.flac")).unwrap();
+    stage.store(2, SeqCst);
+    // it's filed as any download is, and is yours
+    wait_for(
+        async || sqlx::query_scalar::<_, Option<String>>("SELECT local_id FROM request WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap().is_some(),
+        "the download to be filed and scanned",
+    )
+    .await;
+    let filed = s.music.join("Trial/Talking Heads/Talking Heads - Psycho Killer.flac");
+    assert!(filed.is_file() || s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.flac").is_file());
+    // the play that began from the download goes on from those bytes (a seek, a dropped connection), not from the
+    // file in the library, which was tagged anew
+    let rest = s.http.get(s.url("stream", &held)).header("Range", format!("bytes={first}-")).send().await.unwrap();
+    assert_eq!(rest.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert!(rest.bytes().await.unwrap()[..] == flac[first..]);
+
+    // a song whose download waits in the other person's queue: silence for now, and Encore is told so (it waits)
+    s.ok("lookupSongs", &[("id", "dz-t-901"), ("fetch", "true")]).await;
+    let waiting = [("id", "dz-t-901"), ("hold", "true"), ("instant", "true")];
+    let r = s.http.get(s.url("stream", &waiting)).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg");
+    assert_eq!(r.bytes().await.unwrap().len(), 417 * (10 * 44_100 / 1152));
+    let r = s.ok("lookupSongs", &[("id", "dz-t-901")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "failed", "{r}");
+    // their upload begins: it's said, and the stream is the song
+    std::fs::create_dir_all(uh_part.parent().unwrap()).unwrap();
+    std::fs::write(&uh_part, &flac).unwrap();
+    wait_for(async || s.ok("lookupSongs", &[("id", "dz-t-901")]).await["lookupSongs"]["song"][0]["instant"] == "playing", "its download to begin").await;
+    let r = s.http.get(s.url("stream", &waiting)).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/flac");
+    assert!(r.bytes().await.unwrap()[..] == flac[..]);
+}
+
+#[test]
+fn slskds_incomplete_file_is_found() {
+    use conductor::catalog::instant::part_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |rel: &str| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        p
+    };
+    // slskd now: under the person's name, their folders below, names made safe
+    let theirs = put("some_one/@@abc/Music/AC_DC/Back in Black/01 Hells Bells.flac");
+    let other = put("another/Stuff/01 Hells Bells.flac");
+    put("another/Stuff/02 Shoot to Thrill.flac");
+    assert_eq!(part_file(tmp.path(), "some one", r"@@abc\Music\AC/DC\Back in Black\01 Hells Bells.flac"), Some(theirs));
+    assert_eq!(part_file(tmp.path(), "another", r"Stuff\01 Hells Bells.flac"), Some(other));
+    // an older slskd: under the last folder only. Found when it's the only one of that name
+    assert!(part_file(tmp.path(), "third", r"Stuff\02 Shoot to Thrill.flac").is_some());
+    assert_eq!(part_file(tmp.path(), "third", r"Stuff\01 Hells Bells.flac"), None, "two of that name, neither theirs");
+    assert_eq!(part_file(tmp.path(), "third", r"Stuff\09 Not There.flac"), None);
+}
+
 #[tokio::test]
 async fn pick_a_file_by_hand() {
     if !have_ffmpeg() {
