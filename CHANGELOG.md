@@ -27,7 +27,7 @@ What changed in each release, newest first. The full notes for each are on the
 
 ### Unchanged
 - Nothing is retagged by itself: a file changes only when an admin says so, one song (or one album) at a time. The
-  upgrade only adds two tables to the database (migration 34).
+  upgrade only adds two tables to the database (migration 35).
 
 ## 1.11.0 (2026-12-16)
 
