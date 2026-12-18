@@ -710,6 +710,14 @@ pub struct Search {
     lyric_words: RwLock<Option<(u64, i64, Arc<Vocab>)>>,
 }
 
+impl Search {
+    /// The library changed without a scan (a song's details were fixed by hand): the names are compared with it
+    /// again at the next search.
+    pub fn stale(&self) {
+        self.checked.store(0, Ordering::Relaxed);
+    }
+}
+
 /// How long the names are trusted without looking whether the library changed (a scan's end is seen at once).
 const TRUST: i64 = 20;
 /// The lyrics' words are read again at most this often (the background lookups change them all the time).

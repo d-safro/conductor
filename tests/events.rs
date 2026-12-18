@@ -728,3 +728,23 @@ async fn a_library_that_changes_tells_its_accounts_devices() {
     let (_, before) = mine.until("playlist").await;
     assert!(!before.iter().any(|f| f.event == "library"), "{before:?}");
 }
+
+#[tokio::test]
+async fn a_song_whose_details_were_fixed_tells_every_app() {
+    if !ffmpeg_or_skip() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.song().await;
+    let mut theirs = s.open(OTHER, &[]).await;
+    let r = s.ok("setSongTags", &[("id", &one), ("title", "A better name")]).await["songTags"].clone();
+    assert_eq!(r["tags"]["title"], "A better name", "{r}");
+    // every app hears which songs to read again: the id is the one it has
+    let (e, _) = theirs.until("songsChanged").await;
+    assert_eq!(e.data["ids"], json!([one]));
+    assert_eq!(s.ok_as(OTHER, "getSong", &[("id", &one)]).await["song"]["title"], "A better name");
+    // and when the change is taken back
+    s.ok("undoSongTags", &[("id", &one)]).await;
+    let (e, _) = theirs.until("songsChanged").await;
+    assert_eq!(e.data["ids"], json!([one]));
+}

@@ -4,6 +4,31 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.13.0 (2026-12-18)
+
+### Added
+- **Fix a song's details by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year and
+  genre, for one song or with the album's details on all its songs. The change is written into the file's own tags,
+  so every app sees it; on a read-only server it's kept on the server instead. The song keeps its id, hearts, plays
+  and playlists, and **undo** brings back what the file said before.
+- **Suggested fixes**, the likeliest first: what was asked for when the song was downloaded, Deezer, MusicBrainz,
+  Conductor's own rules ("Artist - Title" as the title, a track number in it, "(Official Video)", garbled letters),
+  how the rest of your library spells it, and the file's name and folders. Or look it up by your own words.
+  `tags_online = false` turns the lookups off.
+- **The songs whose details look wrong**, listed with the fix the rules would make, to apply in one go or to leave
+  as they are.
+- **A song that wasn't found, settled by hand** (`encore.requests` version 2): "I already have it" (`matchRequest`)
+  says which song in your library is the one you asked for; it's hearted and added to the playlists it was meant
+  for, and nothing is downloaded. An admin can also send a file of their own (`uploadRequestFile`). Neither needs
+  slskd. Searching Soulseek your own way and picking a file is as it was.
+- Podium: a "Fix details" tab, and "I already have it" and "Send this file" under "Pick by hand".
+- For apps: `getSongTags`, `getTagSuggestions`, `setSongTags`, `undoSongTags`, `getTagProblems`,
+  `ignoreTagProblems`; `canMatch` and the `upload` action on requests; the `songsChanged` event.
+
+### Unchanged
+- Nothing is retagged by itself: a file changes only when an admin says so, one song (or one album) at a time. The
+  upgrade only adds two tables to the database (migration 35).
+
 ## 1.12.0 (2026-12-17)
 
 ### Added

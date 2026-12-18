@@ -65,6 +65,15 @@
   "scan.state": [
     "string"
   ],
+  "songsChanged": [
+    "object"
+  ],
+  "songsChanged.ids": [
+    "array"
+  ],
+  "songsChanged.ids[]": [
+    "string"
+  ],
   "songsRemoved": [
     "object"
   ],

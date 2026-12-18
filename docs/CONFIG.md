@@ -102,6 +102,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `covers_fetch` | true | Save a cover.jpg (from iTunes, then Deezer) into album folders that have no picture. Environment: `CONDUCTOR_COVERS`. |
 | `itunes_url` | "https://itunes.apple.com" | Save a cover.jpg (from iTunes, then Deezer) into album folders that have no picture. |
 | `info_online` | true | Artist biographies and album notes (MusicBrainz → Wikidata → Wikipedia, pictures from the Cover Art Archive): looked up when an app first asks, then kept. `info_lang` is Wikipedia's language code. |
+| `tags_online` | true | Suggested fixes for a song's details, looked up at Deezer and MusicBrainz when you ask for them (Fix details). Off: only what Conductor can tell by itself (the file's name, the rest of your library). Environment: `CONDUCTOR_TAGS_ONLINE`. |
 | `info_lang` | "en" | Wikipedia's language code for artist biographies and album notes ("en", "ru", "de"…). |
 | `wikidata_url` | "https://www.wikidata.org" | Wikidata's address, for artist biographies and album notes (only changed for a stand-in). |
 | `wikipedia_url` | "https://{lang}.wikipedia.org" | Wikipedia's address for biographies and notes; "{lang}" is replaced with `info_lang`. |
