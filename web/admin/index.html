@@ -195,10 +195,15 @@ async function loadStatus() {
   const src = s.sources || [];
   $('sourcesLine').innerHTML = src.length ? '<p>Songs are downloaded from: ' + src.map((x) =>
     `<span class="pill ${x.ready ? 'ok' : 'bad'}" title="${esc(x.detail || '')}">${esc(x.name)}</span>${x.ready ? '' : ` <span class="muted">(${esc(x.problem)})</span>`}`).join(', then ') + '</p>' : '';
-  if (s.instant) $('sourcesLine').innerHTML += s.instant.on
-    ? '<p>Songs you don\'t have <span class="pill ok">play at once</span> from YouTube Music while they\'re downloaded.</p>'
-    : s.instant.soulseek ? '<p>Songs you don\'t have <span class="pill ok">play as they arrive</span> from Soulseek, as soon as their download begins.</p>'
-    : `<p>Songs you don't have wait for their download before they play <span class="muted">(${esc(s.instant.problem)})</span>.</p>`;
+  if (s.instant) {
+    // where a song is heard from as it arrives, when YouTube Music doesn't have it (or isn't used)
+    const arriving = [s.instant.soulseek && 'Soulseek', s.instant.torrents && 'a torrent'].filter(Boolean).join(' or ');
+    $('sourcesLine').innerHTML += (s.instant.on
+      ? `<p>Songs you don't have <span class="pill ok">play at once</span> from YouTube Music while they're downloaded${arriving ? `; one it doesn't have plays from ${arriving}, as it arrives` : ''}.</p>`
+      : arriving ? `<p>Songs you don't have <span class="pill ok">play as they arrive</span>, from ${arriving}.</p>`
+      : `<p>Songs you don't have wait for their download before they play <span class="muted">(${esc(s.instant.problem)})</span>.</p>`)
+      + (s.instant.torrentProblem ? `<p class="err">Torrents: ${esc(s.instant.torrentProblem)}.</p>` : '');
+  }
   $('services').innerHTML = Object.entries(s.services).map(([k, v]) => `<span class="pill ${v ? 'ok' : ''}">${esc(k)}: ${v ? 'on' : 'off'}</span>`).join(' ');
 }
 async function loadReqs() {

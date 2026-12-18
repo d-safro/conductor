@@ -3036,6 +3036,11 @@ async fn a_soulseek_download_is_heard_while_it_arrives() {
         c.slskd_downloads = Some(downloads.clone());
         c.slskd_incomplete = Some(incomplete.clone());
         c.slskd_fast_test = true;
+        // (torrents are set up too, and Prowlarr doesn't answer: the Soulseek download is heard all the same)
+        c.prowlarr_url = Some("http://127.0.0.1:9".into());
+        c.prowlarr_api_key = Some("k".into());
+        c.qbittorrent_url = Some("http://127.0.0.1:9".into());
+        c.qbittorrent_downloads = Some(tmp.path().join("torrents"));
     })
     .await;
     tokio::spawn(conductor::catalog::acquire::worker(s.st.clone()));
@@ -3129,6 +3134,257 @@ fn slskds_incomplete_file_is_found() {
     assert!(part_file(tmp.path(), "third", r"Stuff\02 Shoot to Thrill.flac").is_some());
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\01 Hells Bells.flac"), None, "two of that name, neither theirs");
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\09 Not There.flac"), None);
+}
+
+/// What a stand-in for Prowlarr and qBittorrent was asked to do.
+#[derive(Default)]
+struct FakeTorrents {
+    /// (the torrent's hash, the form it was added with)
+    added: Vec<(String, String)>,
+    /// (hash, files, priority)
+    prio: Vec<(String, String, String)>,
+    deleted: Vec<String>,
+    /// Prowlarr's links that were fetched
+    fetched: Vec<String>,
+    logins: usize,
+    /// how many of the FLAC release's pieces are here
+    done: usize,
+}
+
+/// Where YouTube Music doesn't give a song, a torrent does: Prowlarr is asked for its album, the release most have
+/// that's from a public tracker and has the song is added to qBittorrent, only the song's file is fetched, and
+/// what's here of it (by its pieces, not by the file's length) is heard as it arrives. The torrents go again; no
+/// other torrent in qBittorrent is touched.
+#[tokio::test]
+async fn a_song_is_heard_from_a_torrent_as_it_arrives() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+    use conductor::catalog::instant;
+    use serde_json::json;
+    use std::sync::Mutex;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    tone(&tmp.path().join("pk.flac"), "Psycho Killer", "Talking Heads", "Talking Heads: 77", 4, 240);
+    let flac = std::fs::read(tmp.path().join("pk.flac")).unwrap();
+    // the FLAC release: a cover, then the song (so it begins inside the torrent's first piece), then another song
+    const PIECE: usize = 32 << 10;
+    const COVER: usize = 10_000;
+    let len = flac.len();
+    assert!(len > 8 * PIECE, "the test's song is too small to arrive in parts: {len}");
+    let pieces = (COVER + 2 * len).div_ceil(PIECE);
+    let last_of_song = (COVER + len - 1) / PIECE;
+    let fake = Arc::new(Mutex::new(FakeTorrents::default()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let (f2, b2) = (fake.clone(), base.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (fake, base) = (f2.clone(), b2.clone());
+        async move {
+            let path = req.uri().path().to_string();
+            let q: std::collections::HashMap<String, String> = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();
+            let (key, cookie, kind) = {
+                let head = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                (head("x-api-key"), head("cookie"), head("content-type"))
+            };
+            let body = axum::body::to_bytes(req.into_body(), 50 << 20).await.unwrap();
+            let form: std::collections::HashMap<String, String> = form_urlencoded::parse(&body).into_owned().collect();
+            let mut fake = fake.lock().unwrap();
+            let text = |t: &str| t.to_string().into_response();
+            // ── Prowlarr ──
+            if path.starts_with("/api/v1/") && key != "pk" {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let release = |guid: &str, title: &str, indexer: i64, seeders: i64| {
+                json!({ "guid": guid, "title": title, "indexerId": indexer, "seeders": seeders, "size": 300_000_000, "protocol": "torrent",
+                        "downloadUrl": format!("{base}/{indexer}/download?apikey=pk&link={guid}") })
+            };
+            match path.as_str() {
+                "/api/v1/system/status" => return axum::Json(json!({})).into_response(),
+                "/api/v1/indexer" => return axum::Json(json!([{ "id": 1, "privacy": "public" }, { "id": 2, "privacy": "private" }])).into_response(),
+                "/api/v1/search" => {
+                    assert_eq!((q["type"].as_str(), q["categories"].as_str()), ("search", "3000"));
+                    assert!(q["query"].contains("Talking Heads"), "{q:?}");
+                    return axum::Json(json!([
+                        release("private", "Talking Heads - Talking Heads: 77 [24-96]", 2, 900), // most have it, on a private tracker
+                        release("mp3", "Talking Heads - Talking Heads: 77 (Side B) [MP3]", 1, 40), // the song isn't in it
+                        release("flac", "Talking Heads - Talking Heads: 77 (1977) [FLAC]", 1, 12),
+                    ]))
+                    .into_response();
+                }
+                "/1/download" | "/2/download" => {
+                    fake.fetched.push(q["link"].clone());
+                    return match q["link"].as_str() {
+                        // a magnet link, as Prowlarr gives one: it sends on to it
+                        "flac" => (StatusCode::MOVED_PERMANENTLY, [("location", "magnet:?xt=urn:btih:bbbb&dn=77")]).into_response(),
+                        _ => "d4:infod4:name3:77bee".into_response(),
+                    };
+                }
+                _ => {}
+            }
+            // ── qBittorrent ──
+            if path == "/api/v2/auth/login" {
+                if (form.get("username").map(String::as_str), form.get("password").map(String::as_str)) != (Some("admin"), Some("pw")) {
+                    return text("Fails.");
+                }
+                fake.logins += 1;
+                return ([("set-cookie", "SID=tok; HttpOnly; SameSite=Strict; path=/")], "Ok.").into_response();
+            }
+            if cookie != "SID=tok" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let hash = q.get("hash").or(form.get("hash")).cloned().unwrap_or_default();
+            let named = |n: &str| format!("Talking Heads - 77 (1977) [FLAC]/{n}");
+            match path.as_str() {
+                "/api/v2/torrents/add" => {
+                    // the .torrent file itself, or a link for qBittorrent to follow
+                    let (hash, sent) = if kind.starts_with("multipart/form-data") {
+                        let sent = String::from_utf8_lossy(&body).to_string();
+                        assert!(sent.contains("d4:infod4:name3:77bee") && sent.contains("name=\"torrents\""), "{sent}");
+                        ("aaaa", sent)
+                    } else {
+                        assert_eq!(form["urls"], "magnet:?xt=urn:btih:bbbb&dn=77");
+                        ("bbbb", format!("{form:?}"))
+                    };
+                    fake.added.push((hash.into(), sent));
+                    text("Ok.")
+                }
+                // (as a qBittorrent that doesn't know `tag` would: every torrent there is, also someone's own)
+                "/api/v2/torrents/info" => {
+                    let mut all = vec![json!({ "hash": "ffff", "tags": "movies, conductor-not" }), json!({ "hash": "eeee", "tags": "old, conductor" })];
+                    all.extend(fake.added.iter().map(|(h, _)| json!({ "hash": h, "tags": "conductor" })));
+                    all.retain(|t| !fake.deleted.iter().any(|d| t["hash"] == d.as_str()));
+                    axum::Json(json!(all)).into_response()
+                }
+                "/api/v2/torrents/files" if hash == "aaaa" => {
+                    axum::Json(json!([{ "index": 0, "name": "77 Side B/05 - Uh-Oh, Love Comes to Town.mp3", "size": 9_000_000, "piece_range": [0, 274] }])).into_response()
+                }
+                "/api/v2/torrents/files" => axum::Json(json!([
+                    { "index": 0, "name": named("cover.jpg"), "size": COVER, "piece_range": [0, 0] },
+                    { "index": 1, "name": named("04 - Psycho Killer.flac"), "size": len, "piece_range": [0, last_of_song] },
+                    { "index": 2, "name": named("05 - Uh-Oh, Love Comes to Town.flac"), "size": len, "piece_range": [(COVER + len) / PIECE, pieces - 1] },
+                ]))
+                .into_response(),
+                "/api/v2/torrents/properties" if hash == "aaaa" => axum::Json(json!({ "piece_size": PIECE, "total_size": 9_000_000, "pieces_num": 275 })).into_response(),
+                "/api/v2/torrents/properties" => axum::Json(json!({ "piece_size": PIECE, "total_size": COVER + 2 * len, "pieces_num": pieces })).into_response(),
+                "/api/v2/torrents/pieceStates" => {
+                    // the pieces that are here, and the one arriving
+                    let done = fake.done;
+                    axum::Json(json!((0..pieces).map(|i| if i < done { 2 } else if i == done { 1 } else { 0 }).collect::<Vec<_>>())).into_response()
+                }
+                "/api/v2/torrents/filePrio" => {
+                    fake.prio.push((hash, form["id"].clone(), form["priority"].clone()));
+                    text("")
+                }
+                "/api/v2/torrents/delete" => {
+                    assert_eq!(form["deleteFiles"], "true");
+                    fake.deleted.extend(form["hashes"].split('|').map(String::from));
+                    text("")
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    // the folder qBittorrent saves into: the song's file is there full-size before anything of it has arrived,
+    // under the name qBittorrent gives one that isn't whole yet
+    let folder = tmp.path().join("torrents");
+    let whole = folder.join("Talking Heads - 77 (1977) [FLAC]/04 - Psycho Killer.flac");
+    let part = folder.join("Talking Heads - 77 (1977) [FLAC]/04 - Psycho Killer.flac.!qB");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, vec![0u8; len]).unwrap();
+    // the torrent's pieces up to `n` arrive: the song's part of them is written, then qBittorrent says it has them
+    let arrive = |n: usize| {
+        use std::io::{Seek, SeekFrom, Write};
+        let upto = (n * PIECE).saturating_sub(COVER).min(len);
+        let mut f = std::fs::OpenOptions::new().write(true).open(if part.is_file() { &part } else { &whole }).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&flac[..upto]).unwrap();
+        fake.lock().unwrap().done = n;
+        upto
+    };
+
+    let (dz, _) = fake_services(tmp.path().join("unused"), vec![]).await;
+    // (slskd is there too, and has nobody with the song: the torrent is what's heard)
+    let (slskd, _) = stand_in(|_, _, _| Some(json!({}))).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.prowlarr_url = Some(base.clone());
+        c.prowlarr_api_key = Some("pk".into());
+        c.qbittorrent_url = Some(format!("{base}/"));
+        c.qbittorrent_username = Some("admin".into());
+        c.qbittorrent_password = Some("pw".into());
+        c.qbittorrent_downloads = Some(folder.clone());
+        c.qbittorrent_save_path = Some("/data/torrents/conductor".into());
+        c.slskd_url = Some(slskd.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_incomplete = Some(tmp.path().join("incomplete"));
+        c.slskd_fast_test = true;
+    })
+    .await;
+    tokio::spawn(conductor::catalog::torrent::janitor(s.st.clone()));
+    // what an earlier run left in qBittorrent goes when Conductor starts
+    wait_for(async || fake.lock().unwrap().deleted == ["eeee"], "the torrent left behind to be removed").await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], true);
+
+    // Encore plays the song: silence while there's nothing of it, then the song
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+    let mut playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    wait_for(async || fake.lock().unwrap().prio.iter().any(|p| p == &("bbbb".to_string(), "1".to_string(), "1".to_string())), "the song's file to be asked for").await;
+    assert!(playing.headers()["content-type"] == "audio/mpeg" || playing.headers()["content-type"] == "audio/flac");
+    assert!(!matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_) | instant::State::Done(..)), "nothing of it is here");
+    let first = arrive(4);
+    assert!(first >= 96 << 10 && first < len);
+    for _ in 0..100 {
+        if playing.headers()["content-type"] == "audio/flac" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    }
+    let h = playing.headers();
+    assert_eq!(
+        (h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()),
+        ("audio/flac", len.to_string().as_str(), "bytes")
+    );
+    // what has arrived is heard, and no more: not the file's empty rest
+    let mut heard = vec![];
+    while heard.len() < first {
+        heard.extend_from_slice(&playing.chunk().await.unwrap().unwrap());
+    }
+    assert!(heard[..] == flac[..first], "{} bytes", heard.len());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(400), playing.chunk()).await.is_err(), "more was sent than has arrived");
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)));
+    // (an app that was sent the silence is told "failed" for a moment first, so it waits for this)
+    wait_for(async || s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["song"][0]["instant"] == "playing", "the app to be told it plays").await;
+
+    // the rest arrives, and qBittorrent gives the whole file its name: the listener gets all of it
+    arrive(last_of_song + 1);
+    std::fs::rename(&part, &whole).unwrap();
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == flac, "{} of {} bytes", heard.len(), len);
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "all of it to be here").await;
+
+    // both torrents go again once nobody plays from them; someone's own never does
+    wait_for(async || fake.lock().unwrap().deleted.len() == 3, "the torrents to be removed").await;
+    let fake = fake.lock().unwrap();
+    let mut gone = fake.deleted.clone();
+    gone.sort();
+    assert_eq!(gone, ["aaaa", "bbbb", "eeee"]);
+    // the private tracker's release was never fetched; the MP3 one (more have it) was tried first
+    assert_eq!(fake.fetched, ["mp3", "flac"]);
+    assert_eq!(fake.added.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["aaaa", "bbbb"]);
+    for (_, sent) in &fake.added {
+        assert!(sent.contains("/data/torrents/conductor") && sent.contains("sequentialDownload") && sent.contains("conductor"), "{sent}");
+    }
+    assert!(fake.added[1].1.contains(r#""sequentialDownload": "true""#) && fake.added[1].1.contains(r#""tags": "conductor""#), "{}", fake.added[1].1);
+    // nothing of a torrent is fetched but the song asked for
+    let prio = |h: &str, id: &str, p: &str| (h.to_string(), id.to_string(), p.to_string());
+    assert_eq!(fake.prio, [prio("aaaa", "0", "0"), prio("bbbb", "0|1|2", "0"), prio("bbbb", "1", "1")]);
+    assert_eq!(fake.logins, 1);
 }
 
 #[tokio::test]

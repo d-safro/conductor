@@ -28,6 +28,24 @@ What changed in each release, newest first. The full notes for each are on the
   where YouTube Music is off, or doesn't have the song. A song still waiting in someone's queue is waited for as
   before, and starts the moment its download does (Encore is told: `instant` goes from `failed` to `playing`). An
   .m4a can't be played before it's whole, and waits.
+- **A torrent as one more place to hear a song from**, where YouTube Music is off or doesn't have it. With
+  Prowlarr and qBittorrent set (`prowlarr_url`, `prowlarr_api_key`, `qbittorrent_url`, `qbittorrent_downloads`,
+  and qBittorrent's sign-in where it asks for one), Prowlarr is asked for the song's album, the release most people
+  have is added to qBittorrent, and of it only the song's file is fetched, in order from its first piece. What has
+  arrived of it plays as a Soulseek download does (FLAC, MP3: the file as it is).
+  - It's asked alongside the Soulseek download, 12 seconds after it, and whichever has something to hear first is
+    what's played. A torrent takes its time too (Prowlarr's search, then the people who have it): expect tens of
+    seconds, not the few that YouTube Music takes.
+  - Nothing of it is kept: the copy to keep still comes from `download_order`. The torrent carries the tag
+    `conductor` in qBittorrent and goes again, with its files, five minutes after it was last played from (the
+    album's next song starts sooner while it's there); the ones a run that ended badly left behind go when
+    Conductor starts. No other torrent in qBittorrent is ever touched.
+  - Only torrents from trackers Prowlarr lists as public are used: taking one file and leaving is against a
+    private tracker's rules.
+  - Only for a song an app is waiting for (Encore playing it), never for a preview. The kill switch
+    (`downloads_require_vpn`) holds it: nothing is added while the VPN check fails.
+  - Podium › Status says when songs can play from a torrent, and what's wrong with Prowlarr or qBittorrent when
+    something is.
 
 ### Changed
 - **Soulseek downloads are there sooner.** A search's results are used the moment it ends (the 12-second gap
@@ -36,8 +54,9 @@ What changed in each release, newest first. The full notes for each are on the
   was noticed 15 seconds late on average).
 
 ### Unchanged
-- Nothing plays from YouTube Music unless `youtube_music` is on, and nothing is read from slskd's incomplete folder
-  unless `slskd_incomplete` is set. No change to the database.
+- Nothing plays from YouTube Music unless `youtube_music` is on, nothing is read from slskd's incomplete folder
+  unless `slskd_incomplete` is set, and Prowlarr and qBittorrent aren't asked anything unless they're set. No
+  change to the database.
 
 ## 1.12.0 (2026-12-17)
 

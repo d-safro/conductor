@@ -12,6 +12,7 @@ pub mod lidarr;
 pub mod requests;
 pub mod sources;
 pub mod text;
+pub mod torrent;
 pub mod trial;
 
 use std::{

@@ -45,6 +45,16 @@ catalog_skip_clients = ["symfonium", "audiomuse"]   # AudioMuse analyses files: 
 # ytdlp_args = ["--cookies", "/data/youtube-cookies.txt"]   # when YouTube asks to sign in
 # instant_play = false                      # default: on. With youtube_music, a song you don't have plays at once from
 #                                           # YouTube Music while the copy to keep is still being downloaded
+# A torrent as one more place to hear a song from while it's downloaded, where YouTube Music doesn't have it: Prowlarr
+# finds one with the song (public trackers only), qBittorrent fetches that one file of it, in order, and it's heard as
+# it arrives. Nothing of it is kept: the torrent (tagged "conductor") goes again a few minutes after it was played.
+# prowlarr_url = "http://127.0.0.1:9696"
+# prowlarr_api_key = "…"                    # or CONDUCTOR_PROWLARR_API_KEY
+# qbittorrent_url = "http://127.0.0.1:8080"
+# qbittorrent_username = "admin"            # not needed where qBittorrent lets this address in without a sign-in
+# qbittorrent_password = "…"                # or CONDUCTOR_QBITTORRENT_PASSWORD
+# qbittorrent_downloads = "/srv/torrents/conductor"    # a folder of its own, as Conductor sees it (reading is enough)
+# qbittorrent_save_path = "/data/torrents/conductor"   # the same folder as qBittorrent sees it, when that's another path
 # tidal_downloads = true                    # also needs tidal_client_id / tidal_client_secret (below): to find the songs
 # tiddl = "/usr/local/bin/tiddl"            # default: found on PATH
 # tidal_quality = "high"                    # low · normal · high (FLAC) · max (FLAC, up to 24-bit 192 kHz)
@@ -94,7 +104,7 @@ discovery = ["weekly-exploration", "weekly-jams", "daily-jams"]
 # proxy = "socks5h://127.0.0.1:1080"    # (in secrets.toml when it has a password)
 # proxy_metadata = false                # covers and lyrics through the proxy too
 # Keys, tokens and passwords can live in secrets.toml beside this file (Prelude puts them there):
-# slskd_api_key, lidarr_api_key, listenbrainz_token, lastfm_api_key, tidal_client_secret, audiomuse_token,
+# slskd_api_key, lidarr_api_key, prowlarr_api_key, qbittorrent_password, listenbrainz_token, lastfm_api_key, tidal_client_secret, audiomuse_token,
 # vpn_check_key, proxy.
 # Imports from Last.fm (scrobbles and loved songs by user name) need a free API key: last.fm/api/account/create
 # lastfm_api_key = "…"                       # or CONDUCTOR_LASTFM_API_KEY

@@ -82,10 +82,29 @@ pub struct Config {
     pub ytdlp_args: Vec<String>,
     /// Hear a song you don't have at once: it plays from YouTube Music (through yt-dlp, so `youtube_music` must be
     /// on) while the copy to keep is still being downloaded from wherever `download_order` says. Without YouTube Music
-    /// (or for a song it doesn't have), a Soulseek download is heard while it arrives, when `slskd_incomplete` is set.
+    /// (or for a song it doesn't have), a Soulseek download is heard while it arrives, when `slskd_incomplete` is set,
+    /// or a torrent's file, when Prowlarr and qBittorrent are (`prowlarr_url`), whichever has something to hear first.
     /// What was played is kept only in the cache, for an hour or two; with this off, such a song waits until its
     /// download has arrived.
     pub instant_play: bool,
+    /// Torrents as one more place to hear a song from while it's downloaded (`instant_play`), where YouTube Music
+    /// doesn't have it: Prowlarr's address and API key. It's asked for the song's album; only torrents from public
+    /// trackers are used. Needs qBittorrent too (`qbittorrent_url`, `qbittorrent_downloads`).
+    pub prowlarr_url: Option<String>,
+    pub prowlarr_api_key: Option<String>,
+    /// qBittorrent, which fetches the song's file of the torrent Prowlarr found, in order, so it's heard as it
+    /// arrives: its address, and its sign-in (not needed where qBittorrent lets Conductor's address in without one).
+    /// The torrents it's given carry the tag "conductor", and go again, with their files, a few minutes after they
+    /// were last played from; no other torrent is touched.
+    pub qbittorrent_url: Option<String>,
+    pub qbittorrent_username: Option<String>,
+    pub qbittorrent_password: Option<String>,
+    /// The folder those torrents are fetched into, as Conductor sees it (a folder of its own, which Conductor only
+    /// reads). Nothing in it is kept.
+    pub qbittorrent_downloads: Option<PathBuf>,
+    /// The same folder as qBittorrent sees it, when that's another path (default: the same as
+    /// `qbittorrent_downloads`).
+    pub qbittorrent_save_path: Option<String>,
     /// TIDAL as a place to get songs asked for, with your own TIDAL account, through tiddl (which must be installed,
     /// and signed in: `conductor tidal login`). Finding a song there needs TIDAL's API key (`tidal_client_id`,
     /// `tidal_client_secret`). Fetched over Conductor's own connection, or through `proxy` (an HTTP one) when set.
@@ -270,6 +289,13 @@ impl Default for Config {
             ytdlp: None,
             ytdlp_args: vec![],
             instant_play: true,
+            prowlarr_url: None,
+            prowlarr_api_key: None,
+            qbittorrent_url: None,
+            qbittorrent_username: None,
+            qbittorrent_password: None,
+            qbittorrent_downloads: None,
+            qbittorrent_save_path: None,
             tidal_downloads: false,
             tiddl: None,
             tidal_quality: "high".into(),
@@ -359,7 +385,7 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Settings that are secrets: kept in secrets.toml (mode 600) beside config.toml, not in config.toml itself.
 pub const SECRET_KEYS: &[&str] =
-    &["slskd_api_key", "lidarr_api_key", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "tidal_client_secret", "audiomuse_token", "vpn_check_key", "proxy"];
+    &["slskd_api_key", "lidarr_api_key", "prowlarr_api_key", "qbittorrent_password", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "tidal_client_secret", "audiomuse_token", "vpn_check_key", "proxy"];
 
 /// The config file used when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the default).
 pub fn default_config_path() -> PathBuf {

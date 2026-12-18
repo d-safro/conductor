@@ -69,7 +69,8 @@ pub struct AppState {
     pub acquire_wake: tokio::sync::Notify,
     /// songs you don't have, playing from YouTube Music while their download is on its way (catalog/instant.rs)
     pub instant: crate::catalog::instant::Instant,
-    /// one Soulseek search at a time
+    /// torrents a song is played from (catalog/torrent.rs): what Prowlarr found, what's in qBittorrent
+    pub torrents: crate::catalog::torrent::Torrents,
     /// One Soulseek search at a time; inside, when the last one started (the next waits out the gap after it).
     pub search_pace: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// the VPN downloads go through, as last checked (vpn.rs)
@@ -101,6 +102,7 @@ impl AppState {
             catalog,
             acquire_wake: Default::default(),
             instant: Default::default(),
+            torrents: Default::default(),
             search_pace: Default::default(),
             db,
             secrets,
