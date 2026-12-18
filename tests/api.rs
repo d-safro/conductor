@@ -1428,7 +1428,8 @@ async fn songs_on_trial_kept() {
     s.ok("star", &[("id", &local)]).await;
     wait_for(async || s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.flac").is_file(), "the kept song to move")
         .await;
-    assert!(!s.music.join("Trial").join("Talking Heads").exists(), "empty Trial folders are removed");
+    // (the folder goes a moment after the file has moved: on Windows that moment can be seen)
+    wait_for(async || !s.music.join("Trial").join("Talking Heads").exists(), "empty Trial folders to be removed").await;
     wait_for(
         async || s.ok("getPlaylist", &[("id", &pid)]).await["playlist"]["entry"].as_array().is_none_or(|e| e.is_empty()),
         "On trial to empty",
@@ -1563,6 +1564,214 @@ async fn songs_on_trial_expire() {
     let (s2, _tmp2) = trial_server(|c| c.trial_per_day = 0).await;
     let r = s2.ok("lookupSongs", &[("id", "dz-t-900"), ("fetch", "true")]).await;
     assert_eq!(r["lookupSongs"]["song"][0]["status"], "limit");
+}
+
+/// yt-dlp for the songs played at once (catalog/instant.rs): a search answers search.jsonl; the run that plays a
+/// song says what the video is (info-<id>.json), writes the first 4096 bytes of audio.webm at once and the rest when
+/// the test lets it (the file `go`). Every run is a line in ytdlp.log.
+#[cfg(unix)]
+const YTDLP: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/ytdlp.log"
+out=""; prev=""; last=""
+for a in "$@"; do
+  [ "$prev" = "-P" ] && out="${a#home:}"
+  prev="$a"; last="$a"
+done
+id=${last##*v=}
+case " $* " in
+  *" --version "*) echo "2026.12.12" ;;
+  *" --flat-playlist "*) cat "$dir/search.jsonl" 2>/dev/null ;;
+  *" --print "*)
+    [ -f "$dir/info-$id.json" ] || { echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1; }
+    cat "$dir/info-$id.json"; echo
+    head -c 4096 "$dir/audio.webm" > "$out/song.webm"
+    while [ ! -f "$dir/go" ]; do sleep 0.05; done
+    tail -c +4097 "$dir/audio.webm" >> "$out/song.webm" ;;
+  *) echo "ERROR: not understood: $*" >&2; exit 2 ;;
+esac
+"#;
+
+/// The stand-in yt-dlp in a folder of its own, with three seconds of Opus in WebM (what YouTube Music gives) to
+/// hand over, found by a search for "Psycho Killer". None: this ffmpeg can't make such a file.
+#[cfg(unix)]
+fn instant_tools(dir: &Path) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-map_metadata", "-1", "-c:a", "libopus"])
+        .arg(tools.join("audio.webm"))
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        return None;
+    }
+    let audio = std::fs::read(tools.join("audio.webm")).unwrap();
+    assert!(audio.len() > 8192, "{}", audio.len());
+    std::fs::write(tools.join("yt-dlp"), YTDLP).unwrap();
+    std::fs::set_permissions(tools.join("yt-dlp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = [serde_json::json!({ "id": "LIVE0000001", "title": "Psycho Killer (Live)" }), serde_json::json!({ "id": "SONG0000001", "title": "Psycho Killer" })];
+    std::fs::write(tools.join("search.jsonl"), found.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+    let info = serde_json::json!({ "title": "Psycho Killer", "track": "Psycho Killer", "artists": ["Talking Heads"], "channel": "Talking Heads - Topic",
+        "album": "Talking Heads: 77", "duration": 3, "release_year": 1977, "ext": "webm", "acodec": "opus", "filesize": audio.len() });
+    std::fs::write(tools.join("info-SONG0000001.json"), info.to_string()).unwrap();
+    Some((tools, audio))
+}
+
+/// A song you don't have plays at once from YouTube Music, as it's downloaded, for every app that asks; what it was
+/// played from is the copy that's kept when YouTube Music's turn comes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_you_dont_have_plays_at_once() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else {
+        eprintln!("skipping: ffmpeg can't make Opus in WebM here");
+        return;
+    };
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let size = audio.len().to_string();
+
+    // an app that waits for the song itself (Encore before 1.27) still gets its silence, and nothing is fetched
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true")])).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg");
+    assert_eq!(r.bytes().await.unwrap().len(), 417 * (10 * 44_100 / 1152));
+    assert_eq!(log(), "");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["instant"], true, "{r}");
+    assert!(r["lookupSongs"]["song"][0].get("instant").is_none(), "nobody asked to hear it yet: {r}");
+
+    // Encore now: the song itself, from its first bytes, while the rest is still on its way
+    let mut playing = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert_eq!(playing.status(), 200);
+    let h = playing.headers();
+    assert_eq!((h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()), ("audio/webm", size.as_str(), "bytes"));
+    let mut heard = playing.chunk().await.unwrap().unwrap().to_vec();
+    assert!(!heard.is_empty() && heard.len() <= 4096 && heard[..] == audio[..heard.len()], "{}", heard.len());
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)), "its download isn't over");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "playing", "{r}");
+    // someone else meanwhile, from another place in it: the same download, the bytes that are here already
+    let part = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=100-199").send().await.unwrap();
+    assert_eq!((part.status(), part.headers()["content-range"].to_str().unwrap()), (reqwest::StatusCode::PARTIAL_CONTENT, format!("bytes 100-199/{size}").as_str()));
+    assert_eq!(part.bytes().await.unwrap()[..], audio[100..200]);
+    // the rest arrives: the listener gets all of it, exactly as it came
+    std::fs::write(tools.join("go"), "").unwrap();
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == audio, "{} of {} bytes", heard.len(), audio.len());
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "the download to end").await;
+
+    // any app's plain stream: the song (not the 30-second preview); a seek gets the rest of the same file
+    let whole = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(whole.headers()["content-type"], "audio/webm");
+    assert!(whole.bytes().await.unwrap()[..] == audio[..]);
+    let rest = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=5000-").send().await.unwrap();
+    assert_eq!(rest.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
+    let beyond = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", format!("bytes={size}-")).send().await.unwrap();
+    assert_eq!(beyond.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+    // one search and one download, however often it was asked for; the live version was never looked at
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[0].contains("--flat-playlist") && runs[0].ends_with("https://music.youtube.com/search?q=Talking+Heads+Psycho+Killer#songs"), "{runs:?}");
+    assert!(runs[1].contains("-f bestaudio/best --no-part --fixup never --print before_dl:%()j") && runs[1].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    // hearing it asks for nothing by itself: what's kept is what was asked for (a heart, a playlist, a trial)
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(asked, 0);
+
+    // hearted: YouTube Music is the only place here, and gives the copy it was played from, not a second download
+    s.ok("star", &[("id", "dz-t-900")]).await;
+    tokio::spawn(conductor::catalog::acquire::worker(s.st.clone()));
+    let mut local = String::new();
+    wait_for(
+        async || {
+            local = s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["song"][0]["songId"].as_str().unwrap_or("").to_string();
+            !local.is_empty()
+        },
+        "the song to arrive",
+    )
+    .await;
+    let file = s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.opus");
+    assert!(file.is_file(), "Opus out of its WebM, as a download from YouTube Music is");
+    let m = library::read_meta(&file);
+    assert_eq!((m.title.as_str(), m.artist.as_str(), m.album.as_str(), m.year), ("Psycho Killer", "Talking Heads", "Talking Heads: 77", Some(1977)));
+    let from: (String, String) = sqlx::query_as("SELECT source, slsk_file FROM request WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(from, ("youtube".into(), "SONG0000001".into()));
+    assert_eq!(log().lines().count(), 2, "nothing was downloaded twice: {}", log());
+    // a play that began from the copy it was heard from goes on from it; the song by its own id is your file
+    let rest = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=5000-").send().await.unwrap();
+    assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
+    let mine = s.http.get(s.url("stream", &[("id", &local)])).send().await.unwrap();
+    assert_eq!(mine.bytes().await.unwrap()[..], std::fs::read(&file).unwrap()[..]);
+}
+
+/// Where a song can't be played at once, everything is as it was: silence for the app that waits, the preview for
+/// the others, and `lookupSongs` says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_that_cant_play_at_once_waits_as_before() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, _)) = instant_tools(tmp.path()) else { return };
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let silence = 417 * (10 * 44_100 / 1152);
+    let held = async |s: &Server| {
+        let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+        (r.headers()["content-type"].to_str().unwrap().to_string(), r.bytes().await.unwrap().len())
+    };
+
+    // YouTube Music has only a live version of it
+    std::fs::write(tools.join("search.jsonl"), "{\"id\": \"LIVE0000001\", \"title\": \"Psycho Killer (Live)\"}\n").unwrap();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!((&r["lookupSongs"]["instant"], &r["lookupSongs"]["song"][0]["instant"]), (&serde_json::json!(true), &serde_json::json!("failed")), "{r}");
+    let pv = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(pv.bytes().await.unwrap().len(), 7, "the preview, as before");
+    assert_eq!(log().lines().count(), 1, "asked once, not again for each stream: {}", log());
+
+    // the kill switch with no proxy to go through: YouTube Music isn't asked at all
+    std::fs::remove_file(tools.join("ytdlp.log")).unwrap();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+        c.downloads_require_vpn = true;
+    })
+    .await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], false);
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    // …and neither with instant_play off
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+        c.instant_play = false;
+    })
+    .await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], false);
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    assert_eq!(log(), "", "yt-dlp was never run");
 }
 
 #[tokio::test]
@@ -2825,6 +3034,419 @@ async fn music_lookup_requests_come_over() {
     // a second run leaves what's there alone
     let again = conductor::import_nd::music_lookup(&s.st.db, data.path(), Some(state.path())).await.unwrap();
     assert_eq!((again.requests, again.requests_already_there), (0, 4));
+}
+
+/// Without YouTube Music, a song you don't have is heard from its Soulseek download while that arrives: slskd's
+/// incomplete file, from its first part on. One still waiting in someone's queue is silence for an app that holds,
+/// which is told so, and told again when there's something to hear.
+#[tokio::test]
+async fn a_soulseek_download_is_heard_while_it_arrives() {
+    use conductor::catalog::instant;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (downloads, incomplete) = (tmp.path().join("complete"), tmp.path().join("incomplete"));
+    tone(&tmp.path().join("pk.flac"), "Psycho Killer", "Talking Heads", "Talking Heads: 77", 4, 240);
+    let flac = std::fs::read(tmp.path().join("pk.flac")).unwrap();
+    let first = 150_000;
+    assert!(flac.len() > 2 * first, "the test's song is too small to arrive in two parts: {}", flac.len());
+    let pk = r"Music\Talking Heads\Talking Heads 77\04 Psycho Killer.flac";
+    let uh = r"Music\Talking Heads\Talking Heads 77\05 Uh-Oh, Love Comes to Town.flac";
+    // where slskd keeps a download while it arrives: <the person>/<their folders>/<the file>
+    let part = |remote: &str| incomplete.join("peer").join(remote.replace('\\', "/"));
+    let (pk_part, uh_part) = (part(pk), part(uh));
+    // Psycho Killer: 0 not asked for · 1 arriving · 2 whole, moved to the finished folder
+    let stage = Arc::new(AtomicU8::new(0));
+    let (stage2, part2, flac2) = (stage.clone(), pk_part.clone(), flac.clone());
+    let (base, _) = stand_in(move |path, _q, body| {
+        let asked = String::from_utf8_lossy(body).to_string();
+        Some(match path {
+            "/api/v0/application" => json!({ "server": { "isLoggedIn": true } }),
+            "/api/v0/searches" => json!({}),
+            p if p.ends_with("/responses") => json!([{ "username": "peer", "hasFreeUploadSlot": true, "uploadSpeed": 1_000_000, "files": [
+                { "filename": pk, "size": flac2.len(), "bitRate": 0, "length": 3, "extension": "flac" },
+                { "filename": uh, "size": flac2.len(), "bitRate": 0, "length": 3, "extension": "flac" }] }]),
+            p if p.starts_with("/api/v0/searches/") => json!({ "isComplete": true }),
+            // the peer sends Psycho Killer's first part at once; the other song waits in their queue
+            "/api/v0/transfers/downloads/peer" if asked.contains("Psycho") => {
+                std::fs::create_dir_all(part2.parent().unwrap()).unwrap();
+                std::fs::write(&part2, &flac2[..first]).unwrap();
+                stage2.store(1, SeqCst);
+                json!({})
+            }
+            "/api/v0/transfers/downloads" => {
+                let mut files = vec![json!({ "id": "t2", "filename": uh, "size": flac2.len(), "state": "Queued, Remotely" })];
+                match stage2.load(SeqCst) {
+                    0 => {}
+                    1 => files.push(json!({ "id": "t1", "filename": pk, "size": flac2.len(), "state": "InProgress" })),
+                    _ => files.push(json!({ "id": "t1", "filename": pk, "size": flac2.len(), "state": "Completed, Succeeded" })),
+                }
+                json!([{ "username": "peer", "directories": [{ "files": files }] }])
+            }
+            _ => json!({}),
+        })
+    })
+    .await;
+    let (dz, _) = fake_services(tmp.path().join("unused"), vec![]).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.slskd_url = Some(base.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_downloads = Some(downloads.clone());
+        c.slskd_incomplete = Some(incomplete.clone());
+        c.slskd_fast_test = true;
+        // (torrents are set up too, and Prowlarr doesn't answer: the Soulseek download is heard all the same)
+        c.prowlarr_url = Some("http://127.0.0.1:9".into());
+        c.prowlarr_api_key = Some("k".into());
+        c.qbittorrent_url = Some("http://127.0.0.1:9".into());
+        c.qbittorrent_downloads = Some(tmp.path().join("torrents"));
+    })
+    .await;
+    tokio::spawn(conductor::catalog::acquire::worker(s.st.clone()));
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+
+    // a song nobody asked for, in an app that doesn't hold: its preview at once, as ever (nothing is waited for)
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(r.bytes().await.unwrap()[..], [0xffu8, 0xfb, 0x90, 0x00, 1, 2, 3]);
+
+    // Encore plays it: it asks for the song, and for its stream at the same moment
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900"), ("fetch", "true")]).await;
+    assert_eq!(r["lookupSongs"]["instant"], true, "{r}");
+    let mut playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert_eq!(playing.status(), 200);
+    let h = playing.headers();
+    assert_eq!(
+        (h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()),
+        ("audio/flac", flac.len().to_string().as_str(), "bytes")
+    );
+    // what has arrived is heard; the rest isn't here yet
+    let mut heard = vec![];
+    while heard.len() < first {
+        heard.extend_from_slice(&playing.chunk().await.unwrap().unwrap());
+    }
+    assert!(heard[..] == flac[..first], "{} bytes", heard.len());
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)), "its download isn't over");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "playing", "{r}");
+
+    // the rest arrives, and slskd moves the whole file to its finished folder: the listener gets all of it
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&pk_part).unwrap().write_all(&flac[first..]).unwrap();
+    }
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == flac, "{} of {} bytes", heard.len(), flac.len());
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "all of it to be here").await;
+    std::fs::create_dir_all(downloads.join("Talking Heads 77")).unwrap();
+    std::fs::rename(&pk_part, downloads.join("Talking Heads 77/04 Psycho Killer.flac")).unwrap();
+    stage.store(2, SeqCst);
+    // it's filed as any download is, and is yours
+    wait_for(
+        async || sqlx::query_scalar::<_, Option<String>>("SELECT local_id FROM request WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap().is_some(),
+        "the download to be filed and scanned",
+    )
+    .await;
+    let filed = s.music.join("Trial/Talking Heads/Talking Heads - Psycho Killer.flac");
+    assert!(filed.is_file() || s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.flac").is_file());
+    // the play that began from the download goes on from those bytes (a seek, a dropped connection), not from the
+    // file in the library, which was tagged anew
+    let rest = s.http.get(s.url("stream", &held)).header("Range", format!("bytes={first}-")).send().await.unwrap();
+    assert_eq!(rest.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert!(rest.bytes().await.unwrap()[..] == flac[first..]);
+
+    // a song whose download waits in the other person's queue: silence for now, and Encore is told so (it waits)
+    s.ok("lookupSongs", &[("id", "dz-t-901"), ("fetch", "true")]).await;
+    let waiting = [("id", "dz-t-901"), ("hold", "true"), ("instant", "true")];
+    let r = s.http.get(s.url("stream", &waiting)).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg");
+    assert_eq!(r.bytes().await.unwrap().len(), 417 * (10 * 44_100 / 1152));
+    let r = s.ok("lookupSongs", &[("id", "dz-t-901")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "failed", "{r}");
+    // their upload begins: it's said, and the stream is the song
+    std::fs::create_dir_all(uh_part.parent().unwrap()).unwrap();
+    std::fs::write(&uh_part, &flac).unwrap();
+    wait_for(async || s.ok("lookupSongs", &[("id", "dz-t-901")]).await["lookupSongs"]["song"][0]["instant"] == "playing", "its download to begin").await;
+    let r = s.http.get(s.url("stream", &waiting)).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/flac");
+    assert!(r.bytes().await.unwrap()[..] == flac[..]);
+}
+
+#[test]
+fn slskds_incomplete_file_is_found() {
+    use conductor::catalog::instant::part_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |rel: &str| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        p
+    };
+    // slskd now: under the person's name, their folders below, names made safe
+    let theirs = put("some_one/@@abc/Music/AC_DC/Back in Black/01 Hells Bells.flac");
+    let other = put("another/Stuff/01 Hells Bells.flac");
+    put("another/Stuff/02 Shoot to Thrill.flac");
+    assert_eq!(part_file(tmp.path(), "some one", r"@@abc\Music\AC/DC\Back in Black\01 Hells Bells.flac"), Some(theirs));
+    assert_eq!(part_file(tmp.path(), "another", r"Stuff\01 Hells Bells.flac"), Some(other));
+    // an older slskd: under the last folder only. Found when it's the only one of that name
+    assert!(part_file(tmp.path(), "third", r"Stuff\02 Shoot to Thrill.flac").is_some());
+    assert_eq!(part_file(tmp.path(), "third", r"Stuff\01 Hells Bells.flac"), None, "two of that name, neither theirs");
+    assert_eq!(part_file(tmp.path(), "third", r"Stuff\09 Not There.flac"), None);
+}
+
+/// What a stand-in for Prowlarr and qBittorrent was asked to do.
+#[derive(Default)]
+struct FakeTorrents {
+    /// (the torrent's hash, the form it was added with)
+    added: Vec<(String, String)>,
+    /// (hash, files, priority)
+    prio: Vec<(String, String, String)>,
+    deleted: Vec<String>,
+    /// Prowlarr's links that were fetched
+    fetched: Vec<String>,
+    logins: usize,
+    /// how many of the FLAC release's pieces are here
+    done: usize,
+}
+
+/// Where YouTube Music doesn't give a song, a torrent does: Prowlarr is asked for its album, the release most have
+/// that's from a public tracker and has the song is added to qBittorrent, only the song's file is fetched, and
+/// what's here of it (by its pieces, not by the file's length) is heard as it arrives. The torrents go again; no
+/// other torrent in qBittorrent is touched.
+#[tokio::test]
+async fn a_song_is_heard_from_a_torrent_as_it_arrives() {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+    use conductor::catalog::instant;
+    use serde_json::json;
+    use std::sync::Mutex;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    tone(&tmp.path().join("pk.flac"), "Psycho Killer", "Talking Heads", "Talking Heads: 77", 4, 240);
+    let flac = std::fs::read(tmp.path().join("pk.flac")).unwrap();
+    // the FLAC release: a cover, then the song (so it begins inside the torrent's first piece), then another song
+    const PIECE: usize = 32 << 10;
+    const COVER: usize = 10_000;
+    let len = flac.len();
+    assert!(len > 8 * PIECE, "the test's song is too small to arrive in parts: {len}");
+    let pieces = (COVER + 2 * len).div_ceil(PIECE);
+    let last_of_song = (COVER + len - 1) / PIECE;
+    let fake = Arc::new(Mutex::new(FakeTorrents::default()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let (f2, b2) = (fake.clone(), base.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (fake, base) = (f2.clone(), b2.clone());
+        async move {
+            let path = req.uri().path().to_string();
+            let q: std::collections::HashMap<String, String> = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();
+            let (key, cookie, kind) = {
+                let head = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                (head("x-api-key"), head("cookie"), head("content-type"))
+            };
+            let body = axum::body::to_bytes(req.into_body(), 50 << 20).await.unwrap();
+            let form: std::collections::HashMap<String, String> = form_urlencoded::parse(&body).into_owned().collect();
+            let mut fake = fake.lock().unwrap();
+            let text = |t: &str| t.to_string().into_response();
+            // ── Prowlarr ──
+            if path.starts_with("/api/v1/") && key != "pk" {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let release = |guid: &str, title: &str, indexer: i64, seeders: i64| {
+                json!({ "guid": guid, "title": title, "indexerId": indexer, "seeders": seeders, "size": 300_000_000, "protocol": "torrent",
+                        "downloadUrl": format!("{base}/{indexer}/download?apikey=pk&link={guid}") })
+            };
+            match path.as_str() {
+                "/api/v1/system/status" => return axum::Json(json!({})).into_response(),
+                "/api/v1/indexer" => return axum::Json(json!([{ "id": 1, "privacy": "public" }, { "id": 2, "privacy": "private" }])).into_response(),
+                "/api/v1/search" => {
+                    assert_eq!((q["type"].as_str(), q["categories"].as_str()), ("search", "3000"));
+                    assert!(q["query"].contains("Talking Heads"), "{q:?}");
+                    return axum::Json(json!([
+                        release("private", "Talking Heads - Talking Heads: 77 [24-96]", 2, 900), // most have it, on a private tracker
+                        release("mp3", "Talking Heads - Talking Heads: 77 (Side B) [MP3]", 1, 40), // the song isn't in it
+                        release("flac", "Talking Heads - Talking Heads: 77 (1977) [FLAC]", 1, 12),
+                    ]))
+                    .into_response();
+                }
+                "/1/download" | "/2/download" => {
+                    fake.fetched.push(q["link"].clone());
+                    return match q["link"].as_str() {
+                        // a magnet link, as Prowlarr gives one: it sends on to it
+                        "flac" => (StatusCode::MOVED_PERMANENTLY, [("location", "magnet:?xt=urn:btih:bbbb&dn=77")]).into_response(),
+                        _ => "d4:infod4:name3:77bee".into_response(),
+                    };
+                }
+                _ => {}
+            }
+            // ── qBittorrent ──
+            if path == "/api/v2/auth/login" {
+                if (form.get("username").map(String::as_str), form.get("password").map(String::as_str)) != (Some("admin"), Some("pw")) {
+                    return text("Fails.");
+                }
+                fake.logins += 1;
+                return ([("set-cookie", "SID=tok; HttpOnly; SameSite=Strict; path=/")], "Ok.").into_response();
+            }
+            if cookie != "SID=tok" {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let hash = q.get("hash").or(form.get("hash")).cloned().unwrap_or_default();
+            let named = |n: &str| format!("Talking Heads - 77 (1977) [FLAC]/{n}");
+            match path.as_str() {
+                "/api/v2/torrents/add" => {
+                    // the .torrent file itself, or a link for qBittorrent to follow
+                    let (hash, sent) = if kind.starts_with("multipart/form-data") {
+                        let sent = String::from_utf8_lossy(&body).to_string();
+                        assert!(sent.contains("d4:infod4:name3:77bee") && sent.contains("name=\"torrents\""), "{sent}");
+                        ("aaaa", sent)
+                    } else {
+                        assert_eq!(form["urls"], "magnet:?xt=urn:btih:bbbb&dn=77");
+                        ("bbbb", format!("{form:?}"))
+                    };
+                    fake.added.push((hash.into(), sent));
+                    text("Ok.")
+                }
+                // (as a qBittorrent that doesn't know `tag` would: every torrent there is, also someone's own)
+                "/api/v2/torrents/info" => {
+                    let mut all = vec![json!({ "hash": "ffff", "tags": "movies, conductor-not" }), json!({ "hash": "eeee", "tags": "old, conductor" })];
+                    all.extend(fake.added.iter().map(|(h, _)| json!({ "hash": h, "tags": "conductor" })));
+                    all.retain(|t| !fake.deleted.iter().any(|d| t["hash"] == d.as_str()));
+                    axum::Json(json!(all)).into_response()
+                }
+                "/api/v2/torrents/files" if hash == "aaaa" => {
+                    axum::Json(json!([{ "index": 0, "name": "77 Side B/05 - Uh-Oh, Love Comes to Town.mp3", "size": 9_000_000, "piece_range": [0, 274] }])).into_response()
+                }
+                "/api/v2/torrents/files" => axum::Json(json!([
+                    { "index": 0, "name": named("cover.jpg"), "size": COVER, "piece_range": [0, 0] },
+                    { "index": 1, "name": named("04 - Psycho Killer.flac"), "size": len, "piece_range": [0, last_of_song] },
+                    { "index": 2, "name": named("05 - Uh-Oh, Love Comes to Town.flac"), "size": len, "piece_range": [(COVER + len) / PIECE, pieces - 1] },
+                ]))
+                .into_response(),
+                "/api/v2/torrents/properties" if hash == "aaaa" => axum::Json(json!({ "piece_size": PIECE, "total_size": 9_000_000, "pieces_num": 275 })).into_response(),
+                "/api/v2/torrents/properties" => axum::Json(json!({ "piece_size": PIECE, "total_size": COVER + 2 * len, "pieces_num": pieces })).into_response(),
+                "/api/v2/torrents/pieceStates" => {
+                    // the pieces that are here, and the one arriving
+                    let done = fake.done;
+                    axum::Json(json!((0..pieces).map(|i| if i < done { 2 } else if i == done { 1 } else { 0 }).collect::<Vec<_>>())).into_response()
+                }
+                "/api/v2/torrents/filePrio" => {
+                    fake.prio.push((hash, form["id"].clone(), form["priority"].clone()));
+                    text("")
+                }
+                "/api/v2/torrents/delete" => {
+                    assert_eq!(form["deleteFiles"], "true");
+                    fake.deleted.extend(form["hashes"].split('|').map(String::from));
+                    text("")
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    // the folder qBittorrent saves into: the song's file is there full-size before anything of it has arrived,
+    // under the name qBittorrent gives one that isn't whole yet
+    let folder = tmp.path().join("torrents");
+    let whole = folder.join("Talking Heads - 77 (1977) [FLAC]/04 - Psycho Killer.flac");
+    let part = folder.join("Talking Heads - 77 (1977) [FLAC]/04 - Psycho Killer.flac.!qB");
+    std::fs::create_dir_all(part.parent().unwrap()).unwrap();
+    std::fs::write(&part, vec![0u8; len]).unwrap();
+    // the torrent's pieces up to `n` arrive: the song's part of them is written, then qBittorrent says it has them
+    let arrive = |n: usize| {
+        use std::io::{Seek, SeekFrom, Write};
+        let upto = (n * PIECE).saturating_sub(COVER).min(len);
+        let mut f = std::fs::OpenOptions::new().write(true).open(if part.is_file() { &part } else { &whole }).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&flac[..upto]).unwrap();
+        fake.lock().unwrap().done = n;
+        upto
+    };
+
+    let (dz, _) = fake_services(tmp.path().join("unused"), vec![]).await;
+    // (slskd is there too, and has nobody with the song: the torrent is what's heard)
+    let (slskd, _) = stand_in(|_, _, _| Some(json!({}))).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.prowlarr_url = Some(base.clone());
+        c.prowlarr_api_key = Some("pk".into());
+        c.qbittorrent_url = Some(format!("{base}/"));
+        c.qbittorrent_username = Some("admin".into());
+        c.qbittorrent_password = Some("pw".into());
+        c.qbittorrent_downloads = Some(folder.clone());
+        c.qbittorrent_save_path = Some("/data/torrents/conductor".into());
+        c.slskd_url = Some(slskd.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_incomplete = Some(tmp.path().join("incomplete"));
+        c.slskd_fast_test = true;
+    })
+    .await;
+    tokio::spawn(conductor::catalog::torrent::janitor(s.st.clone()));
+    // what an earlier run left in qBittorrent goes when Conductor starts
+    wait_for(async || fake.lock().unwrap().deleted == ["eeee"], "the torrent left behind to be removed").await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], true);
+
+    // Encore plays the song: silence while there's nothing of it, then the song
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+    let mut playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    wait_for(async || fake.lock().unwrap().prio.iter().any(|p| p == &("bbbb".to_string(), "1".to_string(), "1".to_string())), "the song's file to be asked for").await;
+    assert!(playing.headers()["content-type"] == "audio/mpeg" || playing.headers()["content-type"] == "audio/flac");
+    assert!(!matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_) | instant::State::Done(..)), "nothing of it is here");
+    let first = arrive(4);
+    assert!(first >= 96 << 10 && first < len);
+    for _ in 0..100 {
+        if playing.headers()["content-type"] == "audio/flac" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        playing = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    }
+    let h = playing.headers();
+    assert_eq!(
+        (h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()),
+        ("audio/flac", len.to_string().as_str(), "bytes")
+    );
+    // what has arrived is heard, and no more: not the file's empty rest
+    let mut heard = vec![];
+    while heard.len() < first {
+        heard.extend_from_slice(&playing.chunk().await.unwrap().unwrap());
+    }
+    assert!(heard[..] == flac[..first], "{} bytes", heard.len());
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(400), playing.chunk()).await.is_err(), "more was sent than has arrived");
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)));
+    // (an app that was sent the silence is told "failed" for a moment first, so it waits for this)
+    wait_for(async || s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["song"][0]["instant"] == "playing", "the app to be told it plays").await;
+
+    // the rest arrives, and qBittorrent gives the whole file its name: the listener gets all of it
+    arrive(last_of_song + 1);
+    std::fs::rename(&part, &whole).unwrap();
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == flac, "{} of {} bytes", heard.len(), len);
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "all of it to be here").await;
+
+    // both torrents go again once nobody plays from them; someone's own never does
+    wait_for(async || fake.lock().unwrap().deleted.len() == 3, "the torrents to be removed").await;
+    let fake = fake.lock().unwrap();
+    let mut gone = fake.deleted.clone();
+    gone.sort();
+    assert_eq!(gone, ["aaaa", "bbbb", "eeee"]);
+    // the private tracker's release was never fetched; the MP3 one (more have it) was tried first
+    assert_eq!(fake.fetched, ["mp3", "flac"]);
+    assert_eq!(fake.added.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(), ["aaaa", "bbbb"]);
+    for (_, sent) in &fake.added {
+        assert!(sent.contains("/data/torrents/conductor") && sent.contains("sequentialDownload") && sent.contains("conductor"), "{sent}");
+    }
+    assert!(fake.added[1].1.contains(r#""sequentialDownload": "true""#) && fake.added[1].1.contains(r#""tags": "conductor""#), "{}", fake.added[1].1);
+    // nothing of a torrent is fetched but the song asked for
+    let prio = |h: &str, id: &str, p: &str| (h.to_string(), id.to_string(), p.to_string());
+    assert_eq!(fake.prio, [prio("aaaa", "0", "0"), prio("bbbb", "0|1|2", "0"), prio("bbbb", "1", "1")]);
+    assert_eq!(fake.logins, 1);
 }
 
 #[tokio::test]

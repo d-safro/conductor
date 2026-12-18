@@ -206,7 +206,24 @@ async fn status(State(st): State<Shared>, h: HeaderMap) -> Response {
         "lidarr": count(&st, "SELECT COUNT(*) FROM lidarr_grab WHERE status != 'done'").await,
         "vpn": crate::vpn::status(&st), "downloadsPaused": crate::vpn::paused(&st), "requireVpn": st.cfg.downloads_require_vpn,
         "sources": crate::catalog::sources::status(&st).await,
-        "services": { "slskd": set(&st.cfg.slskd_url), "youtube music": st.cfg.youtube_music, "tidal": st.cfg.tidal_downloads, "lidarr": set(&st.cfg.lidarr_url), "audiomuse": set(&st.cfg.audiomuse_url),
+        // songs you don't have are heard before their download is over (only said where there's a way to: YouTube
+        // Music at once, a Soulseek download or a torrent as it arrives)
+        "instant": if st.cfg.youtube_music || st.cfg.slskd_url.is_some() || crate::catalog::torrent::set_up(&st.cfg) {
+            use crate::catalog::{instant, torrent};
+            let (p, soulseek, torrents) = (instant::problem(&st), instant::soulseek(&st), torrent::ready(&st));
+            let problem = match p {
+                Some(_) if soulseek || torrents => "",
+                Some(_) if !st.cfg.youtube_music && st.cfg.instant_play && !torrent::set_up(&st.cfg) => "set slskd_incomplete to hear a Soulseek download while it arrives",
+                Some(_) if !st.cfg.youtube_music && st.cfg.instant_play => "the VPN is down",
+                Some(why) => why,
+                None => "",
+            };
+            // (what's wrong with Prowlarr or qBittorrent, as last seen)
+            json!({ "on": p.is_none(), "soulseek": soulseek, "torrents": torrents, "torrentProblem": torrent::problem(&st).filter(|_| torrents), "problem": problem })
+        } else {
+            Value::Null
+        },
+        "services": { "slskd": set(&st.cfg.slskd_url), "youtube music": st.cfg.youtube_music, "tidal": st.cfg.tidal_downloads, "lidarr": set(&st.cfg.lidarr_url), "torrents": crate::catalog::torrent::set_up(&st.cfg), "audiomuse": set(&st.cfg.audiomuse_url),
                       "jam": set(&st.cfg.jam_public_url), "catalog": st.cfg.catalog, "lyrics": st.cfg.lyrics_online, "covers": st.cfg.covers_fetch },
     }))
     .into_response()

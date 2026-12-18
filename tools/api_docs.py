@@ -50,7 +50,23 @@ EXTENSIONS = {
                        [("lookupSongs", "Where songs asked for are (status, and the song id once here); "
                          "fetch=true asks for them."),
                         ("getDiscoveries", "Songs you might like that you don't have."),
-                        ("getSongDiscoveries", "The same, around one song.")], ""),
+                        ("getSongDiscoveries", "The same, around one song.")],
+                       "- Playing one before it's here (`stream` with its `dz-t-…` id): your copy once it has arrived. "
+                       "Until then, with `instant_play`, the whole song at once from YouTube Music, sent as it's "
+                       "downloaded (its own format, Opus or AAC; `format` and `maxBitRate` don't apply; byte ranges "
+                       "do). Where that can't be (it's off, YouTube Music doesn't have the song, the VPN is down), "
+                       "Deezer's 30-second preview. With `slskd_incomplete` set, a song being downloaded from "
+                       "Soulseek is sent the same way from what has arrived of it (FLAC, MP3: the file as it is), "
+                       "as soon as its download begins; so is a song's file from a torrent, where Prowlarr and "
+                       "qBittorrent are set.\n"
+                       "- `hold=true`: for an app that waits for the song itself, ten seconds of silence instead of "
+                       "the song or the preview. `hold=true&instant=true`: the song at once when it can be had, else "
+                       "the silence.\n"
+                       "- `lookupSongs.instant`: songs play at once right now. A song's own `instant`, once someone "
+                       "asked to hear it: `finding` (looked for on YouTube Music), `playing` (its stream has the "
+                       "song), `failed` (it can't be played at once: wait for `status` to be `ready`). `failed` can "
+                       "become `playing` later (a Soulseek download that began): the stream has the song from then "
+                       "on, and an app that was sent silence asks for it again.\n"),
     "encore.sonic": ("Sound-alikes: AudioMuse-AI's when it's set up, else from Conductor's own analysis of the audio "
                      "(`audio_analysis`; \"not available\" for a song not analysed yet), and Encore's own AudioMuse "
                      "calls passed through (`/rest/audiomuse/<endpoint>`, an allow-list, read-only; the login is "

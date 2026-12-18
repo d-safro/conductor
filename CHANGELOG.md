@@ -7,6 +7,45 @@ What changed in each release, newest first. The full notes for each are on the
 ## 1.13.0 (2026-12-18)
 
 ### Added
+- **Instant play: a song you don't have is heard at once**, while the copy to keep is downloaded. With
+  `youtube_music = true`, playing a ⬇ song starts it from YouTube Music (through yt-dlp) within a few seconds, and
+  it plays as it arrives: the whole song from its beginning, with seeking, not the 30-second preview or silence.
+  The copy to keep still comes from the places in `download_order`, as before.
+  - When it's YouTube Music's turn in `download_order`, the file that was just played is the one that's kept (not
+    downloaded a second time). When TIDAL or Soulseek bring the song, what was played is thrown away.
+  - What's played is only ever in the cache (`cache/instant`), for two hours at most, and gone on a restart.
+  - The same care as for downloads: only YouTube Music's songs, the right title, artist and length, no live or
+    remix version unless asked; the kill switch (`downloads_require_vpn`) holds it too.
+  - A song that can't be played at once (YouTube Music doesn't have it, or doesn't answer within 25 seconds) waits
+    for its download as before. `instant_play = false` turns all of this off.
+  - For apps (`encore.catalog`): `stream` of a `dz-t-…` id gives the song itself; with `hold=true`, add
+    `instant=true` to get it (apps that only send `hold=true` get silence as before). `lookupSongs` says whether
+    the server plays songs at once (`instant`) and how each one is going (`instant`: finding, playing, failed).
+  - Podium › Status says whether songs you don't have play at once, and why not.
+- **A Soulseek download is heard while it arrives.** With `slskd_incomplete` set (slskd's incomplete folder, as
+  Conductor sees it; reading is enough), a song you don't have plays from what has arrived of it as soon as the
+  other person's upload begins: the file itself, FLAC or MP3, from its beginning, while the rest follows. It's used
+  where YouTube Music is off, or doesn't have the song. A song still waiting in someone's queue is waited for as
+  before, and starts the moment its download does (Encore is told: `instant` goes from `failed` to `playing`). An
+  .m4a can't be played before it's whole, and waits.
+- **A torrent as one more place to hear a song from**, where YouTube Music is off or doesn't have it. With
+  Prowlarr and qBittorrent set (`prowlarr_url`, `prowlarr_api_key`, `qbittorrent_url`, `qbittorrent_downloads`,
+  and qBittorrent's sign-in where it asks for one), Prowlarr is asked for the song's album, the release most people
+  have is added to qBittorrent, and of it only the song's file is fetched, in order from its first piece. What has
+  arrived of it plays as a Soulseek download does (FLAC, MP3: the file as it is).
+  - It's asked alongside the Soulseek download, 12 seconds after it, and whichever has something to hear first is
+    what's played. A torrent takes its time too (Prowlarr's search, then the people who have it): expect tens of
+    seconds, not the few that YouTube Music takes.
+  - Nothing of it is kept: the copy to keep still comes from `download_order`. The torrent carries the tag
+    `conductor` in qBittorrent and goes again, with its files, five minutes after it was last played from (the
+    album's next song starts sooner while it's there); the ones a run that ended badly left behind go when
+    Conductor starts. No other torrent in qBittorrent is ever touched.
+  - Only torrents from trackers Prowlarr lists as public are used: taking one file and leaving is against a
+    private tracker's rules.
+  - Only for a song an app is waiting for (Encore playing it), never for a preview. The kill switch
+    (`downloads_require_vpn`) holds it: nothing is added while the VPN check fails.
+  - Podium › Status says when songs can play from a torrent, and what's wrong with Prowlarr or qBittorrent when
+    something is.
 - **Fix a song's details by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year and
   genre, for one song or with the album's details on all its songs. The change is written into the file's own tags,
   so every app sees it; on a read-only server it's kept on the server instead. The song keeps its id, hearts, plays
@@ -25,7 +64,15 @@ What changed in each release, newest first. The full notes for each are on the
 - For apps: `getSongTags`, `getTagSuggestions`, `setSongTags`, `undoSongTags`, `getTagProblems`,
   `ignoreTagProblems`; `canMatch` and the `upload` action on requests; the `songsChanged` event.
 
+### Changed
+- **Soulseek downloads are there sooner.** A search's results are used the moment it ends (the 12-second gap
+  between searches is waited out before the next search, not after this one: about 3 seconds each), and a
+  download that began in the last ten minutes is looked at every 2 seconds, not once every 30 (a finished song
+  was noticed 15 seconds late on average).
+
 ### Unchanged
+- Nothing plays from YouTube Music unless `youtube_music` is on, nothing is read from slskd's incomplete folder
+  unless `slskd_incomplete` is set, and Prowlarr and qBittorrent aren't asked anything unless they're set.
 - Nothing is retagged by itself: a file changes only when an admin says so, one song (or one album) at a time. The
   upgrade only adds two tables to the database (migration 35).
 

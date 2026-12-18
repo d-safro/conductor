@@ -337,17 +337,52 @@ async fn cover(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
     ))
 }
 
-/// Your copy once it's here; until then Deezer's 30-second preview.
+/// How long a stream waits for a song's first bytes from YouTube Music before it answers as it did without them.
+/// (An app that gives up sooner asks again, and joins the same download.)
+const INSTANT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+fn instant_wait(c: &Ctx) -> std::time::Duration {
+    if c.st.cfg.slskd_fast_test { std::time::Duration::from_secs(2) } else { INSTANT_WAIT }
+}
+
+/// Your copy once it's here. Until then the whole song at once, from YouTube Music, while it's downloaded
+/// (`instant_play`); and where that can't be, Deezer's 30-second preview, or silence for an app that waits itself.
 async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
+    use crate::catalog::instant;
+    // `hold`: an app that waits for the song itself and plays nothing meanwhile (Encore before 1.27) gets silence;
+    // with `instant` too, it takes the song at once when there is one
+    let hold = c.p.bool("hold") == Some(true);
+    let at_once = !hold || c.p.bool("instant") == Some(true);
+    // a play that began from the copy it's heard from goes on from it, also once your own copy is here: the rest
+    // of the song an app asks for (after a seek, or a dropped connection) is the rest of that file, not of another
+    if at_once
+        && let Some(s) = instant::playing(&c.st, id)
+        && let Some(r) = instant::reply(&s, &c.headers, instant_wait(c)).await
+    {
+        return Ok(Reply::Raw(r));
+    }
     let local: Option<String> =
         sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?").bind(id).fetch_optional(&c.st.db).await?.flatten();
     if let Some(l) = local {
-        let mut p = c.p.clone();
-        p.0.retain(|(k, _)| k != "id" && k != "hold");
-        p.0.push(("id".into(), l));
-        return Box::pin(super::media::stream(&sub(c, p), false)).await;
+        return own_copy(c, l).await;
     }
-    if c.p.bool("hold") == Some(true) {
+    // (an app that holds asks for the song as it plays it: its Soulseek download is on its way)
+    if at_once && instant::worth(&c.st, id, hold).await {
+        let s = instant::open(&c.st, id);
+        if let Some(r) = instant::reply(&s, &c.headers, instant_wait(c)).await {
+            return Ok(Reply::Raw(r));
+        }
+        // nothing of it to hear yet; your own copy may have arrived meanwhile
+        let local: Option<String> =
+            sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?").bind(id).fetch_optional(&c.st.db).await?.flatten();
+        if let Some(l) = local {
+            return own_copy(c, l).await;
+        }
+        if hold {
+            s.too_late(); // the app is told (lookupSongs), so it waits and doesn't play the silence out
+        }
+    }
+    if hold {
         // Encore is getting it: silence until it's here, not the preview
         return Ok(raw(
             StatusCode::OK,
@@ -368,6 +403,14 @@ async fn stream(c: &Ctx, id: &str) -> Result<Reply, ApiError> {
         h.push((header::CONTENT_LENGTH, l));
     }
     Ok(raw(StatusCode::OK, &h, Body::from_stream(r.bytes_stream())))
+}
+
+/// The stream of a ⬇ song that has arrived: your copy's, as asked for (format, bitrate).
+async fn own_copy(c: &Ctx, local: String) -> Result<Reply, ApiError> {
+    let mut p = c.p.clone();
+    p.0.retain(|(k, _)| k != "id" && k != "hold" && k != "instant");
+    p.0.push(("id".into(), local));
+    Box::pin(super::media::stream(&sub(c, p), false)).await
 }
 
 async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
@@ -510,6 +553,16 @@ fn status_json(k: &str, s: Option<&Status>) -> Value {
     v
 }
 
+/// How playing each of these songs at once is going, where someone asked to hear it: `instant` (finding · playing ·
+/// failed) on its entry.
+fn instant_words(c: &Ctx, out: &mut [Value]) {
+    for v in out {
+        if let Some(w) = v["id"].as_str().and_then(|k| crate::catalog::instant::word(&c.st, k)) {
+            v["instant"] = w.into();
+        }
+    }
+}
+
 /// Encore: how getting these ⬇ songs is going (none · searching · downloading · ready · notfound · limit);
 /// fetch=true first asks for each one on trial (you're playing it, queued it, or autoplay / radio picked it).
 async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
@@ -535,10 +588,13 @@ async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
         }
         out.push(v);
     }
+    instant_words(c, &mut out);
     let pid = crate::catalog::trial::playlist_id(&c.st, &c.user.id, false).await?.unwrap_or_default();
     ok(json!({ "lookupSongs": {
         "song": out, "trialHours": c.st.cfg.trial_hours, "perDay": c.st.cfg.trial_per_day,
         "usedToday": catalog::trials_today(&c.st).await, "playlistId": pid, "playlist": crate::catalog::trial::PLAYLIST,
+        // a song that isn't here yet plays at once all the same (`stream` with instant=true), while it's downloaded
+        "instant": crate::catalog::instant::available(&c.st),
     } }))
 }
 

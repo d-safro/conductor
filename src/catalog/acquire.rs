@@ -236,8 +236,13 @@ pub fn score_file(r: &Req, resp: &Value, f: &Value, tried: &[String]) -> Option<
 }
 
 pub(crate) async fn search(st: &AppState, sl: &Slskd, text: &str) -> Result<Vec<Value>> {
-    // one search at a time, at most one every 12 s: much faster and the Soulseek server ignores you
-    let _turn = st.search_pace.lock().await;
+    // one search at a time, at most one every 12 s: much faster and the Soulseek server ignores you. The gap is
+    // waited out before a search, not after it: its results aren't held back for a search that may never come
+    let mut last = st.search_pace.lock().await;
+    let gap = Duration::from_secs(if st.cfg.slskd_fast_test { 0 } else { SEARCH_GAP_SECS });
+    if let Some(rest) = last.and_then(|t| gap.checked_sub(t.elapsed())) {
+        tokio::time::sleep(rest).await;
+    }
     if crate::vpn::paused(st) {
         bail!("the VPN is down: downloads wait"); // the kill switch, checked before each search (it can go down mid-round)
     }
@@ -262,7 +267,7 @@ pub(crate) async fn search(st: &AppState, sl: &Slskd, text: &str) -> Result<Vec<
     if !started {
         bail!("Soulseek search didn't start");
     }
-    let t0 = std::time::Instant::now();
+    *last = Some(std::time::Instant::now());
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(if st.cfg.slskd_fast_test { 20 } else { 1000 })).await;
         if sl.get(&format!("/searches/{id}")).await.ok().is_some_and(|v| v["isComplete"] == true) {
@@ -271,10 +276,6 @@ pub(crate) async fn search(st: &AppState, sl: &Slskd, text: &str) -> Result<Vec<
     }
     let res = sl.get(&format!("/searches/{id}/responses")).await.unwrap_or(Value::Null);
     let _ = sl.call(reqwest::Method::DELETE, &format!("/searches/{id}"), None).await;
-    let gap = Duration::from_secs(if st.cfg.slskd_fast_test { 0 } else { SEARCH_GAP_SECS });
-    if let Some(rest) = gap.checked_sub(t0.elapsed()) {
-        tokio::time::sleep(rest).await;
-    }
     Ok(res.as_array().cloned().unwrap_or_default())
 }
 
@@ -776,10 +777,42 @@ pub async fn worker(st: Arc<AppState>) {
         if let Err(e) = tick(&st, sl.as_ref(), &order).await {
             warn!("downloads: {e:#}");
         }
-        let _ =
-            tokio::time::timeout(Duration::from_secs(if st.cfg.slskd_fast_test { 1 } else { 30 }), st.acquire_wake.notified())
-                .await;
+        // until the next round (a song asked for starts it now). A download that began in the last minutes is
+        // looked at every 2 s meanwhile: someone may be waiting to hear it, and it's theirs the moment it's whole
+        let round = std::time::Instant::now() + Duration::from_secs(if st.cfg.slskd_fast_test { 1 } else { 30 });
+        loop {
+            let left = round.saturating_duration_since(std::time::Instant::now());
+            let nap = if sl.is_some() && fresh_downloads(&st).await { left.min(QUICK_LOOK) } else { left };
+            if nap.is_zero() || tokio::time::timeout(nap, st.acquire_wake.notified()).await.is_ok() {
+                break;
+            }
+            if let Some(sl) = sl.as_ref().filter(|_| nap < left) {
+                match check_transfers(&st, sl).await {
+                    Ok(0) => {}
+                    Ok(_) => {
+                        if let Err(e) = adopt(&st).await {
+                            warn!("downloads: {e:#}");
+                        }
+                    }
+                    Err(e) => tracing::debug!("looking at the downloads under way: {e:#}"),
+                }
+            }
+        }
     }
+}
+
+/// How often a download that began a moment ago is looked at between the worker's rounds.
+const QUICK_LOOK: Duration = Duration::from_secs(2);
+/// A download counts as begun a moment ago for this long (one waiting in someone's queue for hours is looked at
+/// once a round, as before).
+const FRESH_SECS: i64 = 600;
+
+async fn fresh_downloads(st: &AppState) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM request WHERE status = 'queued' AND since > ?")
+        .bind(now() - FRESH_SECS)
+        .fetch_one(&st.db)
+        .await
+        .is_ok_and(|n| n > 0)
 }
 
 async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()> {
