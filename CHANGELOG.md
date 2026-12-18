@@ -4,6 +4,15 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Changed
+- **Lists travel at a fifth of the size.** Answers that are text (JSON, XML and the pages: Podium, the player, Jam,
+  shared links) are sent gzipped to any app or browser that says it reads gzip, which Encore and browsers do without
+  being asked. A page of 500 songs is 116 KB on the wire instead of 557 KB, so copying a 20,000-song library moves
+  about 5 MB, not 22 MB. Music, pictures and downloads go out exactly as before (they are compressed already), and
+  so do answers under 1 KB and the event stream. An app that doesn't ask gets what it always got.
+
 ## 1.11.0 (2026-12-16)
 
 ### Added
