@@ -143,6 +143,26 @@ fn cors() -> tower_http::cors::CorsLayer {
         .max_age(std::time::Duration::from_secs(86400))
 }
 
+/// Answers that are text (JSON, XML, the pages) go out gzipped to an app that says it reads gzip: a list of albums
+/// or songs is about a tenth the size. Only those types, by name: music, pictures and downloads are compressed
+/// already, and the event stream must not wait in a compressor. Small answers aren't worth it. The fastest level:
+/// nearly all of the saving for a fraction of the work, on a small server too.
+pub(crate) fn compression() -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+    use tower_http::compression::{CompressionLayer, CompressionLevel, Predicate, predicate::SizeAbove};
+    #[derive(Clone, Copy)]
+    struct Text;
+    impl Predicate for Text {
+        fn should_compress<B: axum::body::HttpBody>(&self, r: &axum::http::Response<B>) -> bool {
+            let ct = r.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            matches!(
+                ct.split(';').next().unwrap_or("").trim(),
+                "application/json" | "application/xml" | "text/xml" | "text/html" | "text/plain" | "image/svg+xml"
+            )
+        }
+    }
+    CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(SizeAbove::new(1024).and(Text))
+}
+
 pub fn router(state: Shared) -> Router {
     let rest = Router::new()
         .route("/rest/audiomuse/{*endpoint}", any(sonic::passthrough))
@@ -163,6 +183,7 @@ pub fn router(state: Shared) -> Router {
             h.entry("referrer-policy").or_insert(axum::http::HeaderValue::from_static("same-origin"));
             r
         }))
+        .layer(compression())
         .with_state(state)
 }
 

@@ -413,6 +413,63 @@ async fn subsonic_end_to_end() {
     assert_eq!(s.ok("getSong", &[("id", &one)]).await["song"]["title"], "One");
 }
 
+/// Text answers (JSON, XML, the pages) are gzipped for an app that asks; music never is, and nothing is for an app
+/// that doesn't ask.
+#[tokio::test]
+async fn text_answers_are_gzipped_when_asked_and_music_is_not() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    use std::io::Read;
+    let s = Server::start().await;
+    let gunzip = |b: &[u8]| {
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(b).read_to_string(&mut out).unwrap();
+        out
+    };
+    let songs = s.url("search3", &[("query", "")]);
+
+    // not asked: as before, with its length
+    let plain = s.http.get(&songs).send().await.unwrap();
+    assert!(plain.headers().get("content-encoding").is_none());
+    let plain = plain.text().await.unwrap();
+    assert!(plain.len() > 1024, "the list is too short to test with: {}", plain.len());
+
+    // asked: the same answer, smaller
+    let r = s.http.get(&songs).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(r.headers().get("content-encoding").map(|v| v.to_str().unwrap()), Some("gzip"));
+    assert_eq!(r.headers().get("content-type").map(|v| v.to_str().unwrap()), Some("application/json"));
+    let packed = r.bytes().await.unwrap();
+    assert!(packed.len() < plain.len() / 2, "{} of {}", packed.len(), plain.len());
+    let (a, b): (Value, Value) = (serde_json::from_str(&gunzip(&packed)).unwrap(), serde_json::from_str(&plain).unwrap());
+    assert_eq!(a["subsonic-response"]["searchResult3"], b["subsonic-response"]["searchResult3"]);
+
+    // XML and a page too
+    let r = s.http.get(songs.replace("f=json&", "f=xml&")).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(r.headers().get("content-encoding").map(|v| v.to_str().unwrap()), Some("gzip"));
+    assert!(gunzip(&r.bytes().await.unwrap()).contains("<searchResult3>"));
+    let r = s.http.get(format!("{}/admin", s.base)).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(r.headers().get("content-encoding").map(|v| v.to_str().unwrap()), Some("gzip"));
+    assert!(gunzip(&r.bytes().await.unwrap()).contains("<html"));
+
+    // a short answer isn't worth it
+    let r = s.http.get(s.url("ping", &[])).header("accept-encoding", "gzip").send().await.unwrap();
+    assert!(r.headers().get("content-encoding").is_none());
+
+    // music and pictures go out as they are, and a part of a song can still be asked for
+    let id = b["subsonic-response"]["searchResult3"]["song"][0]["id"].as_str().unwrap().to_string();
+    for method in ["stream", "download", "getCoverArt"] {
+        let r = s.http.get(s.url(method, &[("id", &id)])).header("accept-encoding", "gzip").send().await.unwrap();
+        assert!(r.headers().get("content-encoding").is_none(), "{method} was compressed");
+    }
+    let part = s.http.get(s.url("stream", &[("id", &id)])).header("accept-encoding", "gzip").header("range", "bytes=0-99");
+    let r = part.send().await.unwrap();
+    assert_eq!(r.status(), 206);
+    assert!(r.headers().get("content-encoding").is_none());
+    assert_eq!(r.bytes().await.unwrap().len(), 100);
+}
+
 #[tokio::test]
 async fn search_forgives_typos_and_finds_songs_by_their_lyrics() {
     if !have_ffmpeg() {
@@ -685,6 +742,11 @@ async fn encore_extensions() {
     let page = s.http.get(format!("{jbase}/jam/{tok}")).send().await.unwrap();
     assert_eq!(page.status(), 200);
     assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
+    assert!(page.headers().get("content-encoding").is_none());
+    // gzipped for a browser that asks, like the pages on the main listener
+    let packed = s.http.get(format!("{jbase}/jam/{tok}")).header("accept-encoding", "gzip").send().await.unwrap();
+    assert_eq!(packed.headers()["content-encoding"], "gzip");
+    assert!(packed.headers()["content-security-policy"].to_str().unwrap().contains("default-src 'none'"));
     let st: Value = s.http.get(format!("{jbase}/jam/{tok}/state?g=guest1&n=Bob")).send().await.unwrap().json().await.unwrap();
     assert_eq!(st["guests"], 1);
     assert_eq!(st["host"], "Tester");

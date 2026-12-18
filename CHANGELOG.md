@@ -31,6 +31,13 @@ What changed in each release, newest first. The full notes for each are on the
 - The Docker image has yt-dlp (with deno, which it needs for YouTube) and tiddl. Other installs need them on PATH,
   or `ytdlp` / `tiddl` saying where they are; `ytdlp_args` adds arguments (cookies, when YouTube asks to sign in).
 
+### Changed
+- **Lists travel at a fifth of the size.** Answers that are text (JSON, XML and the pages: Podium, the player, Jam,
+  shared links) are sent gzipped to any app or browser that says it reads gzip, which Encore and browsers do without
+  being asked. A page of 500 songs is 116 KB on the wire instead of 557 KB, so copying a 20,000-song library moves
+  about 5 MB, not 22 MB. Music, pictures and downloads go out exactly as before (they are compressed already), and
+  so do answers under 1 KB and the event stream. An app that doesn't ask gets what it always got.
+
 ### Unchanged
 - Nothing is asked from YouTube Music or TIDAL until you turn them on; with both off, downloads work exactly as in
   1.11. The upgrade only adds to the database (migration 34: where each song came from).
