@@ -119,6 +119,9 @@
   "requests.request[].songId": [
     "string"
   ],
+  "requests.request[].source": [
+    "string"
+  ],
   "requests.request[].state": [
     "string"
   ],
@@ -141,6 +144,12 @@
     "array"
   ],
   "requests.request[].users[]": [
+    "string"
+  ],
+  "requests.sources": [
+    "array"
+  ],
+  "requests.sources[]": [
     "string"
   ],
   "requests.total": [

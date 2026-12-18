@@ -58,7 +58,8 @@ pub struct Config {
     pub backup_keep: usize,
     pub backup_dir: Option<PathBuf>,
     /// Songs you don't have (⬇) in searches, albums and artists (from Deezer). When it isn't set, it's on only if
-    /// something can get those songs (slskd or Lidarr): without downloads, nothing shows that can't be played.
+    /// something can get those songs (slskd, YouTube Music, TIDAL or Lidarr): without downloads, nothing shows that
+    /// can't be played.
     pub catalog: bool,
     /// Apps that never get ⬇ items (part of the client name, any case).
     pub catalog_skip_clients: Vec<String>,
@@ -68,6 +69,26 @@ pub struct Config {
     pub slskd_api_key: Option<String>,
     /// slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems).
     pub slskd_downloads: Option<PathBuf>,
+    /// YouTube Music as a place to get songs asked for, through yt-dlp (which must be installed, with ffmpeg). Lossy
+    /// (Opus or AAC), and quick. Fetched over Conductor's own connection, or through `proxy` when one is set.
+    pub youtube_music: bool,
+    /// yt-dlp, for YouTube Music; found on PATH when not set.
+    pub ytdlp: Option<PathBuf>,
+    /// More arguments for every yt-dlp run, e.g. ["--cookies", "/data/youtube-cookies.txt"] when YouTube asks to
+    /// sign in.
+    pub ytdlp_args: Vec<String>,
+    /// TIDAL as a place to get songs asked for, with your own TIDAL account, through tiddl (which must be installed,
+    /// and signed in: `conductor tidal login`). Finding a song there needs TIDAL's API key (`tidal_client_id`,
+    /// `tidal_client_secret`). Fetched over Conductor's own connection, or through `proxy` (an HTTP one) when set.
+    pub tidal_downloads: bool,
+    /// tiddl, for TIDAL; found on PATH when not set.
+    pub tiddl: Option<PathBuf>,
+    /// What TIDAL gives: "low" (AAC 96 kbit/s), "normal" (AAC 320 kbit/s), "high" (FLAC, CD quality) or "max" (FLAC,
+    /// up to 24-bit 192 kHz).
+    pub tidal_quality: String,
+    /// Where a song is looked for first, then next: "tidal", "soulseek", "youtube". Only the ones that are set up
+    /// are asked; one that isn't named comes after the ones that are.
+    pub download_order: Vec<String>,
     /// The music folder downloads are filed into (a library name; default: the first).
     pub import_library: Option<String>,
     /// Songs you play but don't have go on trial: deleted this long after they arrive unless you keep them.
@@ -163,14 +184,16 @@ pub struct Config {
     pub vpn_check_key: Option<String>,
     /// Where this computer's own public address is asked for, to compare (any JSON answer with "ip").
     pub vpn_ip_url: String,
-    /// The kill switch: while the VPN check fails, downloads wait (never over the open connection).
+    /// The kill switch: while the VPN check fails, downloads wait (never over the open connection). YouTube Music
+    /// and TIDAL, which Conductor fetches itself, then go out only through `proxy`: without one they wait too.
     pub downloads_require_vpn: bool,
     /// Seconds between VPN checks.
     pub vpn_check_secs: u64,
     /// Keep slskd's Soulseek listen port on the VPN's forwarded port (from gluetun's control server).
     pub vpn_port_sync: bool,
-    /// A SOCKS5 or HTTP proxy for Conductor's own download traffic (the ⬇ catalog and its previews), e.g.
-    /// socks5h://user:pass@127.0.0.1:1080. A secret when it has a password: keep it in secrets.toml.
+    /// A SOCKS5 or HTTP proxy for Conductor's own download traffic (the ⬇ catalog and its previews, and songs from
+    /// YouTube Music and TIDAL), e.g. socks5h://user:pass@127.0.0.1:1080. A secret when it has a password: keep it
+    /// in secrets.toml.
     pub proxy: Option<String>,
     /// Also send cover, lyrics and artist-info fetches through the proxy.
     pub proxy_metadata: bool,
@@ -233,6 +256,13 @@ impl Default for Config {
             slskd_url: None,
             slskd_api_key: None,
             slskd_downloads: None,
+            youtube_music: false,
+            ytdlp: None,
+            ytdlp_args: vec![],
+            tidal_downloads: false,
+            tiddl: None,
+            tidal_quality: "high".into(),
+            download_order: vec!["tidal".into(), "soulseek".into(), "youtube".into()],
             import_library: None,
             trial_hours: 24.0,
             trial_per_day: 40,
@@ -438,12 +468,15 @@ pub fn give_to_data_owner(cfg: &Config) {
         if dir.uid() == 0 {
             return;
         }
-        let mut paths: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images"]
+        // "tiddl": the TIDAL sign-in `conductor tidal login` keeps there
+        let mut paths: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images", "tiddl"]
             .iter()
             .map(|n| cfg.data_dir.join(n))
             .collect();
-        if let Ok(rd) = std::fs::read_dir(cfg.data_dir.join("playlist-images")) {
-            paths.extend(rd.flatten().map(|e| e.path()));
+        for inside in ["playlist-images", "tiddl"] {
+            if let Ok(rd) = std::fs::read_dir(cfg.data_dir.join(inside)) {
+                paths.extend(rd.flatten().map(|e| e.path()));
+            }
         }
         // the settings too, when they're in a folder of the same owner (config.toml in the data folder)
         if let Some(p) = &cfg.config_path
@@ -771,8 +804,15 @@ impl Config {
                 old.iter().map(|n| format!("{OLD}_{n}")).collect::<Vec<_>>().join(", ")
             );
         }
-        if !catalog_set && c.slskd_url.is_none() && c.lidarr_url.is_none() {
+        if !catalog_set && c.slskd_url.is_none() && c.lidarr_url.is_none() && !c.youtube_music && !c.tidal_downloads {
             c.catalog = false;
+        }
+        c.tidal_quality = c.tidal_quality.trim().to_lowercase();
+        if !["low", "normal", "high", "max"].contains(&c.tidal_quality.as_str()) {
+            bail!("tidal_quality: {:?} isn't one of low, normal, high, max", c.tidal_quality);
+        }
+        if let Some(x) = c.download_order.iter().find(|x| crate::catalog::sources::Source::parse(x).is_none()) {
+            bail!("download_order: {x:?} isn't one of tidal, soulseek, youtube");
         }
         // checked here and not only when the Jam listener starts: an address that isn't one stopped the whole server
         // from starting, and Podium's Settings saved one as fine (it takes what this takes)
@@ -793,6 +833,14 @@ impl Config {
 
     pub fn ffmpeg(&self) -> PathBuf {
         self.ffmpeg.clone().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }))
+    }
+
+    pub fn ytdlp(&self) -> PathBuf {
+        self.ytdlp.clone().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" }))
+    }
+
+    pub fn tiddl(&self) -> PathBuf {
+        self.tiddl.clone().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "tiddl.exe" } else { "tiddl" }))
     }
 
     pub fn cache_dir(&self) -> PathBuf {

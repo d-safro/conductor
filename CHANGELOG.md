@@ -4,7 +4,32 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.12.0 (2026-12-17)
+
+### Added
+- **YouTube Music and TIDAL as places to download from**, beside Soulseek. A song you ask for (a hearted ⬇ song, a
+  ⬇ song added to a playlist, a song on trial, an import's songs) goes to the places you've turned on in
+  `download_order` (default: TIDAL, Soulseek, YouTube Music): the first that has it gives it, one that doesn't
+  passes it on at once. Each works without the others, so songs you don't have no longer need slskd.
+  - `youtube_music = true`: through yt-dlp. Only YouTube Music's songs (never videos), the file as it is there
+    (Opus or AAC, not converted), tagged with the song's title, artists, album and year.
+  - `tidal_downloads = true`: through tiddl, signed in to your own TIDAL account with `conductor tidal login`; the
+    songs are found with TIDAL's free API key (`tidal_client_id`, `tidal_client_secret`, the same as for TIDAL
+    links), by ISRC first. `tidal_quality` (low, normal, high, max; default high, which is FLAC).
+  - Only the song itself is taken: its title, one of its artists and its length (within 8 seconds); no live, remix
+    or cover version unless that's what you asked for.
+  - A place that fails is asked again later (4 times at most); songs that were "to pick by hand" before are asked
+    from a place you turn on now.
+  - With `upgrades` (on), a lossy file from YouTube Music or TIDAL is swapped for FLAC from Soulseek later, when
+    slskd is set up.
+- **The kill switch covers them:** with `downloads_require_vpn`, YouTube Music and TIDAL are only asked through
+  `proxy` (your VPN's proxy), and wait while the VPN check fails or no proxy is set. Without the kill switch they
+  use `proxy` when it's set, else the server's own connection.
+- Podium › Status shows the places songs are downloaded from, in order, and what each is missing (the program, the
+  sign-in, the API key, the proxy); "Songs asked for" shows where each came from. `getRequests` (`encore.requests`)
+  gives `sources` and each request's `source`.
+- The Docker image has yt-dlp (with deno, which it needs for YouTube) and tiddl. Other installs need them on PATH,
+  or `ytdlp` / `tiddl` saying where they are; `ytdlp_args` adds arguments (cookies, when YouTube asks to sign in).
 
 ### Changed
 - **Lists travel at a fifth of the size.** Answers that are text (JSON, XML and the pages: Podium, the player, Jam,
@@ -12,6 +37,10 @@ What changed in each release, newest first. The full notes for each are on the
   being asked. A page of 500 songs is 116 KB on the wire instead of 557 KB, so copying a 20,000-song library moves
   about 5 MB, not 22 MB. Music, pictures and downloads go out exactly as before (they are compressed already), and
   so do answers under 1 KB and the event stream. An app that doesn't ask gets what it always got.
+
+### Unchanged
+- Nothing is asked from YouTube Music or TIDAL until you turn them on; with both off, downloads work exactly as in
+  1.11. The upgrade only adds to the database (migration 34: where each song came from).
 
 ## 1.11.0 (2026-12-16)
 

@@ -32,6 +32,8 @@
 - **Gets music you don't have, if you want it** (everything else works without it):
   - Prelude sets the downloader up as one Docker container, optionally inside a VPN;
   - search shows what you don't have, and hearting fetches it from Soulseek through slskd (**Stagehand**);
+  - or from YouTube Music (yt-dlp) and TIDAL (tiddl, with your own TIDAL account), in the order you choose, each
+    usable without the others;
   - songs you only try out come and go as **Auditions**;
   - Lidarr's wanted albums too.
 - **Made for you, no AI needed:** a daily mix from what you play; Discover Weekly, Release Radar, Daily Mixes and the

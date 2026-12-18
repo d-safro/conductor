@@ -30,11 +30,21 @@ backup_keep = 7
 
 # Downloads are optional: everything else works without them. `conductor setup downloads` sets one container up.
 # Songs you don't have (⬇, from Deezer) and downloading them through slskd. Filing needs write access to the music folder.
-# catalog = true   # default: on when slskd or Lidarr is set, off otherwise
+# catalog = true   # default: on when slskd, YouTube Music, TIDAL or Lidarr is set, off otherwise
 catalog_skip_clients = ["symfonium", "audiomuse"]   # AudioMuse analyses files: never songs you don't have
 # slskd_url = "http://127.0.0.1:5030"
 # slskd_api_key = "…"                       # or CONDUCTOR_SLSKD_API_KEY
 # slskd_downloads = "/srv/soulseek/complete"
+# More places to get the songs from, each asked in its turn (the ones that are set up; any works without the others):
+# YouTube Music through yt-dlp (lossy, quick), and TIDAL with your own account through tiddl (FLAC). Both programs are
+# in the Docker image; elsewhere install them. Sign tiddl in to TIDAL once with `conductor tidal login`.
+# youtube_music = true
+# ytdlp = "/usr/local/bin/yt-dlp"           # default: found on PATH
+# ytdlp_args = ["--cookies", "/data/youtube-cookies.txt"]   # when YouTube asks to sign in
+# tidal_downloads = true                    # also needs tidal_client_id / tidal_client_secret (below): to find the songs
+# tiddl = "/usr/local/bin/tiddl"            # default: found on PATH
+# tidal_quality = "high"                    # low · normal · high (FLAC) · max (FLAC, up to 24-bit 192 kHz)
+# download_order = ["tidal", "soulseek", "youtube"]   # who is asked first, then next (the default)
 # import_library = "Music"
 # Songs you play but don't have: deleted this many hours after they arrive unless kept; at most this many a day.
 trial_hours = 24
@@ -74,7 +84,8 @@ discovery = ["weekly-exploration", "weekly-jams", "daily-jams"]
 # (slskd inside gluetun, set up by Prelude) or "proxy" (Conductor's own download traffic through `proxy`)
 # vpn = "none"
 # vpn_check_url = "http://127.0.0.1:8000/v1/publicip/ip"   # gluetun's control server; key in secrets.toml (vpn_check_key)
-# downloads_require_vpn = true          # the kill switch: downloads wait while the VPN check fails
+# downloads_require_vpn = true          # the kill switch: downloads wait while the VPN check fails (YouTube Music and
+#                                       # TIDAL then only go through `proxy`)
 # vpn_port_sync = false                 # keep slskd's listen port on the VPN's forwarded port
 # proxy = "socks5h://127.0.0.1:1080"    # (in secrets.toml when it has a password)
 # proxy_metadata = false                # covers and lyrics through the proxy too
@@ -84,7 +95,7 @@ discovery = ["weekly-exploration", "weekly-jams", "daily-jams"]
 # Imports from Last.fm (scrobbles and loved songs by user name) need a free API key: last.fm/api/account/create
 # lastfm_api_key = "…"                       # or CONDUCTOR_LASTFM_API_KEY
 # Playlists and albums by pasting their link: Spotify, Apple Music and Deezer need nothing; TIDAL needs its free
-# API key (developer.tidal.com, "Create new app")
+# API key (developer.tidal.com, "Create new app"). Finding songs to download from TIDAL (tidal_downloads) needs it too.
 # tidal_client_id = "…"
 # tidal_client_secret = "…"                  # in secrets.toml
 # tidal_country = "US"

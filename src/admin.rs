@@ -196,7 +196,8 @@ async fn status(State(st): State<Shared>, h: HeaderMap) -> Response {
         "onTrial": count(&st, "SELECT COUNT(*) FROM request WHERE trial = 1").await,
         "lidarr": count(&st, "SELECT COUNT(*) FROM lidarr_grab WHERE status != 'done'").await,
         "vpn": crate::vpn::status(&st), "downloadsPaused": crate::vpn::paused(&st), "requireVpn": st.cfg.downloads_require_vpn,
-        "services": { "slskd": set(&st.cfg.slskd_url), "lidarr": set(&st.cfg.lidarr_url), "audiomuse": set(&st.cfg.audiomuse_url),
+        "sources": crate::catalog::sources::status(&st).await,
+        "services": { "slskd": set(&st.cfg.slskd_url), "youtube music": st.cfg.youtube_music, "tidal": st.cfg.tidal_downloads, "lidarr": set(&st.cfg.lidarr_url), "audiomuse": set(&st.cfg.audiomuse_url),
                       "jam": set(&st.cfg.jam_public_url), "catalog": st.cfg.catalog, "lyrics": st.cfg.lyrics_online, "covers": st.cfg.covers_fetch },
     }))
     .into_response()
@@ -223,12 +224,14 @@ struct ReqRow {
     local_id: Option<String>,
     asked_at: i64,
     slsk_user: Option<String>,
+    /// where it came from: soulseek · youtube · tidal
+    source: Option<String>,
 }
 
 async fn requests(State(st): State<Shared>, h: HeaderMap) -> Response {
     need_admin!(st, h, false);
     let rows: Vec<ReqRow> = sqlx::query_as(
-        "SELECT key, title, artists_json, status, searches, trial, rel, local_id, asked_at, slsk_user FROM request ORDER BY asked_at DESC LIMIT 500",
+        "SELECT key, title, artists_json, status, searches, trial, rel, local_id, asked_at, slsk_user, source FROM request ORDER BY asked_at DESC LIMIT 500",
     )
     .fetch_all(&st.db)
     .await
