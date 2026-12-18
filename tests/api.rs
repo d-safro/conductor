@@ -1366,7 +1366,8 @@ async fn songs_on_trial_kept() {
     s.ok("star", &[("id", &local)]).await;
     wait_for(async || s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.flac").is_file(), "the kept song to move")
         .await;
-    assert!(!s.music.join("Trial").join("Talking Heads").exists(), "empty Trial folders are removed");
+    // (the folder goes a moment after the file has moved: on Windows that moment can be seen)
+    wait_for(async || !s.music.join("Trial").join("Talking Heads").exists(), "empty Trial folders to be removed").await;
     wait_for(
         async || s.ok("getPlaylist", &[("id", &pid)]).await["playlist"]["entry"].as_array().is_none_or(|e| e.is_empty()),
         "On trial to empty",
