@@ -1,0 +1,98 @@
+{
+  "songTags": [
+    "object"
+  ],
+  "songTags.albumId": [
+    "string"
+  ],
+  "songTags.albumSongs": [
+    "number"
+  ],
+  "songTags.before": [
+    "object"
+  ],
+  "songTags.before.album": [
+    "string"
+  ],
+  "songTags.before.title": [
+    "string"
+  ],
+  "songTags.before.year": [
+    "number"
+  ],
+  "songTags.canEdit": [
+    "boolean"
+  ],
+  "songTags.canUndo": [
+    "boolean"
+  ],
+  "songTags.changed": [
+    "number"
+  ],
+  "songTags.coverArt": [
+    "string"
+  ],
+  "songTags.duration": [
+    "number"
+  ],
+  "songTags.edited": [
+    "boolean"
+  ],
+  "songTags.id": [
+    "string"
+  ],
+  "songTags.ignored": [
+    "boolean"
+  ],
+  "songTags.inFile": [
+    "boolean"
+  ],
+  "songTags.keptOnServer": [
+    "number"
+  ],
+  "songTags.library": [
+    "string"
+  ],
+  "songTags.note": [
+    "string"
+  ],
+  "songTags.path": [
+    "string"
+  ],
+  "songTags.problems": [
+    "array"
+  ],
+  "songTags.problems[]": [
+    "string"
+  ],
+  "songTags.suffix": [
+    "string"
+  ],
+  "songTags.tags": [
+    "object"
+  ],
+  "songTags.tags.album": [
+    "string"
+  ],
+  "songTags.tags.albumArtist": [
+    "string"
+  ],
+  "songTags.tags.artist": [
+    "string"
+  ],
+  "songTags.tags.genre": [
+    "string"
+  ],
+  "songTags.tags.title": [
+    "string"
+  ],
+  "songTags.tags.track": [
+    "number"
+  ],
+  "songTags.tags.year": [
+    "number"
+  ],
+  "songTags.writesFiles": [
+    "boolean"
+  ]
+}

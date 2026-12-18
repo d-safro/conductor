@@ -142,6 +142,9 @@ async fn forget(st: &AppState, ids: &[String]) -> Result<Vec<(String, String)>, 
     let mut changed = vec![];
     for id in ids {
         sqlx::query("UPDATE track SET missing_since = ? WHERE id = ?").bind(now()).bind(id).execute(&mut *tx).await?;
+        // (details fixed by hand were this file's: another file at its place starts as its own tags say)
+        sqlx::query("DELETE FROM tag_edit WHERE track_id = ?").bind(id).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM tag_ignore WHERE track_id = ?").bind(id).execute(&mut *tx).await?;
         // downloaded by Conductor: not fetched again (unless it's brought back from "set aside"), and not hearted or
         // added to a playlist when it would arrive
         let keys: Vec<String> =

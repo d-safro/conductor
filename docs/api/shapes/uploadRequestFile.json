@@ -1,0 +1,104 @@
+{
+  "request": [
+    "object"
+  ],
+  "request.actions": [
+    "array"
+  ],
+  "request.album": [
+    "string"
+  ],
+  "request.arrived": [
+    "string"
+  ],
+  "request.artist": [
+    "string"
+  ],
+  "request.artists": [
+    "array"
+  ],
+  "request.artists[]": [
+    "string"
+  ],
+  "request.asked": [
+    "string"
+  ],
+  "request.canMatch": [
+    "boolean"
+  ],
+  "request.duration": [
+    "number"
+  ],
+  "request.file": [
+    "string"
+  ],
+  "request.folder": [
+    "string"
+  ],
+  "request.found": [
+    "boolean"
+  ],
+  "request.from": [
+    "string"
+  ],
+  "request.id": [
+    "string"
+  ],
+  "request.kept": [
+    "boolean"
+  ],
+  "request.manual": [
+    "boolean"
+  ],
+  "request.note": [
+    "string"
+  ],
+  "request.path": [
+    "string"
+  ],
+  "request.progress": [
+    "number"
+  ],
+  "request.query": [
+    "string"
+  ],
+  "request.reasons": [
+    "array"
+  ],
+  "request.reasons[]": [
+    "string"
+  ],
+  "request.searches": [
+    "number"
+  ],
+  "request.songId": [
+    "string"
+  ],
+  "request.source": [
+    "string"
+  ],
+  "request.state": [
+    "string"
+  ],
+  "request.title": [
+    "string"
+  ],
+  "request.transfer": [
+    "string"
+  ],
+  "request.trial": [
+    "boolean"
+  ],
+  "request.type": [
+    "string"
+  ],
+  "request.upgrading": [
+    "boolean"
+  ],
+  "request.users": [
+    "array"
+  ],
+  "request.users[]": [
+    "string"
+  ]
+}

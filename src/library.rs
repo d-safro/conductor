@@ -210,7 +210,7 @@ fn first_num(s: &str) -> Option<i64> {
 /// ID3 text that is really UTF-8 but marked as Latin-1, as some taggers wrote it: «Андрей» shows as "Ð\u{90}Ð½Ð´ÑÐµÐ¹".
 /// Taken back to its bytes and read as UTF-8 when every character fits in a byte, some are past ASCII, and the
 /// bytes are valid UTF-8 (text that really is Latin-1 almost never is: "é" alone isn't, it needs "Ã©").
-fn utf8_mojibake(s: &str) -> Option<String> {
+pub(crate) fn utf8_mojibake(s: &str) -> Option<String> {
     if s.is_ascii() || s.chars().any(|c| c as u32 > 0xff) {
         return None;
     }
@@ -223,7 +223,7 @@ fn utf8_mojibake(s: &str) -> Option<String> {
 /// nothing in it is past U+00FF, every non-ASCII character is one that Latin-1 shows for a Cyrillic letter
 /// (U+00C0–U+00FF, and U+00A8 / U+00B8 for Ё / ё), and there are at least two of them and more than the ASCII
 /// letters. So "Beyoncé", "Sigur Rós" or "Mötley Crüe" (an accent among ASCII letters) stay as they are.
-fn cp1251_mojibake(s: &str) -> Option<String> {
+pub(crate) fn cp1251_mojibake(s: &str) -> Option<String> {
     let cyrillic = |c: char| matches!(c, '\u{c0}'..='\u{ff}' | '\u{a8}' | '\u{b8}');
     let (mut high, mut ascii_letters) = (0, 0);
     for c in s.chars() {
@@ -551,6 +551,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         .map(|(r, s, m, x)| (r, (s, m, x)))
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
+        let overrides = crate::tags::kept_here(db, *lib_id).await?;
 
         let changed: Vec<FileStat> = files
             .iter()
@@ -572,59 +573,19 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             if status.count.fetch_add(1, Ordering::Relaxed) % 50 == 49 {
                 status.changed.notify_waiters();
             }
-            let suffix = Path::new(&f.rel).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let id = ids.track(*lib_id, &f.rel);
+            let mut over = None;
+            if let Some(o) = overrides.get(&f.rel) {
+                // details fixed by hand that couldn't be written into the file: put over what the file says
+                let mut fixed = m.clone();
+                crate::tags::put_over(&mut fixed, o);
+                over = Some(fixed);
+            }
             if known.contains_key(&f.rel) {
                 rep.updated += 1
             } else {
                 rep.added += 1
             }
-            sqlx::query(
-                "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
-                    duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
-                    has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, missing_since)
-                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
-                 ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
-                    content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
-                    bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
-                    sort_title=excluded.sort_title, artist_id=excluded.artist_id, artist_name=excluded.artist_name,
-                    album_id=excluded.album_id, album_name=excluded.album_name, disc=excluded.disc, number=excluded.number,
-                    year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
-                    has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
-                    rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-                    rg_album_peak=excluded.rg_album_peak, missing_since=NULL",
-            )
-            .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
-            .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
-            .bind(&m.title).bind(sort_key(&m.title)).bind(ids.artist(&m.artist)).bind(&m.artist)
-            .bind(ids.album(&m.album_group, &m.album_raw)).bind(&m.album).bind(m.disc).bind(m.number).bind(m.year)
-            .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
-            .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
-            .execute(&mut *tx)
-            .await?;
-            for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
-                sqlx::query(
-                    "INSERT INTO artist (id, name, sort_name, mbid) VALUES (?,?,?,?)
-                             ON CONFLICT(id) DO UPDATE SET mbid = COALESCE(excluded.mbid, artist.mbid)",
-                )
-                .bind(ids.artist(name))
-                .bind(name)
-                .bind(sort_key(name))
-                .bind(mbid)
-                .execute(&mut *tx)
-                .await?;
-            }
-            let aid = ids.album(&m.album_group, &m.album_raw);
-            sqlx::query(
-                "INSERT INTO album (id, name, sort_name, artist_id, artist_name, year, genre, mbid, compilation, created_at)
-                 VALUES (?,?,?,?,?,?,?,?,?,?)
-                 ON CONFLICT(id) DO UPDATE SET created_at = MIN(album.created_at, excluded.created_at), year = COALESCE(excluded.year, album.year), genre = COALESCE(excluded.genre, album.genre),
-                    mbid = COALESCE(excluded.mbid, album.mbid), compilation = MAX(album.compilation, excluded.compilation)",
-            )
-            .bind(&aid).bind(&m.album).bind(sort_key(&m.album)).bind(ids.artist(&m.album_artist)).bind(m.album_group.trim())
-            .bind(m.year).bind(&m.genre).bind(&m.album_mbid).bind(m.compilation).bind(f.mtime.clamp(0, now))
-            .execute(&mut *tx)
-            .await?;
+            store(&mut tx, &ids, *lib_id, f, over.as_ref().unwrap_or(m), now).await?;
         }
 
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
@@ -650,6 +611,87 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+/// One song as its file and tags have it, written to the database (new, or over what was known), with its artists
+/// and album.
+async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &FileStat, m: &Meta, now: i64) -> Result<()> {
+    let suffix = Path::new(&f.rel).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let id = ids.track(lib_id, &f.rel);
+    sqlx::query(
+        "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
+            duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
+            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, missing_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+         ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
+            content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
+            bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
+            sort_title=excluded.sort_title, artist_id=excluded.artist_id, artist_name=excluded.artist_name,
+            album_id=excluded.album_id, album_name=excluded.album_name, disc=excluded.disc, number=excluded.number,
+            year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
+            has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
+            rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
+            rg_album_peak=excluded.rg_album_peak, missing_since=NULL",
+    )
+    .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
+    .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
+    .bind(&m.title).bind(sort_key(&m.title)).bind(ids.artist(&m.artist)).bind(&m.artist)
+    .bind(ids.album(&m.album_group, &m.album_raw)).bind(&m.album).bind(m.disc).bind(m.number).bind(m.year)
+    .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
+    .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
+    .execute(&mut *tx)
+    .await?;
+    for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
+        sqlx::query(
+            "INSERT INTO artist (id, name, sort_name, mbid) VALUES (?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET mbid = COALESCE(excluded.mbid, artist.mbid)",
+        )
+        .bind(ids.artist(name))
+        .bind(name)
+        .bind(sort_key(name))
+        .bind(mbid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let aid = ids.album(&m.album_group, &m.album_raw);
+    sqlx::query(
+        "INSERT INTO album (id, name, sort_name, artist_id, artist_name, year, genre, mbid, compilation, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET created_at = MIN(album.created_at, excluded.created_at), year = COALESCE(excluded.year, album.year), genre = COALESCE(excluded.genre, album.genre),
+            mbid = COALESCE(excluded.mbid, album.mbid), compilation = MAX(album.compilation, excluded.compilation)",
+    )
+    .bind(&aid).bind(&m.album).bind(sort_key(&m.album)).bind(ids.artist(&m.album_artist)).bind(m.album_group.trim())
+    .bind(m.year).bind(&m.genre).bind(&m.album_mbid).bind(m.compilation).bind(f.mtime.clamp(0, now))
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// One file read again now (its tags were changed by hand), with `over` put over what it says (details that
+/// couldn't be written into it). Its id, or None when the file isn't there. The counts are the caller's to refresh.
+pub async fn reread_file(db: &Db, lib_id: i64, root: &Path, rel: &str, over: Option<&serde_json::Map<String, serde_json::Value>>) -> Result<Option<String>> {
+    let mut abs = root.to_path_buf();
+    for part in rel.split('/') {
+        abs.push(part);
+    }
+    let Ok(md) = tokio::fs::metadata(&abs).await else { return Ok(None) };
+    if !md.is_file() {
+        return Ok(None);
+    }
+    let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let f = FileStat { rel: rel.to_string(), abs: abs.clone(), size: md.len() as i64, mtime };
+    let mut m = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_meta(&abs))).unwrap_or_else(|_| untagged(&abs))
+    })
+    .await?;
+    if let Some(o) = over {
+        crate::tags::put_over(&mut m, o);
+    }
+    let ids = Ids::load(db).await?;
+    let mut tx = db.begin().await?;
+    store(&mut tx, &ids, lib_id, &f, &m, db::now()).await?;
+    tx.commit().await?;
+    Ok(Some(ids.track(lib_id, rel)))
 }
 
 /// Album and artist totals from the songs that are present.

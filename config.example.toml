@@ -117,6 +117,9 @@ discovery = ["weekly-exploration", "weekly-jams", "daily-jams"]
 # Artist biographies and album notes from MusicBrainz → Wikidata → Wikipedia (no key), kept once found
 # info_online = true
 # info_lang = "en"                         # Wikipedia's language; English when there's no page in it
+# Suggested fixes for a song's details (Fix details) looked up at Deezer and MusicBrainz; false: only what
+# Conductor can tell by itself
+# tags_online = true
 
 [[libraries]]
 name = "Music"

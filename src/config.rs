@@ -190,6 +190,9 @@ pub struct Config {
     /// Artist biographies and album notes (MusicBrainz → Wikidata → Wikipedia, pictures from the Cover Art
     /// Archive): looked up when an app first asks, then kept. `info_lang` is Wikipedia's language code.
     pub info_online: bool,
+    /// Suggested fixes for a song's details, looked up at Deezer and MusicBrainz when you ask for them (Fix
+    /// details). Off: only what Conductor can tell by itself (the file's name, the rest of your library).
+    pub tags_online: bool,
     /// Imports from Last.fm (scrobbles and loved songs by username) need an API key (last.fm/api/account/create).
     pub lastfm_url: String,
     pub lastfm_api_key: Option<String>,
@@ -343,6 +346,7 @@ impl Default for Config {
             musicbrainz_url: "https://musicbrainz.org/ws/2".into(),
             concerts: true,
             info_online: true,
+            tags_online: true,
             lastfm_url: "https://ws.audioscrobbler.com/2.0".into(),
             lastfm_api_key: None,
             lastfm_secret: None,
@@ -617,7 +621,7 @@ pub const ENV_EXPLICIT: &[&str] = &[
     "LIDARR_API_KEY", "LIDARR_DOWNLOADS", "LIDARR_URL", "LISTEN", "LISTENBRAINZ_TOKEN", "LISTENBRAINZ_USER", "LYRICS_ONLINE",
     "MIXINFO_DIR", "MUSIC", "OLLAMA_URL", "PODCAST_CLEAN_DAYS", "PODCAST_DIR", "PODCAST_KEEP", "PODCAST_LOCAL", "READ_ONLY",
     "SCAN_INTERVAL_MIN", "SCAN_THREADS", "SENTINEL", "SLSKD_API_KEY", "SLSKD_DOWNLOADS", "SLSKD_INCOMPLETE", "SLSKD_URL", "SONGID_URL",
-    "TRANSLATE_MODEL", "UPGRADES", "VPN", "VPN_IP_URL",
+    "TAGS_ONLINE", "TRANSLATE_MODEL", "UPGRADES", "VPN", "VPN_IP_URL",
     // not settings: read elsewhere
     "ADMIN_USER", "ADMIN_PASSWORD", "PASSWORD", "IMPORT_PASSWORD", "ND_PASSWORD_KEY",
 ];
@@ -785,6 +789,9 @@ impl Config {
         }
         if let Ok(v) = var("INFO_ONLINE") {
             c.info_online = v != "0" && v != "false";
+        }
+        if let Ok(v) = var("TAGS_ONLINE") {
+            c.tags_online = v != "0" && v != "false";
         }
         if let Ok(v) = var("DJ_VOICE_URL") {
             c.dj_voice_url = Some(v).filter(|v| !v.is_empty());

@@ -1,0 +1,104 @@
+{
+  "tagProblems": [
+    "object"
+  ],
+  "tagProblems.counts": [
+    "object"
+  ],
+  "tagProblems.counts.artistInTitle": [
+    "number"
+  ],
+  "tagProblems.counts.garbled": [
+    "number"
+  ],
+  "tagProblems.counts.junk": [
+    "number"
+  ],
+  "tagProblems.counts.noAlbum": [
+    "number"
+  ],
+  "tagProblems.counts.noArtist": [
+    "number"
+  ],
+  "tagProblems.counts.noTitle": [
+    "number"
+  ],
+  "tagProblems.counts.numberInTitle": [
+    "number"
+  ],
+  "tagProblems.counts.spelling": [
+    "number"
+  ],
+  "tagProblems.ignored": [
+    "number"
+  ],
+  "tagProblems.offset": [
+    "number"
+  ],
+  "tagProblems.song": [
+    "array"
+  ],
+  "tagProblems.song[]": [
+    "object"
+  ],
+  "tagProblems.song[].coverArt": [
+    "string"
+  ],
+  "tagProblems.song[].duration": [
+    "number"
+  ],
+  "tagProblems.song[].fix": [
+    "object"
+  ],
+  "tagProblems.song[].fix.album": [
+    "string"
+  ],
+  "tagProblems.song[].fix.albumArtist": [
+    "string"
+  ],
+  "tagProblems.song[].fix.artist": [
+    "string"
+  ],
+  "tagProblems.song[].fix.title": [
+    "string"
+  ],
+  "tagProblems.song[].fix.track": [
+    "number"
+  ],
+  "tagProblems.song[].fix.year": [
+    "number"
+  ],
+  "tagProblems.song[].id": [
+    "string"
+  ],
+  "tagProblems.song[].path": [
+    "string"
+  ],
+  "tagProblems.song[].problems": [
+    "array"
+  ],
+  "tagProblems.song[].problems[]": [
+    "string"
+  ],
+  "tagProblems.song[].tags": [
+    "object"
+  ],
+  "tagProblems.song[].tags.album": [
+    "string"
+  ],
+  "tagProblems.song[].tags.albumArtist": [
+    "string"
+  ],
+  "tagProblems.song[].tags.artist": [
+    "string"
+  ],
+  "tagProblems.song[].tags.title": [
+    "string"
+  ],
+  "tagProblems.song[].tags.track": [
+    "number"
+  ],
+  "tagProblems.total": [
+    "number"
+  ]
+}

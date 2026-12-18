@@ -15,6 +15,7 @@ mod removal;
 pub use removal::remove_for_good;
 mod requests_api;
 mod scrobbling;
+mod tags_api;
 pub(crate) mod media;
 mod native;
 pub mod podcasts;
@@ -149,6 +150,26 @@ fn cors() -> tower_http::cors::CorsLayer {
         .max_age(std::time::Duration::from_secs(86400))
 }
 
+/// Answers that are text (JSON, XML, the pages) go out gzipped to an app that says it reads gzip: a list of albums
+/// or songs is about a tenth the size. Only those types, by name: music, pictures and downloads are compressed
+/// already, and the event stream must not wait in a compressor. Small answers aren't worth it. The fastest level:
+/// nearly all of the saving for a fraction of the work, on a small server too.
+pub(crate) fn compression() -> tower_http::compression::CompressionLayer<impl tower_http::compression::Predicate> {
+    use tower_http::compression::{CompressionLayer, CompressionLevel, Predicate, predicate::SizeAbove};
+    #[derive(Clone, Copy)]
+    struct Text;
+    impl Predicate for Text {
+        fn should_compress<B: axum::body::HttpBody>(&self, r: &axum::http::Response<B>) -> bool {
+            let ct = r.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+            matches!(
+                ct.split(';').next().unwrap_or("").trim(),
+                "application/json" | "application/xml" | "text/xml" | "text/html" | "text/plain" | "image/svg+xml"
+            )
+        }
+    }
+    CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(SizeAbove::new(1024).and(Text))
+}
+
 pub fn router(state: Shared) -> Router {
     let rest = Router::new()
         .route("/rest/audiomuse/{*endpoint}", any(sonic::passthrough))
@@ -169,6 +190,7 @@ pub fn router(state: Shared) -> Router {
             h.entry("referrer-policy").or_insert(axum::http::HeaderValue::from_static("same-origin"));
             r
         }))
+        .layer(compression())
         .with_state(state)
 }
 
@@ -318,7 +340,7 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
     let mut body = axum::body::Bytes::new();
     let is_post = req.method() == Method::POST;
     let mut upload: Option<Body> = None;
-    if is_post && method == "importUpload" {
+    if is_post && (method == "importUpload" || method == "uploadRequestFile") {
         // the body is the export, whatever it's labelled as; read only once the login is checked (it can be large)
         upload = Some(req.into_body());
     } else if is_post && method == "identifySong" {
@@ -365,7 +387,10 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
     };
     let client = p.get("c").unwrap_or("").to_string();
     if let Some(b) = upload {
-        let r = imports::upload(&st, &user, p.get("name").unwrap_or("export.zip"), b).await;
+        let r = match method.as_str() {
+            "uploadRequestFile" => requests_api::upload(&st, &user, &p, b).await,
+            _ => imports::upload(&st, &user, p.get("name").unwrap_or("export.zip"), b).await,
+        };
         return render(fmt, r);
     }
     let scope = Scope::of(&st.db, &user.id, user.own_library).await;
@@ -457,11 +482,18 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.scrobbling", "versions": [1] },
             { "name": "encore.forYou", "versions": [1] },
             { "name": "encore.events", "versions": [1] },
-            { "name": "encore.requests", "versions": [1] },
+            { "name": "encore.requests", "versions": [1, 2] },
             { "name": "encore.removeSongs", "versions": [1] },
             { "name": "encore.search", "versions": [1] },
             { "name": "encore.library", "versions": [1] },
+            { "name": "encore.tags", "versions": [1] },
         ] })),
+        "getSongTags" => tags_api::get_song_tags(c).await,
+        "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
+        "setSongTags" => tags_api::set_song_tags(c).await,
+        "undoSongTags" => tags_api::undo_song_tags(c).await,
+        "getTagProblems" => tags_api::get_tag_problems(c).await,
+        "ignoreTagProblems" => tags_api::ignore_tag_problems(c).await,
         "getMusicFolders" => browse::music_folders(c).await,
         "getArtists" => browse::artists(c, false).await,
         "getIndexes" => browse::artists(c, true).await,
@@ -572,6 +604,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "setRequestAside" => requests_api::set_request_aside(c).await,
         "searchRequestFiles" => requests_api::search_request_files(c).await,
         "pickRequestFile" => requests_api::pick_request_file(c).await,
+        "matchRequest" => requests_api::match_request(c).await,
         "getLibrary" => library::get(c).await,
         "addToLibrary" => library::add(c).await,
         "removeFromLibrary" => library::remove(c).await,

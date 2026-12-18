@@ -46,6 +46,23 @@ What changed in each release, newest first. The full notes for each are on the
     (`downloads_require_vpn`) holds it: nothing is added while the VPN check fails.
   - Podium › Status says when songs can play from a torrent, and what's wrong with Prowlarr or qBittorrent when
     something is.
+- **Fix a song's details by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year and
+  genre, for one song or with the album's details on all its songs. The change is written into the file's own tags,
+  so every app sees it; on a read-only server it's kept on the server instead. The song keeps its id, hearts, plays
+  and playlists, and **undo** brings back what the file said before.
+- **Suggested fixes**, the likeliest first: what was asked for when the song was downloaded, Deezer, MusicBrainz,
+  Conductor's own rules ("Artist - Title" as the title, a track number in it, "(Official Video)", garbled letters),
+  how the rest of your library spells it, and the file's name and folders. Or look it up by your own words.
+  `tags_online = false` turns the lookups off.
+- **The songs whose details look wrong**, listed with the fix the rules would make, to apply in one go or to leave
+  as they are.
+- **A song that wasn't found, settled by hand** (`encore.requests` version 2): "I already have it" (`matchRequest`)
+  says which song in your library is the one you asked for; it's hearted and added to the playlists it was meant
+  for, and nothing is downloaded. An admin can also send a file of their own (`uploadRequestFile`). Neither needs
+  slskd. Searching Soulseek your own way and picking a file is as it was.
+- Podium: a "Fix details" tab, and "I already have it" and "Send this file" under "Pick by hand".
+- For apps: `getSongTags`, `getTagSuggestions`, `setSongTags`, `undoSongTags`, `getTagProblems`,
+  `ignoreTagProblems`; `canMatch` and the `upload` action on requests; the `songsChanged` event.
 
 ### Changed
 - **Soulseek downloads are there sooner.** A search's results are used the moment it ends (the 12-second gap
@@ -55,8 +72,9 @@ What changed in each release, newest first. The full notes for each are on the
 
 ### Unchanged
 - Nothing plays from YouTube Music unless `youtube_music` is on, nothing is read from slskd's incomplete folder
-  unless `slskd_incomplete` is set, and Prowlarr and qBittorrent aren't asked anything unless they're set. No
-  change to the database.
+  unless `slskd_incomplete` is set, and Prowlarr and qBittorrent aren't asked anything unless they're set.
+- Nothing is retagged by itself: a file changes only when an admin says so, one song (or one album) at a time. The
+  upgrade only adds two tables to the database (migration 35).
 
 ## 1.12.0 (2026-12-17)
 
@@ -84,6 +102,13 @@ What changed in each release, newest first. The full notes for each are on the
   gives `sources` and each request's `source`.
 - The Docker image has yt-dlp (with deno, which it needs for YouTube) and tiddl. Other installs need them on PATH,
   or `ytdlp` / `tiddl` saying where they are; `ytdlp_args` adds arguments (cookies, when YouTube asks to sign in).
+
+### Changed
+- **Lists travel at a fifth of the size.** Answers that are text (JSON, XML and the pages: Podium, the player, Jam,
+  shared links) are sent gzipped to any app or browser that says it reads gzip, which Encore and browsers do without
+  being asked. A page of 500 songs is 116 KB on the wire instead of 557 KB, so copying a 20,000-song library moves
+  about 5 MB, not 22 MB. Music, pictures and downloads go out exactly as before (they are compressed already), and
+  so do answers under 1 KB and the event stream. An app that doesn't ask gets what it always got.
 
 ### Unchanged
 - Nothing is asked from YouTube Music or TIDAL until you turn them on; with both off, downloads work exactly as in
