@@ -77,6 +77,10 @@ pub struct Config {
     /// More arguments for every yt-dlp run, e.g. ["--cookies", "/data/youtube-cookies.txt"] when YouTube asks to
     /// sign in.
     pub ytdlp_args: Vec<String>,
+    /// Hear a song you don't have at once: it plays from YouTube Music (through yt-dlp, so `youtube_music` must be
+    /// on) while the copy to keep is still being downloaded from wherever `download_order` says. What was played is
+    /// kept only in the cache, for an hour or two; with this off, such a song waits until its download has arrived.
+    pub instant_play: bool,
     /// TIDAL as a place to get songs asked for, with your own TIDAL account, through tiddl (which must be installed,
     /// and signed in: `conductor tidal login`). Finding a song there needs TIDAL's API key (`tidal_client_id`,
     /// `tidal_client_secret`). Fetched over Conductor's own connection, or through `proxy` (an HTTP one) when set.
@@ -259,6 +263,7 @@ impl Default for Config {
             youtube_music: false,
             ytdlp: None,
             ytdlp_args: vec![],
+            instant_play: true,
             tidal_downloads: false,
             tiddl: None,
             tidal_quality: "high".into(),

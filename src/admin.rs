@@ -197,6 +197,8 @@ async fn status(State(st): State<Shared>, h: HeaderMap) -> Response {
         "lidarr": count(&st, "SELECT COUNT(*) FROM lidarr_grab WHERE status != 'done'").await,
         "vpn": crate::vpn::status(&st), "downloadsPaused": crate::vpn::paused(&st), "requireVpn": st.cfg.downloads_require_vpn,
         "sources": crate::catalog::sources::status(&st).await,
+        // songs you don't have play at once, while they're downloaded (only said where YouTube Music is on)
+        "instant": if st.cfg.youtube_music { let p = crate::catalog::instant::problem(&st); json!({ "on": p.is_none(), "problem": p.unwrap_or("") }) } else { Value::Null },
         "services": { "slskd": set(&st.cfg.slskd_url), "youtube music": st.cfg.youtube_music, "tidal": st.cfg.tidal_downloads, "lidarr": set(&st.cfg.lidarr_url), "audiomuse": set(&st.cfg.audiomuse_url),
                       "jam": set(&st.cfg.jam_public_url), "catalog": st.cfg.catalog, "lyrics": st.cfg.lyrics_online, "covers": st.cfg.covers_fetch },
     }))

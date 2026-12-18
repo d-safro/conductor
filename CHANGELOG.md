@@ -4,6 +4,34 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.13.0 (2026-12-18)
+
+### Added
+- **Instant play: a song you don't have is heard at once**, while the copy to keep is downloaded. With
+  `youtube_music = true`, playing a ⬇ song starts it from YouTube Music (through yt-dlp) within a few seconds, and
+  it plays as it arrives: the whole song from its beginning, with seeking, not the 30-second preview or silence.
+  The copy to keep still comes from the places in `download_order`, as before.
+  - When it's YouTube Music's turn in `download_order`, the file that was just played is the one that's kept (not
+    downloaded a second time). When TIDAL or Soulseek bring the song, what was played is thrown away.
+  - What's played is only ever in the cache (`cache/instant`), for two hours at most, and gone on a restart.
+  - The same care as for downloads: only YouTube Music's songs, the right title, artist and length, no live or
+    remix version unless asked; the kill switch (`downloads_require_vpn`) holds it too.
+  - A song that can't be played at once (YouTube Music doesn't have it, or doesn't answer within 25 seconds) waits
+    for its download as before. `instant_play = false` turns all of this off.
+  - For apps (`encore.catalog`): `stream` of a `dz-t-…` id gives the song itself; with `hold=true`, add
+    `instant=true` to get it (apps that only send `hold=true` get silence as before). `lookupSongs` says whether
+    the server plays songs at once (`instant`) and how each one is going (`instant`: finding, playing, failed).
+  - Podium › Status says whether songs you don't have play at once, and why not.
+
+### Changed
+- **Soulseek downloads are there sooner.** A search's results are used the moment it ends (the 12-second gap
+  between searches is waited out before the next search, not after this one: about 3 seconds each), and a
+  download that began in the last ten minutes is looked at every 2 seconds, not once every 30 (a finished song
+  was noticed 15 seconds late on average).
+
+### Unchanged
+- Nothing plays from YouTube Music unless `youtube_music` is on. No change to the database.
+
 ## 1.12.0 (2026-12-17)
 
 ### Added

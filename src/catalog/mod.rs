@@ -7,6 +7,7 @@
 pub mod acquire;
 pub mod albums;
 pub mod deezer;
+pub mod instant;
 pub mod lidarr;
 pub mod requests;
 pub mod sources;

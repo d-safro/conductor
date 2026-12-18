@@ -1503,6 +1503,214 @@ async fn songs_on_trial_expire() {
     assert_eq!(r["lookupSongs"]["song"][0]["status"], "limit");
 }
 
+/// yt-dlp for the songs played at once (catalog/instant.rs): a search answers search.jsonl; the run that plays a
+/// song says what the video is (info-<id>.json), writes the first 4096 bytes of audio.webm at once and the rest when
+/// the test lets it (the file `go`). Every run is a line in ytdlp.log.
+#[cfg(unix)]
+const YTDLP: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/ytdlp.log"
+out=""; prev=""; last=""
+for a in "$@"; do
+  [ "$prev" = "-P" ] && out="${a#home:}"
+  prev="$a"; last="$a"
+done
+id=${last##*v=}
+case " $* " in
+  *" --version "*) echo "2026.12.12" ;;
+  *" --flat-playlist "*) cat "$dir/search.jsonl" 2>/dev/null ;;
+  *" --print "*)
+    [ -f "$dir/info-$id.json" ] || { echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1; }
+    cat "$dir/info-$id.json"; echo
+    head -c 4096 "$dir/audio.webm" > "$out/song.webm"
+    while [ ! -f "$dir/go" ]; do sleep 0.05; done
+    tail -c +4097 "$dir/audio.webm" >> "$out/song.webm" ;;
+  *) echo "ERROR: not understood: $*" >&2; exit 2 ;;
+esac
+"#;
+
+/// The stand-in yt-dlp in a folder of its own, with three seconds of Opus in WebM (what YouTube Music gives) to
+/// hand over, found by a search for "Psycho Killer". None: this ffmpeg can't make such a file.
+#[cfg(unix)]
+fn instant_tools(dir: &Path) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-map_metadata", "-1", "-c:a", "libopus"])
+        .arg(tools.join("audio.webm"))
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        return None;
+    }
+    let audio = std::fs::read(tools.join("audio.webm")).unwrap();
+    assert!(audio.len() > 8192, "{}", audio.len());
+    std::fs::write(tools.join("yt-dlp"), YTDLP).unwrap();
+    std::fs::set_permissions(tools.join("yt-dlp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let found = [serde_json::json!({ "id": "LIVE0000001", "title": "Psycho Killer (Live)" }), serde_json::json!({ "id": "SONG0000001", "title": "Psycho Killer" })];
+    std::fs::write(tools.join("search.jsonl"), found.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+    let info = serde_json::json!({ "title": "Psycho Killer", "track": "Psycho Killer", "artists": ["Talking Heads"], "channel": "Talking Heads - Topic",
+        "album": "Talking Heads: 77", "duration": 3, "release_year": 1977, "ext": "webm", "acodec": "opus", "filesize": audio.len() });
+    std::fs::write(tools.join("info-SONG0000001.json"), info.to_string()).unwrap();
+    Some((tools, audio))
+}
+
+/// A song you don't have plays at once from YouTube Music, as it's downloaded, for every app that asks; what it was
+/// played from is the copy that's kept when YouTube Music's turn comes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_you_dont_have_plays_at_once() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else {
+        eprintln!("skipping: ffmpeg can't make Opus in WebM here");
+        return;
+    };
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let size = audio.len().to_string();
+
+    // an app that waits for the song itself (Encore before 1.27) still gets its silence, and nothing is fetched
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true")])).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg");
+    assert_eq!(r.bytes().await.unwrap().len(), 417 * (10 * 44_100 / 1152));
+    assert_eq!(log(), "");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["instant"], true, "{r}");
+    assert!(r["lookupSongs"]["song"][0].get("instant").is_none(), "nobody asked to hear it yet: {r}");
+
+    // Encore now: the song itself, from its first bytes, while the rest is still on its way
+    let mut playing = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert_eq!(playing.status(), 200);
+    let h = playing.headers();
+    assert_eq!((h["content-type"].to_str().unwrap(), h["content-length"].to_str().unwrap(), h["accept-ranges"].to_str().unwrap()), ("audio/webm", size.as_str(), "bytes"));
+    let mut heard = playing.chunk().await.unwrap().unwrap().to_vec();
+    assert!(!heard.is_empty() && heard.len() <= 4096 && heard[..] == audio[..heard.len()], "{}", heard.len());
+    assert!(matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Playing(_)), "its download isn't over");
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "playing", "{r}");
+    // someone else meanwhile, from another place in it: the same download, the bytes that are here already
+    let part = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=100-199").send().await.unwrap();
+    assert_eq!((part.status(), part.headers()["content-range"].to_str().unwrap()), (reqwest::StatusCode::PARTIAL_CONTENT, format!("bytes 100-199/{size}").as_str()));
+    assert_eq!(part.bytes().await.unwrap()[..], audio[100..200]);
+    // the rest arrives: the listener gets all of it, exactly as it came
+    std::fs::write(tools.join("go"), "").unwrap();
+    while let Some(more) = playing.chunk().await.unwrap() {
+        heard.extend_from_slice(&more);
+    }
+    assert!(heard == audio, "{} of {} bytes", heard.len(), audio.len());
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "the download to end").await;
+
+    // any app's plain stream: the song (not the 30-second preview); a seek gets the rest of the same file
+    let whole = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(whole.headers()["content-type"], "audio/webm");
+    assert!(whole.bytes().await.unwrap()[..] == audio[..]);
+    let rest = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=5000-").send().await.unwrap();
+    assert_eq!(rest.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
+    let beyond = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", format!("bytes={size}-")).send().await.unwrap();
+    assert_eq!(beyond.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+    // one search and one download, however often it was asked for; the live version was never looked at
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(runs[0].contains("--flat-playlist") && runs[0].ends_with("https://music.youtube.com/search?q=Talking+Heads+Psycho+Killer#songs"), "{runs:?}");
+    assert!(runs[1].contains("-f bestaudio/best --no-part --fixup never --print before_dl:%()j") && runs[1].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    // hearing it asks for nothing by itself: what's kept is what was asked for (a heart, a playlist, a trial)
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(asked, 0);
+
+    // hearted: YouTube Music is the only place here, and gives the copy it was played from, not a second download
+    s.ok("star", &[("id", "dz-t-900")]).await;
+    tokio::spawn(conductor::catalog::acquire::worker(s.st.clone()));
+    let mut local = String::new();
+    wait_for(
+        async || {
+            local = s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["song"][0]["songId"].as_str().unwrap_or("").to_string();
+            !local.is_empty()
+        },
+        "the song to arrive",
+    )
+    .await;
+    let file = s.music.join("Songs/Talking Heads/Talking Heads - Psycho Killer.opus");
+    assert!(file.is_file(), "Opus out of its WebM, as a download from YouTube Music is");
+    let m = library::read_meta(&file);
+    assert_eq!((m.title.as_str(), m.artist.as_str(), m.album.as_str(), m.year), ("Psycho Killer", "Talking Heads", "Talking Heads: 77", Some(1977)));
+    let from: (String, String) = sqlx::query_as("SELECT source, slsk_file FROM request WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(from, ("youtube".into(), "SONG0000001".into()));
+    assert_eq!(log().lines().count(), 2, "nothing was downloaded twice: {}", log());
+    // a play that began from the copy it was heard from goes on from it; the song by its own id is your file
+    let rest = s.http.get(s.url("stream", &[("id", "dz-t-900")])).header("Range", "bytes=5000-").send().await.unwrap();
+    assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
+    let mine = s.http.get(s.url("stream", &[("id", &local)])).send().await.unwrap();
+    assert_eq!(mine.bytes().await.unwrap()[..], std::fs::read(&file).unwrap()[..]);
+}
+
+/// Where a song can't be played at once, everything is as it was: silence for the app that waits, the preview for
+/// the others, and `lookupSongs` says so.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_that_cant_play_at_once_waits_as_before() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, _)) = instant_tools(tmp.path()) else { return };
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let silence = 417 * (10 * 44_100 / 1152);
+    let held = async |s: &Server| {
+        let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+        (r.headers()["content-type"].to_str().unwrap().to_string(), r.bytes().await.unwrap().len())
+    };
+
+    // YouTube Music has only a live version of it
+    std::fs::write(tools.join("search.jsonl"), "{\"id\": \"LIVE0000001\", \"title\": \"Psycho Killer (Live)\"}\n").unwrap();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900")]).await;
+    assert_eq!((&r["lookupSongs"]["instant"], &r["lookupSongs"]["song"][0]["instant"]), (&serde_json::json!(true), &serde_json::json!("failed")), "{r}");
+    let pv = s.http.get(s.url("stream", &[("id", "dz-t-900")])).send().await.unwrap();
+    assert_eq!(pv.bytes().await.unwrap().len(), 7, "the preview, as before");
+    assert_eq!(log().lines().count(), 1, "asked once, not again for each stream: {}", log());
+
+    // the kill switch with no proxy to go through: YouTube Music isn't asked at all
+    std::fs::remove_file(tools.join("ytdlp.log")).unwrap();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+        c.downloads_require_vpn = true;
+    })
+    .await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], false);
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    // …and neither with instant_play off
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+        c.instant_play = false;
+    })
+    .await;
+    assert_eq!(s.ok("lookupSongs", &[("id", "dz-t-900")]).await["lookupSongs"]["instant"], false);
+    assert_eq!(held(&s).await, ("audio/mpeg".into(), silence));
+    assert_eq!(log(), "", "yt-dlp was never run");
+}
+
 #[tokio::test]
 async fn lidarr_wanted_albums() {
     use axum::{extract::Request, response::IntoResponse};

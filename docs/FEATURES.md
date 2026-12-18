@@ -195,6 +195,15 @@ The detailed list. The [README](../README.md) has the short version.
   The kill switch covers them: with `downloads_require_vpn`, YouTube Music and TIDAL are only asked through
   `proxy` (set it to your VPN's proxy), and wait while the VPN check fails or no proxy is set. yt-dlp, deno (which
   yt-dlp needs for YouTube) and tiddl are in the Docker image; elsewhere install them (`ytdlp`, `tiddl` say where).
+- **Instant play** (`instant_play`, on; needs `youtube_music`): a ⬇ song is heard at once, while its copy to keep is
+  downloaded. `stream` of a song you don't have starts it from YouTube Music through yt-dlp and sends it as it
+  arrives (the whole song, with its length and seeking), within a few seconds; the 30-second preview or silence is
+  only what's left when it can't (YouTube Music doesn't have the song, doesn't answer within 25 seconds, or the kill
+  switch holds it). The copy to keep comes from `download_order` as ever: when YouTube Music's turn comes, the file
+  that was played is the one kept (not fetched twice), and when TIDAL or Soulseek bring the song, what was played is
+  thrown away. It's only in the cache (`cache/instant`, two hours at most). Apps that hold (`hold=true`) add
+  `instant=true`; `lookupSongs` says `instant` (the server plays songs at once) and each song's `instant`
+  (finding, playing, failed). Podium › Status says whether it's on, and why not.
 - **Stagehand**: better copies (`upgrades`, on): when there's nothing else to download, a song it filed from another album than
   the one asked for is looked for once on that album, and a lossy one as FLAC. The new file is checked (it reads, the
   right length) before it replaces the old one; the song keeps its id, hearts, plays and playlists. Only songs in

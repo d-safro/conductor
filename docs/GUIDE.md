@@ -209,6 +209,7 @@ they were; plays, ratings, stars, playlists (with smart rules and pictures), pla
 | Downloads stay paused | The VPN check fails and the kill switch is on: Podium › Status shows why. `conductor setup vpn` checks it again. |
 | Songs you don't have (⬇) don't show | They need a place to download from (slskd, Lidarr, `youtube_music` or `tidal_downloads`); without one they're off unless `catalog = true`. |
 | YouTube Music or TIDAL shows a problem in Podium › Status | The line says which: yt-dlp or tiddl isn't installed (they are in the Docker image; elsewhere `pipx install "yt-dlp[default]"` with deno, and `pipx install tiddl`, or set `ytdlp` / `tiddl` to where they are); TIDAL isn't signed in (`conductor tidal login`, in Docker `docker exec -it conductor conductor tidal login`) or has no API key (`tidal_client_id`, `tidal_client_secret`); or the kill switch holds them (set `proxy` to your VPN's proxy, e.g. gluetun's HTTP proxy). |
+| A song you don't have doesn't play at once | Instant play needs `youtube_music = true` (and yt-dlp); Podium › Status says what's in the way. A song YouTube Music doesn't have, or that it takes more than 25 seconds to find, waits for its download as before. |
 | YouTube Music stops giving songs | YouTube changes often and yt-dlp follows: update it (pull the newest Conductor image, or `pipx upgrade yt-dlp`). When YouTube asks to sign in, give yt-dlp cookies with `ytdlp_args`. |
 | Podcasts from your own network won't add | Feeds come only from the internet unless `podcast_local = true`. |
 

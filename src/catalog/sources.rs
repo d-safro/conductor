@@ -158,7 +158,11 @@ fn audio_in(dir: &Path) -> Option<PathBuf> {
 pub async fn fetch(st: &AppState, src: Source, r: &Req) -> Result<Option<Got>> {
     let work = new_work(&st.cfg).await?;
     let got = match src {
-        Source::YouTube => youtube::fetch(st, r, &work).await,
+        // the copy someone just heard it from (instant.rs), when there is one: not downloaded twice
+        Source::YouTube => match super::instant::keep(st, r, &work).await {
+            Some(had) => Ok(Some(had)),
+            None => youtube::fetch(st, r, &work).await,
+        },
         Source::Tidal => tidal::fetch(st, r, &work).await,
         Source::Soulseek => Err(anyhow!("Soulseek's downloads are slskd's")),
     };
@@ -187,7 +191,7 @@ pub(crate) struct Ran {
 
 impl Ran {
     /// The line that says what went wrong, short enough for a log.
-    fn problem(&self) -> String {
+    pub(crate) fn problem(&self) -> String {
         let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap();
         let text = format!("{}\n{}", self.out, self.err);
         let lines: Vec<String> = text.lines().map(|l| ansi.replace_all(l, "").trim().to_string()).filter(|l| !l.is_empty()).collect();
@@ -363,8 +367,9 @@ pub mod youtube {
         is_song(r, title, &by(info), info["duration"].as_f64()) && !other_version(&r.title, video)
     }
 
-    /// The song from YouTube Music into `work`: (video id, its album there). None: nothing there is this song.
-    pub async fn fetch(st: &AppState, r: &Req, work: &Path) -> Result<Option<(String, Option<String>)>> {
+    /// YouTube Music's song search for this song: the videos worth a close look (by their titles), best first, and
+    /// how many songs the search gave in all.
+    async fn likely(st: &AppState, r: &Req) -> Result<(Vec<String>, usize)> {
         let q = form_urlencoded::Serializer::new(String::new()).append_pair("q", &query(r)).finish();
         let mut cmd = ytdlp(&st.cfg);
         cmd.args(["--flat-playlist", "--dump-json", "--playlist-end", "10", "--"]).arg(format!("{SEARCH}?{q}#songs"));
@@ -374,8 +379,99 @@ pub mod youtube {
             bail!("YouTube Music's search failed: {}", ran.problem());
         }
         let likely = found.iter().filter(|(_, t)| t.is_empty() || (same_title(&r.title, t) && !other_version(&r.title, t)));
+        Ok((likely.take(LOOKS).map(|(id, _)| id.clone()).collect(), found.len()))
+    }
+
+    /// A song arriving from YouTube Music, to be played while it does (instant.rs): `file` grows from its first
+    /// byte to its last, exactly as it is there (nothing is done to it after), until `child` ends.
+    pub(crate) struct Started {
+        pub id: String,
+        /// what yt-dlp says about the video and the format it took
+        pub info: Value,
+        pub file: PathBuf,
+        pub child: tokio::process::Child,
+        /// what yt-dlp wrote to say what went wrong, once it has ended
+        pub said: tokio::task::JoinHandle<String>,
+    }
+
+    /// Start downloading the song from YouTube Music into `work`, returning as soon as yt-dlp has said which video
+    /// and format it is (it says so just before the first byte). One program run for the look and the download, so
+    /// the song is heard a few seconds sooner than with `fetch`'s separate look. None: nothing there is this song.
+    pub(crate) async fn start(st: &AppState, r: &Req, work: &Path) -> Result<Option<Started>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let (likely, found) = likely(st, r).await?;
         let mut failed = None;
-        for (id, _) in likely.take(LOOKS) {
+        for id in likely {
+            let url = format!("{WATCH}?v={id}");
+            let mut cmd = ytdlp(&st.cfg);
+            let mut home = std::ffi::OsString::from("home:");
+            home.push(work);
+            // under its last name from the first byte (no .part), and left as it came (no fixing up after): the bytes
+            // someone has heard so far are the file's first bytes for good
+            cmd.args(["-f", "bestaudio/best", "--no-part", "--fixup", "never", "--print", "before_dl:%()j", "-o", "song.%(ext)s", "-P"]);
+            cmd.arg(home).arg("--").arg(&url);
+            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // no console window
+            let mut child = cmd.spawn().context("yt-dlp couldn't be started (is it installed?)")?;
+            let (out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+            let said = tokio::spawn(async move {
+                let mut text = String::new();
+                let _ = (&mut err).take(64 << 10).read_to_string(&mut text).await;
+                let _ = tokio::io::copy(&mut err, &mut tokio::io::sink()).await; // never left waiting to be read
+                text
+            });
+            let mut lines = tokio::io::BufReader::new(out).lines();
+            let first = tokio::time::timeout(Duration::from_secs(120), async {
+                while let Ok(Some(l)) = lines.next_line().await {
+                    if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                        return Some(v);
+                    }
+                }
+                None
+            })
+            .await;
+            let info = match first {
+                Ok(Some(info)) if fits(r, &info) => info,
+                other => {
+                    // not this song, not to be had (private, another country, a sign-in asked), or it never answered
+                    let _ = child.kill().await;
+                    let said = said.await.unwrap_or_default();
+                    if !matches!(other, Ok(Some(_))) {
+                        failed = Some(Ran { ok: false, out: String::new(), err: said }.problem());
+                    }
+                    for f in walkdir::WalkDir::new(work).min_depth(1).into_iter().flatten().filter(|e| e.file_type().is_file()) {
+                        let _ = tokio::fs::remove_file(f.path()).await;
+                    }
+                    continue;
+                }
+            };
+            tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+            let ext: String = info["ext"].as_str().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(8).collect();
+            if ext.is_empty() {
+                let _ = child.kill().await;
+                bail!("yt-dlp didn't say what kind of file the song is");
+            }
+            return Ok(Some(Started { id, info, file: work.join(format!("song.{ext}")), child, said }));
+        }
+        match failed {
+            Some(why) if found <= 1 => bail!("YouTube Music didn't give the song: {why}"),
+            _ => Ok(None),
+        }
+    }
+
+    /// The album and year a video's song is from, as yt-dlp says them.
+    pub(crate) fn album_and_year(info: &Value) -> (Option<String>, Option<u32>) {
+        let album = info["album"].as_str().filter(|a| !a.is_empty()).map(String::from);
+        let year = info["release_year"].as_u64().or_else(|| info["release_date"].as_str().and_then(|d| d.get(..4)?.parse().ok()));
+        (album, year.map(|y| y as u32))
+    }
+
+    /// The song from YouTube Music into `work`: (video id, its album there). None: nothing there is this song.
+    pub async fn fetch(st: &AppState, r: &Req, work: &Path) -> Result<Option<(String, Option<String>)>> {
+        let (likely, found) = likely(st, r).await?;
+        let mut failed = None;
+        for id in &likely {
             let url = format!("{WATCH}?v={id}");
             let mut cmd = ytdlp(&st.cfg);
             cmd.args(["--dump-json", "-f", "bestaudio/best", "--"]).arg(&url);
@@ -397,9 +493,8 @@ pub mod youtube {
             let Some(file) = audio_in(work) else {
                 bail!("YouTube Music's download failed: {}", ran.problem());
             };
-            let album = info["album"].as_str().filter(|a| !a.is_empty()).map(String::from);
-            let year = info["release_year"].as_u64().or_else(|| info["release_date"].as_str().and_then(|d| d.get(..4)?.parse().ok()));
-            let (tags, path) = (Tags::of(r, album.as_deref(), year.map(|y| y as u32)), file.clone());
+            let (album, year) = album_and_year(&info);
+            let (tags, path) = (Tags::of(r, album.as_deref(), year), file.clone());
             if let Err(e) = tokio::task::spawn_blocking(move || tags.write(&path)).await? {
                 // (it would be filed under its file's name with no artist: better not at all)
                 bail!("the song from YouTube Music couldn't be tagged: {e:#}");
@@ -407,7 +502,7 @@ pub mod youtube {
             return Ok(Some((id.clone(), album)));
         }
         match failed {
-            Some(why) if found.len() <= 1 => bail!("YouTube Music didn't give the song: {why}"),
+            Some(why) if found <= 1 => bail!("YouTube Music didn't give the song: {why}"),
             _ => Ok(None),
         }
     }

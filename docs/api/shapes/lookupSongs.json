@@ -2,6 +2,9 @@
   "lookupSongs": [
     "object"
   ],
+  "lookupSongs.instant": [
+    "boolean"
+  ],
   "lookupSongs.perDay": [
     "number"
   ],
@@ -18,6 +21,9 @@
     "object"
   ],
   "lookupSongs.song[].id": [
+    "string"
+  ],
+  "lookupSongs.song[].instant": [
     "string"
   ],
   "lookupSongs.song[].songId": [

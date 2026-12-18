@@ -331,6 +331,7 @@ async fn serve(cfg: Config, pool: db::Db, secrets: Secrets, libs: Vec<(i64, Libr
     conductor::jam::load(&state).await;
     workers.push(tokio::spawn(conductor::api::podcasts::worker(state.clone())));
     workers.push(tokio::spawn(conductor::catalog::acquire::worker(state.clone())));
+    workers.push(tokio::spawn(conductor::catalog::instant::janitor(state.clone())));
     workers.push(tokio::spawn(conductor::online::worker(state.clone())));
     workers.push(tokio::spawn(conductor::vpn::worker(state.clone())));
     workers.push(tokio::spawn(conductor::listenbrainz::worker(state.clone())));
