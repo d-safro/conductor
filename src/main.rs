@@ -49,6 +49,7 @@ conductor user add NAME [--admin] [--own-library] [--if-missing]   (password fro
                                                    --own-library: their own library, empty to begin with)
 conductor user passwd NAME
 conductor apikey NAME [LABEL]               print a new API key
+conductor tidal login                       sign tiddl in to your TIDAL account, for downloads from TIDAL
 conductor backup [FILE]                     everything needed to come back, in one zip
 conductor restore FILE [--force]            put a backup back (Conductor stopped)
 conductor import-navidrome NAVIDROME.DB [--artwork DIR] [--nd-key KEY] [--replace]
@@ -120,6 +121,12 @@ pub async fn run(args: Vec<String>, config_path: Option<PathBuf>, shutdown: Shut
     }
     if matches!(a.as_slice(), ["setup" | "prelude", "link"]) {
         return setup_link(&Config::load(config_path)?);
+    }
+    if a.as_slice() == ["tidal", "login"] {
+        let cfg = Config::load(config_path)?;
+        let done = conductor::catalog::sources::tidal::login(&cfg).await;
+        conductor::config::give_to_data_owner(&cfg); // run with sudo: the sign-in stays the service's to read
+        return done;
     }
     // an older install's default folder (and its config.toml) gets the new name before anything looks for them
     if config_path.is_none() && conductor::config::var_os("CONFIG").is_none() {

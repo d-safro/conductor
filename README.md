@@ -32,6 +32,8 @@
 - **Gets music you don't have, if you want it** (everything else works without it):
   - Prelude sets the downloader up as one Docker container, optionally inside a VPN;
   - search shows what you don't have, and hearting fetches it from Soulseek through slskd (**Stagehand**);
+  - or from YouTube Music (yt-dlp) and TIDAL (tiddl, with your own TIDAL account), in the order you choose, each
+    usable without the others;
   - a song it couldn't find is yours to settle: search Soulseek your own way and pick a file, say which song in
     your library it is, or send a file of your own;
   - songs you only try out come and go as **Auditions**;

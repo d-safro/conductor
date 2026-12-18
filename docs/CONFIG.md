@@ -49,12 +49,19 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `catalog` | true | Songs you don't have (⬇) in searches, albums and artists (from Deezer). When it isn't set, it's on only if something can get those songs (slskd or Lidarr): without downloads, nothing shows that can't be played. |
+| `catalog` | true | Songs you don't have (⬇) in searches, albums and artists (from Deezer). When it isn't set, it's on only if something can get those songs (slskd, YouTube Music, TIDAL or Lidarr): without downloads, nothing shows that can't be played. |
 | `catalog_skip_clients` | ["symfonium", "audiomuse"] | Apps that never get ⬇ items (part of the client name, any case). |
 | `deezer_url` | "https://api.deezer.com" | Deezer's API address, for the ⬇ catalog, related artists and covers (only changed for a stand-in). |
 | `slskd_url` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_api_key` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). |
+| `youtube_music` | false | YouTube Music as a place to get songs asked for, through yt-dlp (which must be installed, with ffmpeg). Lossy (Opus or AAC), and quick. Fetched over Conductor's own connection, or through `proxy` when one is set. |
+| `ytdlp` | (not set) | yt-dlp, for YouTube Music; found on PATH when not set. |
+| `ytdlp_args` | [] | More arguments for every yt-dlp run, e.g. ["--cookies", "/data/youtube-cookies.txt"] when YouTube asks to sign in. |
+| `tidal_downloads` | false | TIDAL as a place to get songs asked for, with your own TIDAL account, through tiddl (which must be installed, and signed in: `conductor tidal login`). Finding a song there needs TIDAL's API key (`tidal_client_id`, `tidal_client_secret`). Fetched over Conductor's own connection, or through `proxy` (an HTTP one) when set. |
+| `tiddl` | (not set) | tiddl, for TIDAL; found on PATH when not set. |
+| `tidal_quality` | "high" | What TIDAL gives: "low" (AAC 96 kbit/s), "normal" (AAC 320 kbit/s), "high" (FLAC, CD quality) or "max" (FLAC, up to 24-bit 192 kHz). |
+| `download_order` | ["tidal", "soulseek", "youtube"] | Where a song is looked for first, then next: "tidal", "soulseek", "youtube". Only the ones that are set up are asked; one that isn't named comes after the ones that are. |
 | `import_library` | (not set) | The music folder downloads are filed into (a library name; default: the first). |
 | `trial_hours` | 24.0 | Songs you play but don't have go on trial: deleted this long after they arrive unless you keep them. |
 | `trial_per_day` | 40 | At most this many new trial downloads a day. |
@@ -68,10 +75,10 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `vpn_check_url` | (not set) | Asked for the public address the downloads use: JSON with "public_ip" or "ip" (and "country"), e.g. gluetun's control server at /v1/publicip/ip. The address itself is never logged or shown. |
 | `vpn_check_key` | (not set) | Sent as X-API-Key to vpn_check_url (gluetun's control server). A secret: keep it in secrets.toml. |
 | `vpn_ip_url` | "https://ipinfo.io/json" | Where this computer's own public address is asked for, to compare (any JSON answer with "ip"). |
-| `downloads_require_vpn` | false | The kill switch: while the VPN check fails, downloads wait (never over the open connection). |
+| `downloads_require_vpn` | false | The kill switch: while the VPN check fails, downloads wait (never over the open connection). YouTube Music and TIDAL, which Conductor fetches itself, then go out only through `proxy`: without one they wait too. |
 | `vpn_check_secs` | 180 | Seconds between VPN checks. |
 | `vpn_port_sync` | false | Keep slskd's Soulseek listen port on the VPN's forwarded port (from gluetun's control server). |
-| `proxy` | (not set) | A SOCKS5 or HTTP proxy for Conductor's own download traffic (the ⬇ catalog and its previews), e.g. socks5h://user:pass@127.0.0.1:1080. A secret when it has a password: keep it in secrets.toml. |
+| `proxy` | (not set) | A SOCKS5 or HTTP proxy for Conductor's own download traffic (the ⬇ catalog and its previews, and songs from YouTube Music and TIDAL), e.g. socks5h://user:pass@127.0.0.1:1080. A secret when it has a password: keep it in secrets.toml. |
 | `proxy_metadata` | false | Also send cover, lyrics and artist-info fetches through the proxy. |
 
 ## Lidarr

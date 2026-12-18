@@ -226,7 +226,10 @@ EXTENSIONS = {
                         "played on trial; Repertoire's mixes; ListenBrainz discoveries) and the albums Lidarr wants, "
                         "and how getting each is going, as Podium's admin page shows them. An admin sees all of them "
                         "and can act on them; anyone else sees only what they asked for (their hearts, playlists, "
-                        "trials and mixes), with only their own name, no Lidarr albums, peers or files, and no actions.",
+                        "trials and mixes), with only their own name, no Lidarr albums, peers or files, and no actions. "
+                        "Songs come from Soulseek, YouTube Music and TIDAL, whichever the server has turned on: "
+                        "`sources` lists them in the order they're asked (soulseek, youtube, tidal), and each "
+                        "request's `source` says where its file is from (\"\" while it's still looked for).",
                         [("getRequests", "Newest first (songs by when they were asked for, Lidarr albums by their last "
                           "search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
                           "downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what "

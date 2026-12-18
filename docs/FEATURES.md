@@ -174,8 +174,8 @@ The detailed list. The [README](../README.md) has the short version.
   bookmarks per user. Episode and show ids are the same as music-lookup's. Adding, removing, refreshing and saving
   shows is for admins. Feeds, episodes and covers are fetched only from the internet, redirects included, never this
   computer or your network (`podcast_local = true` allows those).
-- **Downloads are optional**: without slskd or Lidarr, songs you don't have aren't shown (`catalog` is off unless set),
-  and everything else works. Prelude sets the downloader up as one Docker container (slskd; Linux or Windows with
+- **Downloads are optional**: without slskd, Lidarr, YouTube Music or TIDAL, songs you don't have aren't shown
+  (`catalog` is off unless set), and everything else works. Prelude sets the downloader up as one Docker container (slskd; Linux or Windows with
   Docker), on this computer's connection or inside a VPN (gluetun), or uses your own slskd.
 - **Prelude finds your music**: with no music folder yet (or `--music auto`), the drives are listed (lsblk or
   /proc/mounts on Linux, the logical drives on Windows; label, size, free space, USB or not) with the music folders
@@ -203,6 +203,20 @@ The detailed list. The [README](../README.md) has the short version.
   `Songs/<Artist>/<Artist> - <Title>.<ext>`, scanned, then hearted / added. Also `lookupSongs`, `getDiscoveries`,
   `getSongDiscoveries`. Set `slskd_url`, `slskd_api_key` and `slskd_downloads`; filing needs **write access** to the
   music folder. Apps listed in `catalog_skip_clients` (default: Symfonium) never get ⬇ items.
+- **Stagehand**, more places than Soulseek: **YouTube Music** (`youtube_music`, through yt-dlp) and **TIDAL**
+  (`tidal_downloads`, through tiddl signed in to your own TIDAL account: `conductor tidal login`; the songs are
+  found with TIDAL's free API key, by ISRC first). Each works without the others, and none needs slskd. A song asked
+  for goes to them in `download_order` (default: TIDAL, Soulseek, YouTube Music): the first that has the song gives
+  it, and one that doesn't passes it on at once. Only the song itself is taken (the title, an artist and the length
+  within 8 seconds; no live, remix or cover version unless that's what was asked), from YouTube Music only its
+  songs, never a video; YouTube Music's file (Opus or AAC, as it is there, not converted) is tagged with the song's
+  title, artists, album and year. A place that fails is asked again later (after half an hour, then longer; 4
+  times at most), and one that doesn't have the song once more an hour later; a song none of them has is "to pick by hand" as before, and one that was already there when you turn a
+  place on is asked from it too. Where each song came from is in Podium and `getRequests` (`source`). With
+  `upgrades`, a lossy file from YouTube Music or TIDAL is later swapped for FLAC from Soulseek when slskd is set.
+  The kill switch covers them: with `downloads_require_vpn`, YouTube Music and TIDAL are only asked through
+  `proxy` (set it to your VPN's proxy), and wait while the VPN check fails or no proxy is set. yt-dlp, deno (which
+  yt-dlp needs for YouTube) and tiddl are in the Docker image; elsewhere install them (`ytdlp`, `tiddl` say where).
 - **Stagehand**: better copies (`upgrades`, on): when there's nothing else to download, a song it filed from another album than
   the one asked for is looked for once on that album, and a lossy one as FLAC. The new file is checked (it reads, the
   right length) before it replaces the old one; the song keeps its id, hearts, plays and playlists. Only songs in
@@ -270,7 +284,7 @@ The detailed list. The [README](../README.md) has the short version.
   - Each is an import like the others: it can be undone, and each user's linked playlists are their own.
 - **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
 - **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get (or saying which song you already have, or sending a file),
-  fixing songs' details (the songs that look wrong, suggested fixes, undo), Lidarr albums,
+  where songs are downloaded from and whether each place is ready, fixing songs' details (the songs that look wrong, suggested fixes, undo), Lidarr albums,
   users (add, with their own library or the shared one; set password, new API key, change the library),
   and **Settings**: every setting from the settings reference, changed in place (keys and passwords kept in
   secrets.toml and never shown; a restart uses them).

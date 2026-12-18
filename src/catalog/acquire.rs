@@ -3,6 +3,10 @@
 //! versions unless asked), download it, file it as `<folder>/<Artist>/<Artist> - <Title>.<ext>` in the music
 //! folder, scan, then heart it / add it to playlists for whoever asked.
 //!
+//! More than one place: YouTube Music and TIDAL too (sources.rs), each asked in `download_order`'s turn. Soulseek
+//! queues a download that arrives later; the other two fetch the song there and then, so one that the place
+//! before didn't have is tried at the next right away. Any of the three works without the others.
+//!
 //! Upgrades: when there's nothing else to do, a song it filed from another album than the one it was asked from
 //! is looked for once more on that album, and a lossy one from the right album as FLAC. A better copy replaces the
 //! old file safely (checked first, swapped in while scans wait, old file removed last) and the song keeps its id,
@@ -19,12 +23,21 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use super::text::{VERSION_WORDS, clean_album, clean_title, loose, norm, ratio, translit};
+use super::{
+    sources::{self, Source},
+    text::{VERSION_WORDS, clean_album, clean_title, loose, norm, ratio, translit},
+};
 use crate::{api::AppState, db::now, library};
 
 const SEARCH_GAP_SECS: u64 = 12;
 const SEARCH_WAIT_MS: i64 = 8000;
 const IN_FLIGHT: i64 = 40;
+/// YouTube Music and TIDAL have answered about a song once they were asked this often: twice when they said it
+/// isn't there, four times when asking failed (their program, the connection).
+pub const DIRECT_TRIES: i64 = 4;
+/// At most this many songs a round are looked for at YouTube Music and TIDAL (they're fetched there and then, one
+/// at a time, and the round's other work waits meanwhile).
+const DIRECT_A_ROUND: usize = 4;
 const AUDIO: &[&str] = &["flac", "mp3", "m4a", "ogg", "opus", "aac"];
 
 pub fn is_audio(ext: &str) -> bool {
@@ -71,6 +84,7 @@ pub struct Req {
     pub artists_json: String,
     pub album: String,
     pub duration_ms: i64,
+    pub isrc: Option<String>,
     pub folder: String,
     pub status: String,
     pub slsk_user: Option<String>,
@@ -80,6 +94,11 @@ pub struct Req {
     pub tried_json: String,
     pub found: bool,
     pub since: i64,
+    /// how often YouTube Music and TIDAL were asked without giving it, and when last
+    pub youtube_tries: i64,
+    pub youtube_at: i64,
+    pub tidal_tries: i64,
+    pub tidal_at: i64,
 }
 
 impl Req {
@@ -88,6 +107,16 @@ impl Req {
     }
     pub fn tried(&self) -> Vec<String> {
         serde_json::from_str(&self.tried_json).unwrap_or_default()
+    }
+    /// Is it this source's turn for the song: it hasn't answered yet (`DIRECT_TRIES`), and was last asked long
+    /// enough ago (half an hour after the first time, then longer).
+    fn due_at(&self, s: Source) -> bool {
+        let (tries, at) = match s {
+            Source::YouTube => (self.youtube_tries, self.youtube_at),
+            Source::Tidal => (self.tidal_tries, self.tidal_at),
+            Source::Soulseek => return self.status == "retry" && now() - self.last_search >= retry_wait(self),
+        };
+        tries < DIRECT_TRIES && now() - at >= (1800 * tries).min(4 * 3600)
     }
 }
 
@@ -290,8 +319,8 @@ async fn gather(st: &AppState, sl: &Slskd, r: &Req, tried: &[String]) -> Result<
     Ok(cands)
 }
 
-/// Search for one song and queue the best file. Returns a short note.
-async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<String> {
+/// Search for one song and queue the best file. Returns whether one was queued, and a short note.
+async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, String)> {
     let tried = r.tried();
     let cands = gather(st, sl, r, &tried).await?;
     let searches = r.searches + 1;
@@ -304,7 +333,7 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<String> {
     let mut tried = tried;
     for (_, user, f) in cands.iter().take(5) {
         if crate::vpn::paused(st) {
-            return Ok("the VPN went down: it's fetched later".into());
+            return Ok((false, "the VPN went down: it's fetched later".into()));
         }
         let body = json!([{ "filename": f["filename"], "size": f["size"] }]);
         let path = format!("/transfers/downloads/{}", urlencode(user));
@@ -314,7 +343,8 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<String> {
         }
         let file = f["filename"].as_str().unwrap_or("").to_string();
         sqlx::query(
-            "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, tried_json = ?, same_album = ? WHERE key = ?",
+            "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, tried_json = ?, same_album = ?, source = 'soulseek'
+             WHERE key = ?",
         )
         .bind(user)
         .bind(&file)
@@ -324,7 +354,7 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<String> {
         .bind(&r.key)
         .execute(&st.db)
         .await?;
-        return Ok(format!("{user}: {}", file.replace('\\', "/").rsplit('/').next().unwrap_or("")));
+        return Ok((true, format!("{user}: {}", file.replace('\\', "/").rsplit('/').next().unwrap_or(""))));
     }
     let found = r.found || !cands.is_empty() || !tried.is_empty(); // it exists; the people sharing it just didn't send it yet
     let limit = if found { 8 } else { 4 };
@@ -336,7 +366,7 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<String> {
         .bind(&r.key)
         .execute(&st.db)
         .await?;
-    Ok(if cands.is_empty() { "not found".into() } else { "found, but nobody reachable right now (will retry)".into() })
+    Ok((false, if cands.is_empty() { "not found".into() } else { "found, but nobody reachable right now (will retry)".into() }))
 }
 
 pub(crate) fn urlencode(s: &str) -> String {
@@ -348,7 +378,7 @@ fn retry_wait(r: &Req) -> i64 {
     if r.status != "retry" || r.searches == 0 { 0 } else { (1800 * (r.searches - 1).max(1)).min(4 * 3600) }
 }
 
-fn safe(s: &str) -> String {
+pub(crate) fn safe(s: &str) -> String {
     let o: String = s.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
     let o: String = o.trim_matches([' ', '.']).chars().take(120).collect();
     if o.is_empty() { "_".into() } else { o }
@@ -712,25 +742,38 @@ pub async fn worker(st: Arc<AppState>) {
         info!("read-only: songs asked for, trial songs and Lidarr albums wait (nothing is downloaded or moved)");
         return;
     }
-    let (Some(url), Some(key)) = (st.cfg.slskd_url.clone(), st.cfg.slskd_api_key.clone()) else {
-        info!("downloads: no slskd_url / slskd_api_key set, so songs asked for wait until one is");
+    sources::clean(&st.cfg).await;
+    let order = sources::order(&st.cfg);
+    if order.is_empty() {
+        info!("downloads: no slskd_url / slskd_api_key set, and neither YouTube Music nor TIDAL, so songs asked for wait until one is");
         return;
-    };
-    let sl = Slskd::new(&url, &key);
-    let lidarr = super::lidarr::configured(&st);
+    }
+    info!("downloads: songs asked for come from {}", order.iter().map(|s| s.name()).collect::<Vec<_>>().join(", then "));
+    let sl = super::requests::slskd(&st);
+    let lidarr = if sl.is_some() { super::lidarr::configured(&st) } else { None };
     if lidarr.is_some() {
         info!("Lidarr's wanted albums are fetched from Soulseek too");
     }
     let mut last_wanted = 0;
+    let mut held = None;
     loop {
-        if let Some(lid) = &lidarr
+        if let (Some(lid), Some(sl)) = (&lidarr, &sl)
             && !crate::vpn::paused(&st)
             && sl.logged_in().await
-            && let Err(e) = super::lidarr::tick(&st, &sl, lid, &mut last_wanted).await
+            && let Err(e) = super::lidarr::tick(&st, sl, lid, &mut last_wanted).await
         {
             warn!("Lidarr albums: {e:#}");
         }
-        if let Err(e) = tick(&st, &sl).await {
+        // said once each time it changes, not every round
+        let now_held = if sources::any_direct(&st.cfg) { sources::held(&st) } else { None };
+        if now_held != held {
+            match now_held {
+                Some(why) => warn!("YouTube Music and TIDAL wait: {why}"),
+                None => info!("YouTube Music and TIDAL go on"),
+            }
+            held = now_held;
+        }
+        if let Err(e) = tick(&st, sl.as_ref(), &order).await {
             warn!("downloads: {e:#}");
         }
         let _ =
@@ -739,41 +782,68 @@ pub async fn worker(st: Arc<AppState>) {
     }
 }
 
-async fn tick(st: &AppState, sl: &Slskd) -> Result<()> {
+async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()> {
     if let Err(e) = super::trial::tick(st).await {
         warn!("songs on trial: {e:#}");
     }
-    if !sl.logged_in().await {
-        return Ok(()); // slskd drops off Soulseek whenever its VPN tunnel reconnects; wait
+    // slskd drops off Soulseek whenever its VPN tunnel reconnects: its downloads wait, the other places go on
+    let online = match sl {
+        Some(sl) => sl.logged_in().await,
+        None => false,
+    };
+    if let Some(sl) = sl.filter(|_| online) {
+        check_transfers(st, sl).await?;
     }
-    check_transfers(st, sl).await?;
     adopt(st).await?;
-    if crate::vpn::paused(st) {
-        return Ok(()); // the kill switch: finished downloads are filed, nothing new is searched or fetched
-    }
-    let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
-    if in_flight >= IN_FLIGHT {
+    // the kill switch: finished downloads are filed, nothing new is searched or fetched (YouTube Music and TIDAL
+    // only through the proxy: sources::held)
+    let soulseek = sl.filter(|_| online && !crate::vpn::paused(st));
+    let direct: Vec<Source> = if sources::held(st).is_some() { vec![] } else { order.iter().copied().filter(|s| s.direct()).collect() };
+    if soulseek.is_none() && direct.is_empty() {
         return Ok(());
     }
+    let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
     // songs asked for most recently first (that's what someone is waiting for)
-    let waiting: Vec<Req> =
+    let mut waiting: Vec<Req> =
         sqlx::query_as("SELECT * FROM request WHERE status = 'retry' ORDER BY asked_at DESC LIMIT 50").fetch_all(&st.db).await?;
-    let due: Vec<Req> = waiting.into_iter().filter(|r| now() - r.last_search >= retry_wait(r)).collect();
-    let idle = due.is_empty() && in_flight == 0;
-    for r in due.into_iter().take((IN_FLIGHT - in_flight) as usize) {
-        if crate::vpn::paused(st) {
+    if !direct.is_empty() {
+        // and the ones Soulseek gave up on, that YouTube Music or TIDAL haven't answered about yet
+        let more: Vec<Req> = sqlx::query_as(
+            "SELECT * FROM request WHERE status = 'notfound' AND local_id IS NULL AND ((?1 AND youtube_tries < ?3) OR (?2 AND tidal_tries < ?3))
+             ORDER BY asked_at DESC LIMIT 50",
+        )
+        .bind(direct.contains(&Source::YouTube))
+        .bind(direct.contains(&Source::Tidal))
+        .bind(DIRECT_TRIES)
+        .fetch_all(&st.db)
+        .await?;
+        waiting.extend(more);
+    }
+    let mut soul_left = if soulseek.is_some() { (IN_FLIGHT - in_flight).max(0) } else { 0 };
+    let mut direct_left = DIRECT_A_ROUND;
+    let mut idle = in_flight == 0;
+    for r in waiting {
+        let soul = soulseek.filter(|_| soul_left > 0 && r.due_at(Source::Soulseek));
+        let ask: Vec<Source> = if direct_left > 0 { direct.iter().copied().filter(|s| r.due_at(*s)).collect() } else { vec![] };
+        if soul.is_none() && ask.is_empty() {
+            continue;
+        }
+        idle = false;
+        if soul.is_some() && crate::vpn::paused(st) {
             return Ok(()); // the VPN went down during this round
         }
-        match find_and_queue(st, sl, &r).await {
-            Ok(note) => info!(song = %r.title, "Soulseek: {note}"),
-            Err(e) => {
-                warn!(song = %r.title, "Soulseek search failed: {e:#}");
-                break;
-            }
+        soul_left -= soul.is_some() as i64;
+        direct_left -= !ask.is_empty() as usize;
+        if let Err(e) = get(st, soul, &ask, order, &r).await {
+            warn!(song = %r.title, "Soulseek search failed: {e:#}");
+            break;
         }
     }
     // nothing else to do: look for a better copy of one song
-    if idle && st.cfg.upgrades {
+    if let Some(sl) = soulseek
+        && idle
+        && st.cfg.upgrades
+    {
         let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'upgrading'").fetch_one(&st.db).await?;
         if busy == 0
             && let Err(e) = upgrade_one(st, sl).await
@@ -782,6 +852,105 @@ async fn tick(st: &AppState, sl: &Slskd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Look for one song, at each place whose turn it is (`soulseek`: slskd, when it's Soulseek's; `ask`: YouTube Music
+/// and TIDAL, those of them that are due), in `order`. It ends where the song is found: Soulseek queues its
+/// download, the other two fetch and file it there and then. Fails only when the Soulseek search does.
+async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[Source], r: &Req) -> Result<()> {
+    let mut failed = None;
+    let mut here = false;
+    for s in order {
+        if *s == Source::Soulseek {
+            let Some(sl) = soulseek else { continue };
+            match find_and_queue(st, sl, r).await {
+                Ok((queued, note)) => {
+                    info!(song = %r.title, "Soulseek: {note}");
+                    if queued {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        } else if ask.contains(s) && sources::held(st).is_none() {
+            // (asked again: the VPN can go down during a round)
+            let got = match sources::fetch(st, *s, r).await {
+                Ok(Some(got)) => arrived(st, r, *s, got).await.map(Some),
+                other => other.map(|_| None),
+            };
+            let tries = match got {
+                Ok(Some(rel)) => {
+                    info!(song = %format!("{} - {}", r.artists().first().cloned().unwrap_or_default(), r.title), file = %rel, "downloaded from {}", s.name());
+                    here = true;
+                    0
+                }
+                Ok(None) => {
+                    info!(song = %r.title, "{}: not there", s.name());
+                    2
+                }
+                Err(e) => {
+                    warn!(song = %r.title, "{}: {e:#}", s.name());
+                    1
+                }
+            };
+            let (n, at) = if *s == Source::Tidal { ("tidal_tries", "tidal_at") } else { ("youtube_tries", "youtube_at") };
+            sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE request SET {n} = MIN({n} + ?, ?), {at} = ? WHERE key = ?")))
+                .bind(tries)
+                .bind(DIRECT_TRIES)
+                .bind(now())
+                .bind(&r.key)
+                .execute(&st.db)
+                .await?;
+            if here {
+                break;
+            }
+        }
+    }
+    if !here && !ask.is_empty() && !Source::Soulseek.enabled(&st.cfg) {
+        // without Soulseek (which keeps its own count), it's not found once every place has answered
+        sqlx::query(
+            "UPDATE request SET last_search = ?1, searches = searches + 1,
+                status = CASE WHEN (NOT ?2 OR youtube_tries >= ?4) AND (NOT ?3 OR tidal_tries >= ?4) THEN 'notfound' ELSE 'retry' END
+             WHERE key = ?5 AND status IN ('retry', 'notfound')",
+        )
+        .bind(now())
+        .bind(Source::YouTube.enabled(&st.cfg))
+        .bind(Source::Tidal.enabled(&st.cfg))
+        .bind(DIRECT_TRIES)
+        .bind(&r.key)
+        .execute(&st.db)
+        .await?;
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// A song YouTube Music or TIDAL gave: filed like any download. Returns where.
+async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result<String> {
+    tag_into_album(st, &r.key, &got.file).await;
+    let filed = file_it(st, r, &got.file).await;
+    let _ = tokio::fs::remove_dir_all(&got.work).await;
+    let rel = filed?;
+    sqlx::query(
+        "UPDATE request SET status = 'done', rel = ?, arrived_at = ?, source = ?, slsk_user = ?, slsk_file = ?, same_album = ?, found = 1
+         WHERE key = ?",
+    )
+    .bind(&rel)
+    .bind(now())
+    .bind(s.word())
+    .bind(s.name())
+    .bind(&got.id)
+    .bind(got.same_album(r))
+    .bind(&r.key)
+    .execute(&st.db)
+    .await?;
+    st.acquire_wake.notify_one(); // the next round adopts it (scan, hearts, playlists) without waiting
+    Ok(rel)
 }
 
 // ───────────── upgrades ─────────────
@@ -874,7 +1043,7 @@ async fn upgrade_transfer(st: &AppState, sl: &Slskd, u: &Upgrade, f: &Value) -> 
             Ok(rel) => {
                 sqlx::query(
                     "UPDATE request SET status = 'done', rel = ?, slsk_user = up_user, slsk_file = up_file, same_album = ?,
-                        upgrade_tried = 1, up_user = NULL, up_file = NULL, up_since = NULL WHERE key = ?",
+                        source = 'soulseek', upgrade_tried = 1, up_user = NULL, up_file = NULL, up_since = NULL WHERE key = ?",
                 )
                 .bind(&rel)
                 .bind(same_album(&u.req, &file))
@@ -990,6 +1159,7 @@ mod tests {
             artists_json: serde_json::to_string(&[artist]).unwrap(),
             album: album.into(),
             duration_ms: secs * 1000,
+            isrc: None,
             folder: "Songs".into(),
             status: "retry".into(),
             slsk_user: None,
@@ -999,6 +1169,10 @@ mod tests {
             tried_json: "[]".into(),
             found: false,
             since: 0,
+            youtube_tries: 0,
+            youtube_at: 0,
+            tidal_tries: 0,
+            tidal_at: 0,
         }
     }
     #[test]

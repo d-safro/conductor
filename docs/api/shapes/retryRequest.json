@@ -71,6 +71,9 @@
   "request.searches": [
     "number"
   ],
+  "request.source": [
+    "string"
+  ],
   "request.state": [
     "string"
   ],

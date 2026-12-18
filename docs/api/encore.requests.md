@@ -2,7 +2,7 @@
 
 <!-- Written by tools/api_docs.py from its EXTENSIONS, the handlers in src/ and docs/api/shapes/: edit those, then run it. -->
 
-The songs asked for (Stagehand: hearted or added ⬇ songs, synced playlists; Audition: songs played on trial; Repertoire's mixes; ListenBrainz discoveries) and the albums Lidarr wants, and how getting each is going, as Podium's admin page shows them. An admin sees all of them and can act on them; anyone else sees only what they asked for (their hearts, playlists, trials and mixes), with only their own name, no Lidarr albums, peers or files, and no actions.
+The songs asked for (Stagehand: hearted or added ⬇ songs, synced playlists; Audition: songs played on trial; Repertoire's mixes; ListenBrainz discoveries) and the albums Lidarr wants, and how getting each is going, as Podium's admin page shows them. An admin sees all of them and can act on them; anyone else sees only what they asked for (their hearts, playlists, trials and mixes), with only their own name, no Lidarr albums, peers or files, and no actions. Songs come from Soulseek, YouTube Music and TIDAL, whichever the server has turned on: `sources` lists them in the order they're asked (soulseek, youtube, tidal), and each request's `source` says where its file is from ("" while it's still looked for).
 
 - `id` is a song's `dz-t-…` id (the one `lookupSongs` and the ⬇ songs have) or `lidarr-<n>` for a Lidarr album.
 - `state`: `searching` (being looked for), `queued` (a file is chosen; waiting for the peer: `transfer` is slskd's word for it), `downloading` (`progress` 0–100), `done` (filed; `songId` once the scan has it), `notfound` (Soulseek didn't have it), `failed` (it was found, but no one sent it; a Lidarr album that wouldn't import), `setAside` (by an admin). A song that's here and has a better copy on its way (`upgrading`) is `queued` or `downloading` and has its `songId`.
@@ -59,6 +59,7 @@ Parameters: `state`, `type`, `username`, `offset`, `count`.
 | `requests.request[].reasons[]` | string |
 | `requests.request[].searches` | number |
 | `requests.request[].songId` | string |
+| `requests.request[].source` | string |
 | `requests.request[].state` | string |
 | `requests.request[].title` | string |
 | `requests.request[].transfer` | string |
@@ -67,6 +68,8 @@ Parameters: `state`, `type`, `username`, `offset`, `count`.
 | `requests.request[].upgrading` | boolean |
 | `requests.request[].users` | array |
 | `requests.request[].users[]` | string |
+| `requests.sources` | array |
+| `requests.sources[]` | string |
 | `requests.total` | number |
 
 ## `retryRequest`
@@ -101,6 +104,7 @@ Parameters: `id` (required).
 | `request.reasons` | array |
 | `request.reasons[]` | string |
 | `request.searches` | number |
+| `request.source` | string |
 | `request.state` | string |
 | `request.title` | string |
 | `request.transfer` | string |
@@ -150,6 +154,7 @@ Parameters: `id` (required), `aside`.
 | `request.reasons` | array |
 | `request.reasons[]` | string |
 | `request.searches` | number |
+| `request.source` | string |
 | `request.state` | string |
 | `request.title` | string |
 | `request.transfer` | string |
@@ -221,6 +226,7 @@ Parameters: `id` (required), `user` (required), `file` (required), `size`.
 | `request.reasons` | array |
 | `request.reasons[]` | string |
 | `request.searches` | number |
+| `request.source` | string |
 | `request.state` | string |
 | `request.title` | string |
 | `request.transfer` | string |
@@ -273,6 +279,7 @@ Admins. `POST`, the audio file as the body, with `id` and `name` (its file name,
 | `request.reasons[]` | string |
 | `request.searches` | number |
 | `request.songId` | string |
+| `request.source` | string |
 | `request.state` | string |
 | `request.title` | string |
 | `request.transfer` | string |

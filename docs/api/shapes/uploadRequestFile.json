@@ -74,6 +74,9 @@
   "request.songId": [
     "string"
   ],
+  "request.source": [
+    "string"
+  ],
   "request.state": [
     "string"
   ],

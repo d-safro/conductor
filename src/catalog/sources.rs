@@ -1,0 +1,800 @@
+//! More places to get the songs asked for than Soulseek, fetched by Conductor itself with a program of each service:
+//!
+//! - **YouTube Music** (`youtube_music`), through yt-dlp: its song search is read, the first result that is this song
+//!   (title, artist, length, no live / remix / cover versions unless asked) is downloaded as it is there (Opus or
+//!   AAC, never converted again) and tagged with what was asked for.
+//! - **TIDAL** (`tidal_downloads`), through tiddl signed in with your own TIDAL account (`conductor tidal login`): the song is found with
+//!   TIDAL's API (by its ISRC, else by name) and tiddl downloads and tags it (`tidal_quality`: FLAC by default).
+//!
+//! `download_order` says which is asked first; Soulseek (slskd) is one of the three. A song comes back as a finished
+//! file in a folder of its own under the cache, and is filed like any download (acquire.rs).
+//!
+//! The kill switch (`downloads_require_vpn`) holds here too: with it on, these two go out only through `proxy`, and
+//! only while the VPN check passes. Without a proxy they wait: never over the open connection.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+
+use super::{
+    acquire::{Req, artist_in, is_audio, same_album},
+    text::{VERSION_WORDS, clean_title, norm, ratio, translit},
+};
+use crate::{api::AppState, config::Config};
+
+/// A place songs are downloaded from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Soulseek,
+    YouTube,
+    Tidal,
+}
+
+impl Source {
+    pub const ALL: [Source; 3] = [Source::Tidal, Source::Soulseek, Source::YouTube];
+
+    /// As `download_order` and `encore.requests` name it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Source::Soulseek => "soulseek",
+            Source::YouTube => "youtube",
+            Source::Tidal => "tidal",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Source::Soulseek => "Soulseek",
+            Source::YouTube => "YouTube Music",
+            Source::Tidal => "TIDAL",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Source> {
+        match s.trim().to_lowercase().replace(['-', '_', ' '], "").as_str() {
+            "soulseek" | "slskd" => Some(Source::Soulseek),
+            "youtube" | "youtubemusic" | "ytmusic" => Some(Source::YouTube),
+            "tidal" => Some(Source::Tidal),
+            _ => None,
+        }
+    }
+
+    /// Set up in the settings (not: working right now).
+    pub fn enabled(self, cfg: &Config) -> bool {
+        match self {
+            Source::Soulseek => cfg.slskd_url.is_some() && cfg.slskd_api_key.is_some(),
+            Source::YouTube => cfg.youtube_music,
+            Source::Tidal => cfg.tidal_downloads,
+        }
+    }
+
+    /// Fetched by Conductor itself (not through slskd).
+    pub fn direct(self) -> bool {
+        self != Source::Soulseek
+    }
+}
+
+/// The sources that are set up, in the order they're asked: `download_order`'s, then any it doesn't name.
+pub fn order(cfg: &Config) -> Vec<Source> {
+    let mut out: Vec<Source> = vec![];
+    for s in cfg.download_order.iter().filter_map(|x| Source::parse(x)).chain(Source::ALL) {
+        if s.enabled(cfg) && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// YouTube Music or TIDAL is set up.
+pub fn any_direct(cfg: &Config) -> bool {
+    order(cfg).iter().any(|s| s.direct())
+}
+
+/// Why YouTube Music and TIDAL wait right now, if they do: the kill switch is on and there's no proxy for them,
+/// or the VPN check fails.
+pub fn held(st: &AppState) -> Option<&'static str> {
+    if !st.cfg.downloads_require_vpn {
+        return None;
+    }
+    if crate::net::downloads_proxy(&st.cfg).is_none() {
+        return Some("downloads must use the VPN (downloads_require_vpn) and there's no proxy for them to go through");
+    }
+    crate::vpn::paused(st).then_some("the VPN is down")
+}
+
+/// A song a source gave: the finished file, in a folder of its own (removed once it's filed).
+#[derive(Debug)]
+pub struct Got {
+    pub file: PathBuf,
+    /// the folder made for this download
+    pub work: PathBuf,
+    /// what it is there: a YouTube video id, a TIDAL track id
+    pub id: String,
+    /// the album it's from there, when the source says
+    pub album: Option<String>,
+}
+
+impl Got {
+    /// Is it from the album the song was asked from? None: can't tell (or the album is named like the song).
+    pub fn same_album(&self, r: &Req) -> Option<bool> {
+        let album = self.album.as_deref().filter(|a| !a.trim().is_empty())?;
+        same_album(r, &format!("{album}/x"))
+    }
+}
+
+/// Where downloads are made before they're filed: a folder of its own for each, under the cache.
+fn work_root(cfg: &Config) -> PathBuf {
+    cfg.cache_dir().join("fetch")
+}
+
+async fn new_work(cfg: &Config) -> Result<PathBuf> {
+    let dir = work_root(cfg).join(&crate::db::random_id()[..16]);
+    tokio::fs::create_dir_all(&dir).await.with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// What a crash or a restart left half done (called when the worker starts).
+pub async fn clean(cfg: &Config) {
+    let _ = tokio::fs::remove_dir_all(work_root(cfg)).await;
+}
+
+/// The audio file a program left in `dir` (the largest, should there be more).
+fn audio_in(dir: &Path) -> Option<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.path().extension().is_some_and(|x| is_audio(&x.to_string_lossy().to_lowercase())))
+        .max_by_key(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+        .map(|e| e.into_path())
+}
+
+/// Look for a song at one source and download it. None: it isn't there (or nothing there is this song).
+pub async fn fetch(st: &AppState, src: Source, r: &Req) -> Result<Option<Got>> {
+    let work = new_work(&st.cfg).await?;
+    let got = match src {
+        Source::YouTube => youtube::fetch(st, r, &work).await,
+        Source::Tidal => tidal::fetch(st, r, &work).await,
+        Source::Soulseek => Err(anyhow!("Soulseek's downloads are slskd's")),
+    };
+    match got {
+        Ok(Some((id, album))) => match audio_in(&work) {
+            Some(file) => Ok(Some(Got { file, work, id, album })),
+            None => {
+                let _ = tokio::fs::remove_dir_all(&work).await;
+                bail!("{} left no audio file", src.name())
+            }
+        },
+        other => {
+            let _ = tokio::fs::remove_dir_all(&work).await;
+            other.map(|_| None)
+        }
+    }
+}
+
+// ───────────── running the programs ─────────────
+
+pub(crate) struct Ran {
+    pub ok: bool,
+    pub out: String,
+    pub err: String,
+}
+
+impl Ran {
+    /// The line that says what went wrong, short enough for a log.
+    fn problem(&self) -> String {
+        let ansi = regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap();
+        let text = format!("{}\n{}", self.out, self.err);
+        let lines: Vec<String> = text.lines().map(|l| ansi.replace_all(l, "").trim().to_string()).filter(|l| !l.is_empty()).collect();
+        let line = lines.iter().rev().find(|l| l.to_lowercase().contains("error")).or(lines.last()).cloned().unwrap_or_else(|| "it said nothing".into());
+        line.chars().take(300).collect()
+    }
+}
+
+/// Run a program to its end (at most `secs`), keeping what it wrote. It's stopped when that takes longer.
+pub(crate) async fn run(mut cmd: tokio::process::Command, what: &str, secs: u64) -> Result<Ran> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
+    let child = cmd.spawn().with_context(|| format!("{what} couldn't be started (is it installed?)"))?;
+    let out = tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("{what} took longer than {secs} s"))?
+        .with_context(|| format!("running {what}"))?;
+    Ok(Ran {
+        ok: out.status.success(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
+/// Does the program answer `arg` (its version)? The first line of what it says. Asked at most once a minute,
+/// since Podium's status asks every few seconds and each of these is a Python program starting.
+async fn version(program: &Path, arg: &str, env: &[(&str, &Path)]) -> Result<String> {
+    type Seen = std::collections::HashMap<(PathBuf, String), (std::time::Instant, Result<String, String>)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    let key = (program.to_path_buf(), arg.to_string());
+    if let Some((at, was)) = SEEN.lock().unwrap().get(&key)
+        && at.elapsed().as_secs() < 60
+    {
+        return was.clone().map_err(|e| anyhow::anyhow!(e));
+    }
+    let now = version_now(program, arg, env).await;
+    SEEN.lock().unwrap().insert(key, (std::time::Instant::now(), now.as_ref().map(String::clone).map_err(|e| format!("{e:#}"))));
+    now
+}
+
+async fn version_now(program: &Path, arg: &str, env: &[(&str, &Path)]) -> Result<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg(arg).envs(env.iter().copied());
+    let name = program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let ran = run(cmd, &name, 30).await?;
+    if !ran.ok {
+        bail!("{name} doesn't run: {}", ran.problem());
+    }
+    Ok(ran.out.lines().chain(ran.err.lines()).map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(60).collect())
+}
+
+// ───────────── is this the song? ─────────────
+
+/// The song's title, as a source names it: the same once versions' brackets and punctuation are gone, in any
+/// alphabet ("Once in a Lifetime (2005 Remaster)" is "Once in a Lifetime"; "Lifetime" isn't).
+pub(crate) fn same_title(want: &str, have: &str) -> bool {
+    let w = norm(&clean_title(want));
+    if w.is_empty() {
+        return false;
+    }
+    let mut seen = vec![norm(have), norm(&clean_title(have))];
+    seen.extend([norm(&translit(have)), norm(&translit(&clean_title(have)))]);
+    let wants = [w.clone(), norm(&translit(&clean_title(want)))];
+    seen.iter().any(|h| !h.is_empty() && wants.iter().any(|w| h == w || (h.contains(w.as_str()) && ratio(h, w) >= 0.8)))
+}
+
+/// Another version than the one asked for (live, a remix, a cover, sped up…).
+pub(crate) fn other_version(want: &str, have: &str) -> bool {
+    let (want, have) = (want.to_lowercase(), have.to_lowercase());
+    VERSION_WORDS.iter().any(|w| have.contains(w) && !want.contains(w))
+}
+
+/// Is what a source has this song? Its title, one of its artists, and (when both are known) its length within 8 s.
+pub(crate) fn is_song(r: &Req, title: &str, artists: &str, secs: Option<f64>) -> bool {
+    if !same_title(&r.title, title) || other_version(&r.title, title) || !artist_in(&r.artists(), artists) {
+        return false;
+    }
+    match secs {
+        Some(s) if s > 0.0 && r.duration_ms > 0 => (s - r.duration_ms as f64 / 1000.0).abs() <= 8.0,
+        _ => true,
+    }
+}
+
+/// The words a source is searched with: the main artist and the title without "(Remastered)" and the like.
+fn query(r: &Req) -> String {
+    super::requests::pick_query(&r.title, &r.artists())
+}
+
+// ───────────── how they're doing (Podium) ─────────────
+
+/// Each source that's set up: whether it can be used now, and what's wrong when it can't. The programs are asked
+/// for their version, so this takes a moment: for Podium's status, not for every request.
+pub async fn status(st: &AppState) -> Value {
+    let held = held(st);
+    let mut out = vec![];
+    for s in order(&st.cfg) {
+        let (problem, detail): (Option<String>, String) = match s {
+            Source::Soulseek => match super::requests::slskd(st) {
+                Some(sl) if sl.logged_in().await => (crate::vpn::paused(st).then(|| "the VPN is down".to_string()), String::new()),
+                _ => (Some("slskd isn't logged in to Soulseek".into()), String::new()),
+            },
+            Source::YouTube => match version(&st.cfg.ytdlp(), "--version", &[]).await {
+                Ok(v) => (held.map(String::from), format!("yt-dlp {v}")),
+                Err(e) => (Some(format!("{e:#}")), String::new()),
+            },
+            Source::Tidal => match tidal::ready(st).await {
+                Ok(v) => (held.map(String::from), v),
+                Err(e) => (Some(format!("{e:#}")), String::new()),
+            },
+        };
+        out.push(json!({ "source": s.word(), "name": s.name(), "ready": problem.is_none(), "problem": problem.unwrap_or_default(), "detail": detail }));
+    }
+    Value::Array(out)
+}
+
+// ───────────── YouTube Music ─────────────
+
+pub mod youtube {
+    use super::*;
+
+    const SEARCH: &str = "https://music.youtube.com/search";
+    const WATCH: &str = "https://music.youtube.com/watch";
+    /// how many of the search's songs are looked at closely
+    const LOOKS: usize = 3;
+
+    fn ytdlp(cfg: &Config) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(cfg.ytdlp());
+        // only what Conductor says (the user's own yt-dlp.conf could name the file otherwise), and what yt-dlp keeps
+        // between runs goes beside Conductor's own cache: a service's user may have no home folder for it
+        cmd.args(["--ignore-config", "--no-warnings", "--no-progress", "--no-playlist"]);
+        cmd.arg("--cache-dir").arg(cfg.cache_dir().join("yt-dlp"));
+        if let Some(p) = crate::net::downloads_proxy(cfg) {
+            cmd.args(["--proxy", &p]);
+        }
+        if let Some(f) = &cfg.ffmpeg {
+            cmd.arg("--ffmpeg-location").arg(f);
+        }
+        cmd.args(&cfg.ytdlp_args);
+        cmd
+    }
+
+    /// A video id, as YouTube writes them (it goes into a file name and a URL).
+    fn is_id(id: &str) -> bool {
+        (6..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    /// The songs of a search, best first: (video id, title). One JSON object a line, as `--flat-playlist -j` writes.
+    pub(crate) fn search_results(out: &str) -> Vec<(String, String)> {
+        out.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .filter_map(|v| Some((v["id"].as_str().filter(|i| is_id(i))?.to_string(), v["title"].as_str().unwrap_or("").to_string())))
+            .collect()
+    }
+
+    /// Who a video is by, every way yt-dlp says it (a song's artists; else the channel, "Talking Heads - Topic").
+    pub(crate) fn by(info: &Value) -> String {
+        let mut names: Vec<String> = info["artists"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).map(String::from).collect();
+        for k in ["artist", "creator", "channel", "uploader"] {
+            names.extend(info[k].as_str().map(String::from));
+        }
+        names.join(" / ")
+    }
+
+    /// Is this video the song? (`info`: what `yt-dlp -j` says about it.)
+    pub(crate) fn fits(r: &Req, info: &Value) -> bool {
+        if info["is_live"] == true || info["live_status"] == "is_live" {
+            return false;
+        }
+        let title = info["track"].as_str().filter(|t| !t.is_empty()).or(info["title"].as_str()).unwrap_or("");
+        // a song's own title may be cleaner than the video's, but a "(Live)" in either counts
+        let video = info["title"].as_str().unwrap_or("");
+        is_song(r, title, &by(info), info["duration"].as_f64()) && !other_version(&r.title, video)
+    }
+
+    /// The song from YouTube Music into `work`: (video id, its album there). None: nothing there is this song.
+    pub async fn fetch(st: &AppState, r: &Req, work: &Path) -> Result<Option<(String, Option<String>)>> {
+        let q = form_urlencoded::Serializer::new(String::new()).append_pair("q", &query(r)).finish();
+        let mut cmd = ytdlp(&st.cfg);
+        cmd.args(["--flat-playlist", "--dump-json", "--playlist-end", "10", "--"]).arg(format!("{SEARCH}?{q}#songs"));
+        let ran = run(cmd, "yt-dlp", 120).await?;
+        let found = search_results(&ran.out);
+        if found.is_empty() && !ran.ok {
+            bail!("YouTube Music's search failed: {}", ran.problem());
+        }
+        let likely = found.iter().filter(|(_, t)| t.is_empty() || (same_title(&r.title, t) && !other_version(&r.title, t)));
+        let mut failed = None;
+        for (id, _) in likely.take(LOOKS) {
+            let url = format!("{WATCH}?v={id}");
+            let mut cmd = ytdlp(&st.cfg);
+            cmd.args(["--dump-json", "-f", "bestaudio/best", "--"]).arg(&url);
+            let ran = run(cmd, "yt-dlp", 120).await?;
+            let Some(info) = ran.out.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(|_| ran.ok) else {
+                failed = Some(ran.problem()); // not to be had (private, another country, a sign-in asked): the next one
+                continue;
+            };
+            if !fits(r, &info) {
+                continue;
+            }
+            // as it is there (Opus or AAC), only taken out of its container: never converted again
+            let mut cmd = ytdlp(&st.cfg);
+            // (the folder by -P and not in -o: there a % in its path would be read as part of the name's pattern)
+            let mut home = std::ffi::OsString::from("home:");
+            home.push(work);
+            cmd.args(["-f", "bestaudio/best", "-x", "-o", "song.%(ext)s", "-P"]).arg(home).arg("--").arg(&url);
+            let ran = run(cmd, "yt-dlp", 900).await?;
+            let Some(file) = audio_in(work) else {
+                bail!("YouTube Music's download failed: {}", ran.problem());
+            };
+            let album = info["album"].as_str().filter(|a| !a.is_empty()).map(String::from);
+            let year = info["release_year"].as_u64().or_else(|| info["release_date"].as_str().and_then(|d| d.get(..4)?.parse().ok()));
+            let (tags, path) = (Tags::of(r, album.as_deref(), year.map(|y| y as u32)), file.clone());
+            if let Err(e) = tokio::task::spawn_blocking(move || tags.write(&path)).await? {
+                // (it would be filed under its file's name with no artist: better not at all)
+                bail!("the song from YouTube Music couldn't be tagged: {e:#}");
+            }
+            return Ok(Some((id.clone(), album)));
+        }
+        match failed {
+            Some(why) if found.len() <= 1 => bail!("YouTube Music didn't give the song: {why}"),
+            _ => Ok(None),
+        }
+    }
+
+    /// What a song from YouTube Music is tagged with (its file comes with no tags): what was asked for.
+    pub(crate) struct Tags {
+        title: String,
+        artists: Vec<String>,
+        album: String,
+        year: Option<u32>,
+    }
+
+    impl Tags {
+        pub(crate) fn of(r: &Req, album: Option<&str>, year: Option<u32>) -> Self {
+            let album = if r.album.trim().is_empty() { album.unwrap_or("").to_string() } else { r.album.clone() };
+            Self { title: r.title.clone(), artists: r.artists(), album, year }
+        }
+
+        pub(crate) fn write(&self, path: &Path) -> Result<()> {
+            use lofty::{
+                config::WriteOptions,
+                prelude::*,
+                tag::{ItemKey, Tag},
+            };
+            let mut tf = lofty::read_from_path(path)?;
+            if tf.primary_tag().is_none() {
+                tf.insert_tag(Tag::new(tf.primary_tag_type()));
+            }
+            let tag = tf.primary_tag_mut().ok_or_else(|| anyhow!("no tag"))?;
+            tag.set_title(self.title.clone());
+            tag.set_artist(self.artists.join(", "));
+            if let Some(first) = self.artists.first() {
+                tag.remove_key(&ItemKey::AlbumArtist);
+                tag.insert_text(ItemKey::AlbumArtist, first.clone());
+            }
+            if !self.album.is_empty() {
+                tag.set_album(self.album.clone());
+            }
+            if let Some(y) = self.year {
+                tag.set_year(y);
+            }
+            tag.save_to_path(path, WriteOptions::default())?;
+            Ok(())
+        }
+    }
+}
+
+// ───────────── TIDAL ─────────────
+
+pub mod tidal {
+    use super::*;
+    use crate::import::link;
+
+    const NOT_SIGNED_IN: &str = "tiddl isn't signed in to TIDAL: run `conductor tidal login`";
+
+    /// A song in TIDAL's catalog.
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) struct Track {
+        pub id: String,
+        pub title: String,
+        pub artists: Vec<String>,
+        pub album: String,
+        pub secs: f64,
+        pub isrc: String,
+    }
+
+    /// The songs in an answer of TIDAL's API (`/tracks?include=artists,albums`), in its order.
+    pub(crate) fn tracks(p: &Value) -> Vec<Track> {
+        let named = |kind: &str, field: &str| -> std::collections::HashMap<String, String> {
+            p["included"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| i["type"] == kind)
+                .filter_map(|i| Some((i["id"].as_str()?.to_string(), i["attributes"][field].as_str()?.to_string())))
+                .collect()
+        };
+        let (artists, albums) = (named("artists", "name"), named("albums", "title"));
+        let mut out = vec![];
+        for t in p["data"].as_array().into_iter().flatten().filter(|t| t["type"] == "tracks") {
+            let Some(id) = t["id"].as_str().filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) else { continue };
+            let a = &t["attributes"];
+            let rel = |name: &str, names: &std::collections::HashMap<String, String>| -> Vec<String> {
+                t["relationships"][name]["data"].as_array().into_iter().flatten().filter_map(|r| names.get(r["id"].as_str()?)).cloned().collect()
+            };
+            let title = match (a["title"].as_str().unwrap_or(""), a["version"].as_str().filter(|v| !v.is_empty())) {
+                (t, Some(v)) => format!("{t} ({v})"),
+                (t, None) => t.to_string(),
+            };
+            out.push(Track {
+                id: id.to_string(),
+                title,
+                artists: rel("artists", &artists),
+                album: rel("albums", &albums).into_iter().next().unwrap_or_default(),
+                secs: link::iso_duration_ms(a["duration"].as_str().unwrap_or("")) as f64 / 1000.0,
+                isrc: a["isrc"].as_str().unwrap_or("").to_uppercase(),
+            });
+        }
+        out
+    }
+
+    /// The one to take: from the album asked for when there is one, else the first.
+    pub(crate) fn pick(r: &Req, found: Vec<Track>) -> Option<Track> {
+        let at = found.iter().position(|t| same_album(r, &format!("{}/x", t.album)) == Some(true)).unwrap_or(0);
+        found.into_iter().nth(at)
+    }
+
+    /// This song in TIDAL's catalog: the same recording (its ISRC) when TIDAL has it, else by name.
+    async fn find(st: &AppState, r: &Req) -> Result<Option<Track>> {
+        let c = link::client(st, true)?;
+        let token = link::tidal_token(st, &c).await?;
+        let base = st.cfg.tidal_api_url.trim_end_matches('/');
+        let cc = st.cfg.tidal_country.to_uppercase();
+        if let Some(isrc) = r.isrc.as_deref().map(str::trim).filter(|i| i.len() == 12) {
+            let q = link::query(&[("countryCode", &cc), ("filter[isrc]", &isrc.to_uppercase()), ("include", "artists,albums")]);
+            if let Some(p) = link::json(&c, &format!("{base}/tracks?{q}"), Some(&token), "TIDAL").await? {
+                let same: Vec<Track> = tracks(&p).into_iter().filter(|t| !other_version(&r.title, &t.title)).collect();
+                if let Some(t) = pick(r, same) {
+                    return Ok(Some(t));
+                }
+            }
+        }
+        // by name: the search gives ids, the songs themselves are read after
+        let words = crate::catalog::acquire::urlencode(&query(r));
+        let q = link::query(&[("countryCode", &cc), ("include", "tracks")]);
+        let Some(p) = link::json(&c, &format!("{base}/searchResults/{words}/relationships/tracks?{q}"), Some(&token), "TIDAL").await? else {
+            return Ok(None);
+        };
+        let ids: Vec<&str> = p["data"].as_array().into_iter().flatten().filter(|i| i["type"] == "tracks").filter_map(|i| i["id"].as_str()).take(20).collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let q = link::query(&[("countryCode", &cc), ("filter[id]", &ids.join(",")), ("include", "artists,albums")]);
+        let Some(p) = link::json(&c, &format!("{base}/tracks?{q}"), Some(&token), "TIDAL").await? else { return Ok(None) };
+        // in the search's order (the best first), whatever order the songs came back in
+        let mut found = tracks(&p);
+        found.sort_by_key(|t| ids.iter().position(|i| *i == t.id).unwrap_or(usize::MAX));
+        let fit: Vec<Track> = found.into_iter().filter(|t| is_song(r, &t.title, &t.artists.join(" / "), Some(t.secs))).collect();
+        Ok(pick(r, fit))
+    }
+
+    /// Where tiddl keeps its sign-in (and its own settings): where TIDDL_PATH says; else its own ~/.tiddl when it's
+    /// signed in there already; else a folder in Conductor's data, so a service or a container with no home folder
+    /// has one that stays. tiddl is always run with it (`conductor tidal login` too).
+    pub fn home(cfg: &Config) -> PathBuf {
+        if let Some(p) = std::env::var_os("TIDDL_PATH").filter(|p| !p.is_empty()) {
+            return p.into();
+        }
+        let own = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".tiddl"));
+        match own {
+            Some(p) if signed_in_at(&p) => p,
+            _ => cfg.data_dir.join("tiddl"),
+        }
+    }
+
+    fn tiddl(cfg: &Config) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(cfg.tiddl());
+        let home = home(cfg);
+        // tiddl asks for the home folder as it starts; a service's user may have none
+        if cfg!(unix) && std::env::var_os("HOME").is_none_or(|h| h.is_empty()) {
+            cmd.env("HOME", &home);
+        }
+        cmd.env("TIDDL_PATH", home);
+        if let Some(p) = crate::net::downloads_proxy(cfg) {
+            for k in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+                cmd.env(k, &p);
+            }
+        }
+        cmd
+    }
+
+    /// `conductor tidal login`: tiddl's own sign-in (a link to open and approve with your TIDAL account), kept where
+    /// Conductor's tiddl looks for it.
+    pub async fn login(cfg: &Config) -> Result<()> {
+        let home = home(cfg);
+        std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
+        let mut cmd = tiddl(cfg);
+        cmd.args(["auth", "login", "--no-browser"]);
+        let status = cmd.status().await.with_context(|| format!("{} couldn't be started (is tiddl installed?)", cfg.tiddl().display()))?;
+        if !status.success() || !signed_in_at(&home) {
+            bail!("tiddl didn't sign in");
+        }
+        println!("Signed in to TIDAL (kept in {}).", home.display());
+        if !cfg.tidal_downloads {
+            println!("Turn TIDAL on with tidal_downloads = true (and tidal_client_id / tidal_client_secret, to find the songs).");
+        }
+        Ok(())
+    }
+
+    /// Does tiddl's folder hold a sign-in (auth.json with a token; tiddl renews it by itself)?
+    pub(crate) fn signed_in_at(home: &Path) -> bool {
+        let Ok(text) = std::fs::read_to_string(home.join("auth.json")) else { return false };
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        v["token"].as_str().is_some_and(|t| !t.is_empty())
+    }
+
+    /// Can TIDAL be used: the API key is set, tiddl runs and is signed in. Says what's there, or what's missing.
+    pub async fn ready(st: &AppState) -> Result<String> {
+        if st.cfg.tidal_client_id.is_none() || st.cfg.tidal_client_secret.is_none() {
+            bail!("finding songs on TIDAL needs its free API key: tidal_client_id and tidal_client_secret (developer.tidal.com)");
+        }
+        // tiddl makes its folder as it starts, and stops when it can't (a container's user has no home to make it in)
+        let home = home(&st.cfg);
+        let _ = std::fs::create_dir_all(&home);
+        version(&st.cfg.tiddl(), "--help", &[("TIDDL_PATH", &home)]).await?;
+        if !signed_in_at(&home) {
+            bail!("{NOT_SIGNED_IN}");
+        }
+        Ok(format!("tiddl, {} quality", st.cfg.tidal_quality))
+    }
+
+    /// The song from TIDAL into `work`: (track id, its album there). None: TIDAL doesn't have it.
+    pub async fn fetch(st: &AppState, r: &Req, work: &Path) -> Result<Option<(String, Option<String>)>> {
+        if !signed_in_at(&home(&st.cfg)) {
+            bail!("{NOT_SIGNED_IN}");
+        }
+        let Some(t) = find(st, r).await? else { return Ok(None) };
+        let mut cmd = tiddl(&st.cfg);
+        // into its own folder, named by its id; tiddl's own "already downloaded" look is kept to that folder
+        cmd.args(["download", "-q", &st.cfg.tidal_quality, "--no-skip", "-o", "{item.id}"]);
+        cmd.arg("-p").arg(work).arg("--scan-path").arg(work).args(["url", &format!("track/{}", t.id)]);
+        cmd.env("NO_COLOR", "1").env("COLUMNS", "200");
+        let ran = run(cmd, "tiddl", 900).await?;
+        if audio_in(work).is_none() {
+            bail!("TIDAL's download failed: {}", ran.problem());
+        }
+        Ok(Some((t.id, Some(t.album).filter(|a| !a.is_empty()))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(title: &str, artist: &str, album: &str, secs: i64) -> Req {
+        Req {
+            key: "dz-t-1".into(),
+            title: title.into(),
+            artists_json: serde_json::to_string(&[artist]).unwrap(),
+            album: album.into(),
+            duration_ms: secs * 1000,
+            isrc: None,
+            folder: "Songs".into(),
+            status: "retry".into(),
+            slsk_user: None,
+            slsk_file: None,
+            searches: 0,
+            last_search: 0,
+            tried_json: "[]".into(),
+            found: false,
+            since: 0,
+            youtube_tries: 0,
+            youtube_at: 0,
+            tidal_tries: 0,
+            tidal_at: 0,
+        }
+    }
+
+    #[test]
+    fn the_order_is_the_settings_then_the_rest() {
+        let mut c = Config::default();
+        assert!(order(&c).is_empty() && !any_direct(&c));
+        c.youtube_music = true;
+        c.tidal_downloads = true;
+        c.slskd_url = Some("http://x".into());
+        c.slskd_api_key = Some("k".into());
+        assert_eq!(order(&c), [Source::Tidal, Source::Soulseek, Source::YouTube]);
+        c.download_order = vec!["YouTube".into()];
+        assert_eq!(order(&c), [Source::YouTube, Source::Tidal, Source::Soulseek], "one that isn't named comes after");
+        c.download_order = vec!["soulseek".into(), "youtube music".into(), "tidal".into(), "soulseek".into()];
+        assert_eq!(order(&c), [Source::Soulseek, Source::YouTube, Source::Tidal]);
+        c.tidal_downloads = false;
+        c.slskd_api_key = None;
+        assert_eq!(order(&c), [Source::YouTube], "only the ones that are set up");
+        assert_eq!(Source::parse("spotify"), None);
+        for s in Source::ALL {
+            assert_eq!(Source::parse(s.word()), Some(s));
+            assert_eq!(Source::parse(s.name()), Some(s));
+        }
+    }
+
+    #[test]
+    fn only_the_song_itself() {
+        let r = req("Once in a Lifetime", "Talking Heads", "Remain in Light", 259);
+        assert!(is_song(&r, "Once in a Lifetime", "Talking Heads", Some(259.0)));
+        assert!(is_song(&r, "Once in a Lifetime (2005 Remaster)", "Talking Heads / Talking Heads - Topic", Some(262.0)));
+        assert!(is_song(&r, "Once In A Lifetime", "Talking Heads", None), "no length told: the names decide");
+        assert!(!is_song(&r, "Once in a Lifetime (Live)", "Talking Heads", Some(259.0)));
+        assert!(!is_song(&r, "Once in a Lifetime", "Talking Heads", Some(330.0)), "another length: another recording");
+        assert!(!is_song(&r, "Once in a Lifetime", "Some Tribute Band", Some(259.0)));
+        assert!(!is_song(&r, "Lifetime", "Talking Heads", Some(259.0)));
+        assert!(!is_song(&r, "Once in a Lifetime Sunshine Supermix", "Talking Heads", Some(259.0)));
+        // a live version that was asked for is itself
+        let live = req("Once in a Lifetime (Live)", "Talking Heads", "Stop Making Sense", 330);
+        assert!(is_song(&live, "Once in a Lifetime (Live)", "Talking Heads", Some(331.0)));
+        // any alphabet
+        let ru = req("Город золотой", "Аквариум", "", 0);
+        assert!(is_song(&ru, "Gorod zolotoy", "Akvarium", None));
+    }
+
+    #[test]
+    fn youtube_musics_answers() {
+        let out = "{\"id\": \"abcDEF12345\", \"title\": \"Once in a Lifetime\", \"url\": \"https://music.youtube.com/watch?v=abcDEF12345\"}\n\
+                   WARNING: something\n\
+                   {\"id\": \"../../etc\", \"title\": \"not an id\"}\n\
+                   {\"id\": \"zyx_-987654\", \"title\": \"Once in a Lifetime (Live)\"}\n";
+        assert_eq!(
+            youtube::search_results(out),
+            [("abcDEF12345".to_string(), "Once in a Lifetime".to_string()), ("zyx_-987654".to_string(), "Once in a Lifetime (Live)".to_string())]
+        );
+        let r = req("Once in a Lifetime", "Talking Heads", "Remain in Light", 259);
+        let song = json!({ "title": "Once in a Lifetime (2005 Remaster)", "track": "Once in a Lifetime", "artists": ["Talking Heads"],
+                           "channel": "Talking Heads - Topic", "album": "Remain in Light", "duration": 260 });
+        assert!(youtube::fits(&r, &song));
+        // a video of it: only the channel says who it's by
+        assert!(youtube::fits(&r, &json!({ "title": "Once in a Lifetime", "channel": "Talking Heads", "duration": 261 })));
+        assert!(!youtube::fits(&r, &json!({ "title": "Once in a Lifetime (Live at Wembley)", "track": "Once in a Lifetime", "artists": ["Talking Heads"], "duration": 260 })));
+        assert!(!youtube::fits(&r, &json!({ "title": "Once in a Lifetime", "channel": "Karaoke Hits", "duration": 259 })));
+        assert!(!youtube::fits(&r, &json!({ "title": "Once in a Lifetime", "artists": ["Talking Heads"], "duration": 259, "is_live": true })));
+    }
+
+    #[test]
+    fn tidals_answers() {
+        let p = json!({
+            "data": [
+                { "id": "111", "type": "tracks", "attributes": { "title": "Once in a Lifetime", "version": "2005 Remaster", "isrc": "usrh10501234", "duration": "PT4M19S" },
+                  "relationships": { "artists": { "data": [{ "id": "9", "type": "artists" }] }, "albums": { "data": [{ "id": "70", "type": "albums" }] } } },
+                { "id": "222", "type": "tracks", "attributes": { "title": "Once in a Lifetime", "isrc": "USRH10501234", "duration": "PT4M19S" },
+                  "relationships": { "artists": { "data": [{ "id": "9", "type": "artists" }] }, "albums": { "data": [{ "id": "71", "type": "albums" }] } } },
+                { "id": "not-a-number", "type": "tracks", "attributes": { "title": "x" } },
+            ],
+            "included": [
+                { "id": "9", "type": "artists", "attributes": { "name": "Talking Heads" } },
+                { "id": "70", "type": "albums", "attributes": { "title": "The Best of Talking Heads" } },
+                { "id": "71", "type": "albums", "attributes": { "title": "Remain in Light (Deluxe Version)" } },
+            ],
+        });
+        let found = tidal::tracks(&p);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].title, "Once in a Lifetime (2005 Remaster)");
+        assert_eq!((found[0].artists.as_slice(), found[0].album.as_str()), (&["Talking Heads".to_string()][..], "The Best of Talking Heads"));
+        assert_eq!((found[0].secs, found[0].isrc.as_str()), (259.0, "USRH10501234"));
+        // the one from the album that was asked for, when there is one
+        let r = req("Once in a Lifetime", "Talking Heads", "Remain in Light", 259);
+        assert_eq!(tidal::pick(&r, found.clone()).unwrap().id, "222");
+        assert_eq!(tidal::pick(&req("Once in a Lifetime", "Talking Heads", "Sand in the Vaseline", 259), found).unwrap().id, "111");
+        assert_eq!(tidal::pick(&r, vec![]), None);
+    }
+
+    /// What YouTube gives has no tags: Opus mostly, AAC sometimes. Each is tagged with what was asked for.
+    #[test]
+    fn a_song_from_youtube_is_tagged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut r = req("Город золотой", "Аквариум", "", 2);
+        r.artists_json = serde_json::to_string(&["Аквариум", "Guest"]).unwrap();
+        for (name, codec) in [("song.opus", "libopus"), ("song.m4a", "aac")] {
+            let path = tmp.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-map_metadata", "-1", "-c:a", codec])
+                .arg(&path)
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipping {name}: ffmpeg can't make it here");
+                continue;
+            }
+            youtube::Tags::of(&r, Some("Десять стрел"), Some(1986)).write(&path).unwrap();
+            let m = crate::library::read_meta(&path);
+            assert_eq!((m.title.as_str(), m.artist.as_str(), m.album_artist.as_str()), ("Город золотой", "Аквариум, Guest", "Аквариум"), "{name}");
+            assert_eq!((m.album.as_str(), m.year), ("Десять стрел", Some(1986)), "{name}: the album YouTube Music names, when none was asked for");
+            assert!(m.duration_ms > 1500, "{name} still plays");
+        }
+    }
+
+    #[test]
+    fn tiddls_sign_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!tidal::signed_in_at(tmp.path()), "no auth.json: never signed in");
+        std::fs::write(tmp.path().join("auth.json"), r#"{"token":null,"refresh_token":null,"expires_at":0}"#).unwrap();
+        assert!(!tidal::signed_in_at(tmp.path()), "signed out");
+        std::fs::write(tmp.path().join("auth.json"), r#"{"token":"abc","refresh_token":"def","expires_at":1}"#).unwrap();
+        assert!(tidal::signed_in_at(tmp.path()));
+    }
+
+    #[test]
+    fn what_a_program_said_went_wrong() {
+        let ran = Ran { ok: false, out: "[youtube] Extracting URL\n".into(), err: "WARNING: x\n\x1b[0;31mERROR:\x1b[0m [youtube] abc: Sign in to confirm you're not a bot\n\n".into() };
+        assert_eq!(ran.problem(), "ERROR: [youtube] abc: Sign in to confirm you're not a bot");
+        assert_eq!(Ran { ok: false, out: String::new(), err: String::new() }.problem(), "it said nothing");
+    }
+}
