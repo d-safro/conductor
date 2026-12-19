@@ -261,7 +261,7 @@ pub struct Ctx {
     pub p: Params,
     pub headers: HeaderMap,
     pub client: String,
-    /// The raw request body, for the calls that take one that isn't a form (identifySong).
+    /// The raw request body, for the calls that take one that isn't a form (identifySong, setAvatar).
     pub body: axum::body::Bytes,
     /// What of the server is in the user's library (see `crate::shelf`).
     pub scope: Scope,
@@ -347,6 +347,16 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
         // the body is a short recording, whatever it's labelled as (many HTTP libraries call any body a form); the
         // login is in the query
         body = to_bytes(req.into_body(), 16 << 20).await.unwrap_or_default();
+    } else if is_post && method == "setAvatar" {
+        // the body is the picture, whatever it's labelled as; the login is in the query (encore.account)
+        match to_bytes(req.into_body(), crate::profile::MAX_BYTES).await {
+            Ok(b) => body = b,
+            Err(_) => {
+                let fmt = if pairs.iter().any(|(k, v)| k == "f" && v == "json") { Fmt::Json } else { Fmt::Xml };
+                let e = ApiError { http: StatusCode::PAYLOAD_TOO_LARGE, ..ApiError::new(0, "The picture is too large (8 MB at most)") };
+                return render(fmt, Err(e));
+            }
+        }
     } else if is_post && is_form {
         match to_bytes(req.into_body(), MAX_FORM).await {
             Ok(b) => pairs.extend(form_urlencoded::parse(&b).into_owned()),
@@ -487,6 +497,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.search", "versions": [1] },
             { "name": "encore.library", "versions": [1] },
             { "name": "encore.tags", "versions": [1] },
+            { "name": "encore.account", "versions": [1] },
         ] })),
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
@@ -563,6 +574,9 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "deleteUser" => users::delete_user(c).await,
         "changePassword" => users::change_password(c).await,
         "getAvatar" => users::get_avatar(c).await,
+        "setAvatar" => users::set_avatar(c).await,
+        "deleteAvatar" => users::delete_avatar(c).await,
+        "setProfile" => users::set_profile(c).await,
         "getShares" => shares::get_shares(c).await,
         "createShare" => shares::create(c).await,
         "updateShare" => shares::update(c).await,

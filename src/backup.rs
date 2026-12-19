@@ -7,7 +7,7 @@
 //! `backup_keep` (7; 0: none).
 //!
 //! In the zip: `conductor.db` (a consistent copy, made while the server runs), `secret.key` (without it the saved
-//! passwords can't be read), `config.toml` and `secrets.toml`, the playlist pictures, and `backup.json` (what's in
+//! passwords can't be read), `config.toml` and `secrets.toml`, the playlist pictures and people's pictures, and `backup.json` (what's in
 //! it, from which version). The zip holds secrets, so it's readable only by you. Music and the cache aren't in it.
 
 use std::{
@@ -23,6 +23,9 @@ use tracing::{info, warn};
 use crate::{config::Config, db::Db};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The folders of pictures in the data folder that go into a backup: playlists' own, and people's (encore.account).
+const PICTURES: [&str; 2] = ["playlist-images", "avatars"];
 
 fn stamp() -> String {
     chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
@@ -58,11 +61,12 @@ pub async fn make(cfg: &Config, db: &Db, out: &Path) -> Result<u64> {
             files.push(("secret.key".into(), key));
         }
         files.extend(settings_files(cfg).into_iter().filter(|(_, p)| p.is_file()));
-        let pics = cfg.data_dir.join("playlist-images");
-        if let Ok(rd) = std::fs::read_dir(&pics) {
-            for e in rd.flatten() {
-                if e.path().is_file() {
-                    files.push((format!("playlist-images/{}", e.file_name().to_string_lossy()), e.path()));
+        for folder in PICTURES {
+            if let Ok(rd) = std::fs::read_dir(cfg.data_dir.join(folder)) {
+                for e in rd.flatten() {
+                    if e.path().is_file() {
+                        files.push((format!("{folder}/{}", e.file_name().to_string_lossy()), e.path()));
+                    }
                 }
             }
         }
@@ -147,13 +151,13 @@ pub fn restore(cfg: &Config, zip_path: &Path, force: bool) -> Result<Restored> {
         }
         match name {
             "conductor.db" | "secret.key" => Some(cfg.data_dir.join(name)),
-            n if n.starts_with("playlist-images/") => {
-                let file = n.trim_start_matches("playlist-images/");
-                // a plain file name only: nothing outside the folder
-                (!file.is_empty() && !file.contains(['/', '\\']) && file != ".." && file != ".")
-                    .then(|| cfg.data_dir.join("playlist-images").join(file))
+            n => {
+                let (folder, file) = n.split_once('/')?;
+                // one of the picture folders, and a plain file name only: nothing outside the folder. Anything else
+                // (config.toml without a settings file in use, or unknown) is left out.
+                (PICTURES.contains(&folder) && !file.is_empty() && !file.contains(['/', '\\']) && file != ".." && file != ".")
+                    .then(|| cfg.data_dir.join(folder).join(file))
             }
-            _ => None, // config.toml without a settings file in use, or anything unknown: left out
         }
     };
     let db = cfg.data_dir.join("conductor.db");
@@ -164,7 +168,7 @@ pub fn restore(cfg: &Config, zip_path: &Path, force: bool) -> Result<Restored> {
         }
         let aside = cfg.data_dir.join(format!("before-restore-{}", stamp()));
         std::fs::create_dir_all(&aside)?;
-        let mut moving: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images"]
+        let mut moving: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images", "avatars"]
             .iter()
             .map(|n| cfg.data_dir.join(n))
             .collect();

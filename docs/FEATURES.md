@@ -100,8 +100,8 @@ The detailed list. The [README](../README.md) has the short version.
   made; visitors get them by their place in the list, never an id, rate-limited per address; expiry and visit counts.
 - **Backups**: `conductor backup [FILE]`, `conductor restore FILE [--force]`, and one a day in `<data>/backups` (the
   newest `backup_keep`, 7, kept). One private zip: a consistent copy of the database, `secret.key`, `config.toml`
-  and `secrets.toml`, the playlist pictures. Restoring refuses while Conductor runs or over an existing library
-  without `--force` (then it's moved aside, never deleted).
+  and `secrets.toml`, the playlist pictures and people's pictures. Restoring refuses while Conductor runs or over an
+  existing library without `--force` (then it's moved aside, never deleted).
 - **Smart playlists** in Navidrome's rule format (`all`/`any`, is, contains, gt/lt, inTheRange, inTheLast,
   before/after, inPlaylist…; sort, order, limit). They refill themselves when read (at most once a minute) and
   can't be edited by hand (`readonly`). `inPlaylist` only sees your own playlists and public ones.
@@ -131,6 +131,12 @@ The detailed list. The [README](../README.md) has the short version.
   asked; anyone else only for themselves. An admin can also send a file of their own (`uploadRequestFile`): it's
   checked, tagged as what was asked for, filed like a download and in the library at once. Both also in Podium's
   "Pick by hand", and they need no slskd.
+- **Your picture and your name** (`encore.account`): each account chooses a picture (`setAvatar`, JPEG, PNG or
+  WebP; kept as a 512×512 square, without the photo's EXIF, so no location) and a name to show (`setProfile`).
+  `getUser` / `getUsers` say both (`displayName`, `avatar`), `getAvatar` sends the picture at the size asked for,
+  and every app hears `profile` when one changes. An admin may take a picture away (also in Podium › Users) or
+  change someone's name, never choose a picture for them. Without one, apps show the username and the drawn
+  picture, as before.
 - **A song's details, fixed by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year
   and genre (`getSongTags`, `setSongTags`), one song or the album's details on all its songs. The change is written
   into the file's own tags (MP3, FLAC, M4A, Ogg, Opus, WAV…), so every app and a later scan see it; where the file

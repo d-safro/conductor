@@ -269,6 +269,12 @@ impl Live {
         self.publish("playlist", Audience::User(owner.to_string()), json!({ "id": id, "deleted": deleted }));
     }
 
+    /// Someone's picture or name changed (encore.account): everyone signed in hears, since anyone may show them
+    /// (their own other devices, People, a shared playlist's members).
+    pub fn profile_changed(&self, username: &str) {
+        self.publish("profile", Audience::Everyone, json!({ "username": username }));
+    }
+
     /// The newest event's number (0: none yet).
     pub fn last_event(&self) -> u64 {
         self.log().last

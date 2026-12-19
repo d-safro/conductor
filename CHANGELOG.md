@@ -4,6 +4,22 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Added
+- **Your picture and your name.** Each account can choose a picture and a name to show instead of the username
+  (for Encore's account area). Apps that don't know about them see what they always did.
+  - The picture can be a JPEG, PNG or WebP of up to 8 MB. Conductor cuts it to the square in its middle, scales it
+    to 512×512 and keeps it as a new JPEG, so nothing else of the file is kept: a phone photo's location goes.
+  - Anyone signed in to the server sees everyone's pictures; nobody else does.
+  - Only you choose your picture. An admin can take someone's picture away (also in Podium › Users, which now shows
+    everyone's picture and name) and change their name, but not put a picture on them.
+  - The pictures are kept in `avatars/` in the data folder, go into backups and come back with a restore, and go
+    when their account is deleted.
+  - For apps: `displayName` and `avatar` on `getUser` and `getUsers`, the new calls `setAvatar`, `deleteAvatar` and
+    `setProfile`, `size` on `getAvatar` (with an ETag), and the `profile` live event (`encore.account`,
+    docs/api/encore.account.md).
+
 ## 1.13.0 (2026-12-18)
 
 ### Added
