@@ -28,6 +28,13 @@ pub const MAX_DEVICES: usize = 20;
 pub const MAX_CMD_BYTES: usize = 512 * 1024;
 pub const JAM_ONLINE_SECS: i64 = 60;
 pub const JAM_GUEST_SECS: i64 = 120;
+/// A guest who listens says where they are every 5 s; not heard from for this long, they're only "here".
+pub const JAM_HEARING_SECS: i64 = 15;
+/// Songs after the playing one that a Jam's guests may load ahead, and songs just played that they may finish.
+pub const JAM_STREAM_AHEAD: usize = 5;
+pub const JAM_STREAM_BEHIND: usize = 3;
+/// People a Jam lists by name (it counts all of them).
+pub const JAM_PEOPLE_SHOWN: usize = 50;
 
 pub fn now_ms() -> i64 {
     crate::db::now_ms()
@@ -62,6 +69,44 @@ pub struct Pair {
     pub login: Option<Value>,
 }
 
+/// Where a guest who listens on their own device says they are in a song.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hearing {
+    pub song: String,
+    /// the position, and the server's time (ms) at which it was that
+    pub position_ms: i64,
+    pub at_ms: i64,
+    /// playing, buffering or paused
+    pub state: String,
+    /// how far from the host's position they measured themselves (ms; + is ahead)
+    pub diff_ms: i64,
+    /// when they said so (the server's clock)
+    pub said_ms: i64,
+}
+
+impl Hearing {
+    /// Where that puts them at `now`.
+    pub fn position_at(&self, now: i64) -> i64 {
+        if self.state == "playing" { self.position_ms + (now - self.at_ms).max(0) } else { self.position_ms }
+    }
+}
+
+/// Someone in a Jam through its link.
+#[derive(Clone, Debug, Default)]
+pub struct Guest {
+    pub name: String,
+    pub seen_ms: i64,
+    /// None: on the page, without listening
+    pub hearing: Option<Hearing>,
+}
+
+impl Guest {
+    /// What they're hearing, if they said so lately.
+    pub fn hearing_at(&self, now: i64) -> Option<&Hearing> {
+        self.hearing.as_ref().filter(|h| now - h.said_ms < JAM_HEARING_SECS * 1000)
+    }
+}
+
 #[derive(Default)]
 pub struct Jam {
     pub token: String,
@@ -72,9 +117,20 @@ pub struct Jam {
     pub cmds: Vec<Value>,
     pub seq: i64,
     pub covers: std::collections::HashSet<String>,
-    pub guests: HashMap<String, (String, i64)>,
+    pub guests: HashMap<String, Guest>,
     pub hits: HashMap<String, Vec<i64>>,
     pub last_skip_ms: i64,
+    /// guests may hear the music on their own devices (the host's choice)
+    pub listen: bool,
+    /// the songs they may load: the playing one and the next few, and the last few that played
+    pub streams: Vec<String>,
+    pub played: VecDeque<String>,
+    /// goes up when what guests see changes (the host's state, the people): their live streams send it then
+    pub rev: u64,
+    /// goes up when the people change (someone comes, starts or stops listening, falls behind): the host's jamPoll
+    pub people_rev: u64,
+    /// live streams open on this Jam
+    pub streams_open: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Jam {
@@ -88,11 +144,104 @@ impl Jam {
         }
     }
     pub fn guest_count(&self, now: i64) -> usize {
-        self.guests.values().filter(|(_, t)| now - t < JAM_GUEST_SECS * 1000).count()
+        self.guests.values().filter(|g| now - g.seen_ms < JAM_GUEST_SECS * 1000).count()
     }
-    pub fn public(&self, now: i64) -> Value {
+
+    /// The people here, by name: who listens, in which state, and where in which song (`me`: the one asking).
+    pub fn people(&self, now: i64, me: Option<&str>) -> Vec<Value> {
+        let mut here: Vec<(&String, &Guest)> = self.guests.iter().filter(|(_, g)| now - g.seen_ms < JAM_GUEST_SECS * 1000).collect();
+        here.sort_by(|a, b| (a.1.name.to_lowercase(), a.0).cmp(&(b.1.name.to_lowercase(), b.0)));
+        here.into_iter()
+            .take(JAM_PEOPLE_SHOWN)
+            .map(|(id, g)| {
+                let mut p = json!({ "name": g.name, "state": "here" });
+                if let Some(h) = g.hearing_at(now) {
+                    p["state"] = h.state.clone().into();
+                    p["id"] = h.song.clone().into();
+                    p["positionMs"] = h.position_ms.into();
+                    p["at"] = h.at_ms.into();
+                    p["diffMs"] = h.diff_ms.into();
+                }
+                if me == Some(id.as_str()) {
+                    p["me"] = true.into();
+                }
+                p
+            })
+            .collect()
+    }
+
+    /// Who is here and in which state, as one string: when it changes, the people have (someone left, or stopped
+    /// saying where they are, without anything else happening).
+    pub fn people_mark(&self, now: i64) -> String {
+        let mut m: Vec<String> = self
+            .guests
+            .iter()
+            .filter(|(_, g)| now - g.seen_ms < JAM_GUEST_SECS * 1000)
+            .map(|(id, g)| format!("{id}:{}", g.hearing_at(now).map_or("here", |h| h.state.as_str())))
+            .collect();
+        m.sort();
+        m.join(",")
+    }
+
+    /// A guest is here (asked for the state, or keeps a live stream open). True: someone new, who is counted.
+    pub fn see_guest(&mut self, id: &str, name: &str, now: i64, max: usize) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        let id: String = id.chars().take(40).collect();
+        if let Some(g) = self.guests.get_mut(&id) {
+            g.seen_ms = now;
+            if !name.is_empty() && g.name != name {
+                g.name = name.chars().take(30).collect();
+                self.people_changed();
+            }
+            return false;
+        }
+        if self.guests.len() >= max {
+            self.guests.retain(|_, g| now - g.seen_ms < JAM_GUEST_SECS * 1000);
+        }
+        // past the limit a new guest still sees the Jam, just isn't counted
+        if self.guests.len() >= max {
+            return false;
+        }
+        self.guests.insert(id, Guest { name: name.chars().take(30).collect(), seen_ms: now, hearing: None });
+        self.people_changed();
+        true
+    }
+
+    pub fn people_changed(&mut self) {
+        self.people_rev += 1;
+        self.rev += 1;
+    }
+
+    /// The host sent its queue: which songs guests may load now.
+    pub fn allow_streams(&mut self) {
+        let id = |v: &Value| v.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+        let now = self.state.get("now").and_then(id);
+        let mut allowed: Vec<String> = now.iter().cloned().collect();
+        if let Some(Value::Array(q)) = self.state.get("queue") {
+            allowed.extend(q.iter().filter_map(id).take(JAM_STREAM_AHEAD));
+        }
+        // the song that was playing may be finished by someone a moment behind
+        if let Some(old) = self.streams.first().filter(|o| now.as_ref() != Some(*o)).cloned() {
+            self.played.retain(|p| *p != old);
+            self.played.push_back(old);
+            while self.played.len() > JAM_STREAM_BEHIND {
+                self.played.pop_front();
+            }
+        }
+        self.streams = allowed;
+    }
+
+    pub fn may_stream(&self, id: &str) -> bool {
+        self.listen && (self.streams.iter().any(|s| s == id) || self.played.iter().any(|s| s == id))
+    }
+
+    /// What guests see. `now`: the server's clock, which the playhead (`state.play.at`) is told in.
+    pub fn public(&self, now: i64, me: Option<&str>) -> Value {
         json!({ "host": self.host_name, "online": now - self.seen_ms < JAM_ONLINE_SECS * 1000,
-                "guests": self.guest_count(now), "state": self.state, "pending": [] })
+                "guests": self.guest_count(now), "state": self.state, "pending": [],
+                "listen": self.listen, "now": now, "rev": self.rev, "people": self.people(now, me) })
     }
 }
 

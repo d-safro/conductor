@@ -173,6 +173,12 @@ The detailed list. The [README](../README.md) has the short version.
 - **Ensemble** (Jam): `jamStart/State/Poll/End` for the app; the guest page on its own listener (`jam_listen`, default
   127.0.0.1:4535: nothing else is served there), with rate limits and covers only from the queue or guests' searches.
   Set `jam_public_url` to the address guests open (e.g. through Tailscale Funnel).
+  **Listening along** (the host's choice, `jamStart` `listen`): guests hear the music on their own devices, in time
+  with the host. The host's app sends a playhead (a position and the server's time it was that, `jamTime`); the page
+  asks the server's clock (`/jam/<token>/time`), plays the song itself (`/jam/<token>/stream/<id>`: the playing
+  song, the next 5 and the last 3, no other) and keeps to the playhead, a little faster or slower or with a jump;
+  changes arrive at once (`/jam/<token>/events`); each listener says where it is (`/jam/<token>/here`), and
+  everyone sees who is in sync (`people`).
 - **Podcasts**: the whole Subsonic podcast API; feeds checked every 2 hours; episodes stream through from the
   podcast's server (with seeking) unless saved on the server (`downloadPodcastEpisode`, or `podcast_keep` newest
   per show; a saved episode is converted like a song when the app asks for another format or a lower bitrate,

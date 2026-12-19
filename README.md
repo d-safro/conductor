@@ -97,7 +97,7 @@ bring everything over, keeping your songs' ids so your apps carry on where they 
 | Metronome | Automix analysis (where songs start, end and fade) |
 | Interlude | the DJ between songs |
 | Libretto | lyrics translation |
-| Ensemble | Jam (friends add to your queue) |
+| Ensemble | Jam (friends add to your queue, and listen along on their own devices) |
 | Chorus | collaborative playlists |
 | Repertoire | your mixes (Discover Weekly, Release Radar, Daily Mixes, Daylist) |
 | Marquee | concerts near you |

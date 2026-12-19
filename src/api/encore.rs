@@ -692,7 +692,9 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
         return Err(ApiError::new(0, "Jam isn't set up on the server yet (jam_public_url)"));
     };
     let host = Some(clean(c.p.get("name"), 40)).filter(|s| !s.is_empty()).unwrap_or_else(|| c.user.name.clone());
-    let token = {
+    // guests hear the music on their own devices: the host's choice, said when starting (or again, to change it)
+    let listen = c.p.bool("listen");
+    let (token, listen) = {
         let mut g = c.st.live.lock();
         let existing = g.jams.values().find(|j| j.owner_id == c.user.id).map(|j| j.token.clone()); // one Jam per account
         let token = existing.unwrap_or_else(|| format!("{}{}", db::random_id(), &db::random_id()[..8]));
@@ -703,10 +705,15 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
             ..Default::default()
         });
         j.seen_ms = now_ms();
-        token
+        if let Some(l) = listen.filter(|l| *l != j.listen) {
+            j.listen = l;
+            j.rev += 1;
+        }
+        (token, j.listen)
     };
+    c.st.live.bump(); // (guests already on the page hear that they may listen, or no longer)
     crate::jam::save(&c.st).await;
-    ok(json!({ "jam": { "token": token, "url": format!("{}/jam/{token}", base.trim_end_matches('/')) } }))
+    ok(json!({ "jam": { "token": token, "url": format!("{}/jam/{token}", base.trim_end_matches('/')), "listen": listen, "now": now_ms() } }))
 }
 
 pub async fn jam_end(c: &Ctx) -> Result<Reply, ApiError> {
@@ -722,9 +729,22 @@ pub async fn jam_end(c: &Ctx) -> Result<Reply, ApiError> {
     ok(json!({ "jam": {} }))
 }
 
+/// The server's clock (ms): the host's app asks a few times, keeps the answer that came back fastest, and tells
+/// its playhead (`state.play.at` in jamState) in this clock, as the guests read it.
+pub async fn jam_time(_c: &Ctx) -> Result<Reply, ApiError> {
+    ok(json!({ "jam": { "now": now_ms() } }))
+}
+
 pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     let token = c.p.get("token").unwrap_or("");
-    let state = json_param(c, "state").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let mut state = json_param(c, "state").and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    let now = now_ms();
+    // the playhead: a position and the server's time it was that. A time ahead of the clock would have every guest
+    // play behind the host, so it's no later than now.
+    if let Some(play) = state.get_mut("play").and_then(Value::as_object_mut) {
+        let at = play.get("at").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(now);
+        play.insert("at".into(), at.min(now + 250).into());
+    }
     let mut g = c.st.live.lock();
     let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
     let mut songs: Vec<&Value> = vec![];
@@ -742,27 +762,39 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     if j.covers.len() > 6000 {
         j.covers.clear();
     }
+    // said again with every state, so a server that restarted (and kept the Jam, not this) knows
+    if let Some(l) = state.get("listen").and_then(Value::as_bool) {
+        j.listen = l;
+    }
     j.state = state;
-    j.seen_ms = now_ms();
+    j.allow_streams();
+    j.rev += 1;
+    j.seen_ms = now;
     drop(g);
-    ok(json!({ "jam": {} }))
+    c.st.live.bump(); // the guests' live streams send it on at once
+    ok(json!({ "jam": { "now": now } }))
 }
 
 pub async fn jam_poll(c: &Ctx) -> Result<Reply, ApiError> {
     let token = c.p.get("token").unwrap_or("").to_string();
     let ack = c.p.int("ack").unwrap_or(0);
     let wait = c.p.int("wait").unwrap_or(20).clamp(0, 25) as u64;
+    // the people as the app last had them (`peopleRev` of an earlier answer): the wait ends when they change too
+    let people = c.p.int("people");
     let owner = c.user.id.clone();
     let out =
         c.st.live
             .wait(wait, |g, last| {
                 let Some(j) = g.jams.get_mut(&token).filter(|j| j.owner_id == owner) else { return Some(None) };
-                j.seen_ms = now_ms();
+                let now = now_ms();
+                j.seen_ms = now;
                 let new: Vec<Value> = j.cmds.iter().filter(|x| x["seq"].as_i64().unwrap_or(0) > ack).cloned().collect();
-                if new.is_empty() && !last {
+                let people_news = people.is_some_and(|p| p != j.people_rev as i64);
+                if new.is_empty() && !people_news && !last {
                     return None;
                 }
-                Some(Some(json!({ "commands": new, "guests": j.guest_count(now_ms()) })))
+                Some(Some(json!({ "commands": new, "guests": j.guest_count(now), "listen": j.listen, "now": now,
+                                  "people": j.people(now, None), "peopleRev": j.people_rev })))
             })
             .await;
     match out {
