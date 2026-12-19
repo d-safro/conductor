@@ -1,23 +1,51 @@
 //! Users over the Subsonic API: `getUser` `getUsers` `createUser` `updateUser` `deleteUser` `changePassword`
-//! `getAvatar`. Conductor has two kinds of user, admins and everyone else, so the roles follow from that: everyone
-//! may stream, download, make playlists and share; admins also manage users and podcasts. Changing other people is
-//! for admins; there's always at least one admin left.
+//! `getAvatar`, and their own pictures and names (`encore.account`: `setAvatar` `deleteAvatar` `setProfile`, see
+//! `crate::profile`). Conductor has two kinds of user, admins and everyone else, so the roles follow from that:
+//! everyone may stream, download, make playlists and share; admins also manage users and podcasts. Changing other
+//! people is for admins; there's always at least one admin left. Someone's picture is chosen only by them: an admin
+//! may take it away, or change their name, but never put a picture on someone.
 
 use axum::http::{StatusCode, header};
 use serde_json::{Value, json};
-use sha1::{Digest, Sha1};
 
 use super::{ApiError, Ctx, Reply, empty, ok, raw};
-use crate::auth;
+use crate::{auth, profile};
 
-fn user_json(c: &Ctx, name: &str, admin: bool, own_library: bool) -> Value {
+/// A user as getUser shows them.
+#[derive(sqlx::FromRow)]
+struct Person {
+    id: String,
+    name: String,
+    is_admin: bool,
+    own: bool,
+    display_name: String,
+    avatar_path: Option<String>,
+    avatar_changed_at: Option<i64>,
+}
+
+const PERSON: &str =
+    "SELECT id, name, is_admin, library_mode = 'own' AS own, display_name, avatar_path, avatar_changed_at FROM user";
+
+async fn person(c: &Ctx, name: &str) -> Result<Person, ApiError> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{PERSON} WHERE name = ?")))
+        .bind(name)
+        .fetch_optional(&c.st.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User"))
+}
+
+fn user_json(c: &Ctx, u: &Person) -> Value {
     let folders: Vec<i64> = c.st.libs.iter().map(|(id, _)| *id).collect();
     json!({
         // has a library of its own instead of sharing the server's (encore.library)
-        "ownLibrary": own_library,
-        "username": name, "email": "", "scrobblingEnabled": true, "adminRole": admin, "settingsRole": true,
+        "ownLibrary": u.own,
+        // the name they chose ("": none, show the username) and their picture's token ("": the drawn one), for
+        // getAvatar's address as `v=` (encore.account)
+        "displayName": u.display_name,
+        "avatar": profile::token(u.avatar_path.as_deref(), u.avatar_changed_at),
+        "username": u.name, "email": "", "scrobblingEnabled": true, "adminRole": u.is_admin, "settingsRole": true,
         "downloadRole": true, "uploadRole": false, "playlistRole": true, "coverArtRole": true, "commentRole": false,
-        "podcastRole": admin, "streamRole": true, "jukeboxRole": false, "shareRole": c.st.cfg.jam_public_url.is_some(),
+        "podcastRole": u.is_admin, "streamRole": true, "jukeboxRole": false, "shareRole": c.st.cfg.jam_public_url.is_some(),
         "videoConversionRole": false, "folder": folders,
     })
 }
@@ -60,15 +88,15 @@ pub async fn get_user(c: &Ctx) -> Result<Reply, ApiError> {
     if !name.eq_ignore_ascii_case(&c.user.name) && !c.user.is_admin {
         return Err(ApiError::new(50, "Only admins can see other users"));
     }
-    let (id, name, admin) = find(c, name).await?;
-    ok(json!({ "user": user_json(c, &name, admin, own_library(c, &id).await?) }))
+    let u = person(c, name).await?;
+    ok(json!({ "user": user_json(c, &u) }))
 }
 
 pub async fn get_users(c: &Ctx) -> Result<Reply, ApiError> {
     need_admin(c)?;
-    let rows: Vec<(String, bool, bool)> =
-        sqlx::query_as("SELECT name, is_admin, library_mode = 'own' FROM user ORDER BY name COLLATE NOCASE").fetch_all(&c.st.db).await?;
-    let list: Vec<Value> = rows.iter().map(|(n, a, own)| user_json(c, n, *a, *own)).collect();
+    let rows: Vec<Person> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{PERSON} ORDER BY name COLLATE NOCASE"))).fetch_all(&c.st.db).await?;
+    let list: Vec<Value> = rows.iter().map(|u| user_json(c, u)).collect();
     ok(json!({ "users": { "user": list } }))
 }
 
@@ -126,7 +154,11 @@ pub async fn delete_user(c: &Ctx) -> Result<Reply, ApiError> {
     if admin && admins(c).await? <= 1 {
         return Err(ApiError::new(50, "That's the only admin"));
     }
+    let picture = profile::picture_file(&c.st, &id).await;
     sqlx::query("DELETE FROM user WHERE id = ?").bind(&id).execute(&c.st.db).await?;
+    if let Some(p) = picture {
+        let _ = tokio::fs::remove_file(p).await;
+    }
     tracing::info!(user = %name, by = %c.user.name, "user deleted");
     empty()
 }
@@ -142,42 +174,62 @@ pub async fn change_password(c: &Ctx) -> Result<Reply, ApiError> {
     empty()
 }
 
-/// Conductor keeps no pictures of people: a plain one, its colour from the name, so each user looks different.
+/// Someone's picture: the one they chose (JPEG), else a plain one drawn from their name (PNG); see
+/// `profile::picture`. `size` 32 to 512. Anyone signed in may see anyone's. The ETag follows the picture's token, so
+/// an app asking again with If-None-Match gets 304.
 pub async fn get_avatar(c: &Ctx) -> Result<Reply, ApiError> {
     let name = c.p.get("username").unwrap_or(&c.user.name);
-    let (_, name, _) = find(c, name).await?;
-    let png = avatar(&name.to_lowercase());
-    Ok(raw(StatusCode::OK, &[(header::CONTENT_TYPE, "image/png".into()), (header::CACHE_CONTROL, "private, max-age=86400".into())], png.into()))
+    let u = person(c, name).await?;
+    let size = c.p.int("size").map(|n| n.clamp(32, 512) as u32);
+    let p = profile::picture(&c.st, &u.name, u.avatar_path.as_deref(), u.avatar_changed_at, size, &c.headers).await?;
+    let headers = [(header::CONTENT_TYPE, p.kind.to_string()), (header::CACHE_CONTROL, "private, max-age=86400".into()), (header::ETAG, p.etag)];
+    match p.bytes {
+        Some(b) => Ok(raw(StatusCode::OK, &headers, b.into())),
+        None => Ok(raw(StatusCode::NOT_MODIFIED, &headers[1..], axum::body::Body::empty())),
+    }
 }
 
-pub fn avatar(seed: &str) -> Vec<u8> {
-    let h = Sha1::digest(seed.as_bytes());
-    let hue = (u16::from(h[0]) << 8 | u16::from(h[1])) as f32 / 65535.0 * 360.0;
-    let rgb = |l: f32| -> image::Rgb<u8> {
-        // HSL with saturation .45
-        let s = 0.45;
-        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-        let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
-        let (r, g, b) = match (hue / 60.0) as u32 {
-            0 => (c, x, 0.0),
-            1 => (x, c, 0.0),
-            2 => (0.0, c, x),
-            3 => (0.0, x, c),
-            4 => (x, 0.0, c),
-            _ => (c, 0.0, x),
-        };
-        let m = l - c / 2.0;
-        image::Rgb([((r + m) * 255.0) as u8, ((g + m) * 255.0) as u8, ((b + m) * 255.0) as u8])
-    };
-    let (bg, fg) = (rgb(0.30), rgb(0.72));
-    let n = 128u32;
-    let img = image::RgbImage::from_fn(n, n, |x, y| {
-        let (x, y) = (x as f32, y as f32);
-        let head = (x - 64.0).powi(2) + (y - 50.0).powi(2) <= 22.0f32.powi(2);
-        let body = y >= 82.0 && ((x - 64.0) / 42.0).powi(2) + ((y - 128.0) / 44.0).powi(2) <= 1.0;
-        if head || body { fg } else { bg }
-    });
-    let mut out = std::io::Cursor::new(Vec::new());
-    let _ = img.write_to(&mut out, image::ImageFormat::Png);
-    out.into_inner()
+/// The user a call is about: `username` (an admin, for someone else) or the caller. `what`: the error for someone
+/// else's without being an admin.
+async fn whose(c: &Ctx, admins: bool, what: &str) -> Result<Person, ApiError> {
+    let name = c.p.get("username").filter(|n| !n.is_empty()).unwrap_or(&c.user.name);
+    if !name.eq_ignore_ascii_case(&c.user.name) && !(admins && c.user.is_admin) {
+        return Err(ApiError::new(50, what));
+    }
+    person(c, name).await
+}
+
+/// `POST`, the picture as the body (the login in the address). Only for yourself: admins can take someone's picture
+/// away (deleteAvatar), never choose one for them.
+pub async fn set_avatar(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, false, "You can only choose your own picture").await?;
+    let body = c.body.clone();
+    let jpeg = tokio::task::spawn_blocking(move || profile::square_jpeg(&body))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|e| ApiError::new(10, e.message()))?;
+    profile::set_picture(&c.st, &u.id, &u.name, &jpeg).await?;
+    tracing::info!(user = %u.name, "picture changed");
+    ok(json!({ "user": user_json(c, &person(c, &u.name).await?) }))
+}
+
+/// Back to the drawn picture. Yourself; admins anyone.
+pub async fn delete_avatar(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can take away someone else's picture").await?;
+    profile::remove_picture(&c.st, &u.id, &u.name).await?;
+    if u.id != c.user.id {
+        tracing::info!(user = %u.name, by = %c.user.name, "picture taken away");
+    }
+    ok(json!({ "user": user_json(c, &person(c, &u.name).await?) }))
+}
+
+/// `displayName`: the name to show (0 to 64 characters; "" takes it away, and apps show the username). Yourself;
+/// admins anyone.
+pub async fn set_profile(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can change someone else's name").await?;
+    if let Some(n) = c.p.get("displayName") {
+        let n = profile::clean_name(n).map_err(|m| ApiError::new(10, m))?;
+        profile::set_name(&c.st, &u.id, &u.name, &n).await?;
+    }
+    ok(json!({ "user": user_json(c, &person(c, &u.name).await?) }))
 }

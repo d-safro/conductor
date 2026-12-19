@@ -135,7 +135,8 @@ EXTENSIONS = {
     "encore.events": ("Live updates: one stream of server-sent events (`text/event-stream`) instead of long-polls "
                       "and timers. Each event is a small hint (what changed, not the thing itself): the app fetches it "
                       "with the calls it already has. Only what the signed-in account may see: its own devices, "
-                      "commands, sync, playlists, Jam and requests; now playing and the scan, which everyone sees.",
+                      "commands, sync, playlists, Jam and requests; now playing, the scan and people's pictures and names, "
+                      "which everyone sees.",
                       [("eventStream", "GET (or a form POST, to keep the login out of the address). `id`: this "
                         "device's id (then `command` events are only its own, and the stream keeps it listed as "
                         "online, as devicePoll does). `lastEventId` or the `Last-Event-ID` header: resume after it.")],
@@ -153,7 +154,8 @@ EXTENSIONS = {
                       "albums too: getRequests; looked at every 3 s, so at most that often), `songsRemoved` (`ids`: "
                       "songs an admin removed for good; drop your downloads of them and take them out of the queue), "
                       "`songsChanged` (`ids`: songs whose details an admin fixed, encore.tags; read them again), "
-                      "`library` (your own library changed: list it again).\n"
+                      "`library` (your own library changed: list it again), `profile` (`username`: someone's "
+                      "picture or name changed, encore.account; everyone signed in hears it).\n"
                       "- A keep-alive comment (`: keep-alive`, with the newest `id:`) every 20 s, so proxies keep "
                       "the stream open. Behind Caddy nothing is needed (it doesn't hold back event streams); nginx "
                       "is told by `X-Accel-Buffering: no`.\n"
@@ -346,6 +348,39 @@ EXTENSIONS = {
                     "- Errors: anyone but an admin code 50; an unknown `id` 70; a value that can't be (an empty "
                     "title, a year that isn't one, an unknown `kind`) 10; nothing to undo, or a file that's gone, "
                     "code 0 with why.\n"),
+    "encore.account": ("People's own pictures and names (Conductor 1.15). Each account may choose a picture and a "
+                       "name to show; without them apps show the username and the picture Conductor draws from it. "
+                       "Anyone signed in sees anyone's picture and hears when one changes; nobody who isn't signed "
+                       "in does. The username itself never changes (logins, API keys and shares use it).",
+                       [("getUser", "As before, with `displayName` (the name they chose, \"\" for none: show "
+                         "`username`) and `avatar` (\"\" for the drawn picture, else a token that changes with each "
+                         "picture). `getUsers` has the same two fields on each user."),
+                        ("getAvatar", "`username` (default: you), `size` (32 to 512; by default 512 for a chosen "
+                         "picture, 128 for the drawn one). A chosen picture is a JPEG, the drawn one a PNG. Add "
+                         "`v=<avatar>` to the address so a new picture isn't hidden by the cache (`Cache-Control: "
+                         "private, max-age=86400`). Sends an `ETag`; asked again with `If-None-Match` it answers 304."),
+                        ("setAvatar", "`POST`, the picture as the body (JPEG, PNG or WebP, 8 MB at most, at least "
+                         "64×64 and at most 8000×8000), the login in the address as query parameters (as "
+                         "identifySong). Only for yourself. Conductor turns it the way the camera held it, cuts it to "
+                         "the square in its middle, scales it to 512×512 and keeps it as a JPEG, so nothing else of "
+                         "the file is kept (no EXIF: no location from a phone photo). The old picture is deleted. "
+                         "Answers your `user` as getUser gives it."),
+                        ("deleteAvatar", "`username` (an admin, for someone else; default: you): back to the drawn "
+                         "picture. The `user` as getUser gives it."),
+                        ("setProfile", "`displayName` (0 to 64 characters once trimmed, no control characters; \"\" "
+                         "takes it away), `username` (an admin, for someone else; default: you). The `user` as getUser "
+                         "gives it. Named for the whole profile: later fields join it.")],
+                       "- An admin may take away someone's picture and change their name, but never choose a picture "
+                       "for them.\n"
+                       "- Every app signed in hears `profile` (`username`) on the event stream (encore.events) after "
+                       "a picture or a name changes: read that user (getUser, getUsers) and their picture again.\n"
+                       "- Pictures are kept in `<data>/avatars` and go into backups; a deleted user's picture is "
+                       "deleted with them.\n"
+                       "- Errors: a picture that isn't JPEG, PNG or WebP, one that's too small or has too many pixels, "
+                       "or a name that's too long, code 10 with why; a body over 8 MB, HTTP 413 (\"The picture is too "
+                       "large (8 MB at most)\"); choosing a picture for someone else (an admin too), or taking away "
+                       "someone else's picture or changing their name without being an admin, code 50; an unknown "
+                       "`username` 70.\n"),
     "encore.smartPlaylists": ("Smart playlists in Navidrome's rule format (all / any, is, contains, gt, lt, "
                               "inTheRange, inTheLast, before / after, inPlaylist…; sort, order, limit). Not Subsonic "
                               "calls: through the Navidrome stand-in Encore uses.", [],

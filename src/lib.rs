@@ -23,6 +23,7 @@ pub mod mixes;
 pub mod online;
 pub mod player;
 pub mod prelude;
+pub mod profile;
 pub mod scrobble;
 pub mod search;
 pub mod shelf;

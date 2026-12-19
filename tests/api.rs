@@ -5024,6 +5024,177 @@ async fn users_over_the_api() {
     assert_eq!(get(as_sam("ping", "new sam pass", "")).await["error"]["code"], 40);
 }
 
+/// A picture of `w`×`h` (`fmt`: JPEG, PNG, WebP), left half red, right half blue.
+fn picture(w: u32, h: u32, fmt: image::ImageFormat) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(w, h, |x, _| if x < w / 2 { image::Rgb([220, 0, 0]) } else { image::Rgb([0, 0, 220]) });
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, fmt).unwrap();
+    out.into_inner()
+}
+
+/// A phone photo's EXIF, with where it was taken, put into a JPEG (after its first marker).
+fn with_location(jpeg: &[u8]) -> Vec<u8> {
+    // a TIFF header with no fields, then the words a reader of the file must never find again
+    let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0".to_vec();
+    exif.extend_from_slice(b"GPS 51.5007N 0.1246W secret place");
+    let mut out = jpeg[..2].to_vec();
+    out.extend_from_slice(&[0xFF, 0xE1]);
+    out.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&exif);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+impl Server {
+    /// setAvatar as `user`: the picture as the body, the login in the address. (HTTP status, the answer)
+    async fn upload_avatar(&self, user: &str, pass: &str, params: &[(&str, &str)], body: Vec<u8>) -> (u16, Value) {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", user), ("p", pass), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        let r = self.http.post(format!("{}/rest/setAvatar?{}", self.base, q.finish())).header("content-type", "image/jpeg").body(body).send().await.unwrap();
+        let status = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        let v = v["subsonic-response"].clone();
+        contract::observe("setAvatar", &v);
+        (status, v)
+    }
+
+    fn avatar_files(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.st.cfg.avatars_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+#[tokio::test]
+async fn pictures_and_names_of_people() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    let exts = s.ok("getOpenSubsonicExtensions", &[]).await;
+    assert!(exts["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.account" && e["versions"] == serde_json::json!([1])));
+    s.ok("createUser", &[("username", "sam"), ("password", "sam pass")]).await;
+
+    // nobody has chosen a name or a picture yet
+    let me = s.ok("getUser", &[]).await["user"].clone();
+    assert_eq!((me["displayName"].as_str(), me["avatar"].as_str()), (Some(""), Some("")), "{me}");
+    let drawn = s.http.get(s.url("getAvatar", &[])).send().await.unwrap();
+    assert_eq!(drawn.headers()["content-type"], "image/png");
+    assert_eq!(image::load_from_memory(&drawn.bytes().await.unwrap()).unwrap().width(), 128);
+
+    // a name: trimmed; too long or with control characters refused; "" takes it away
+    let r = s.ok("setProfile", &[("displayName", "  Sam's Admin ")]).await;
+    assert_eq!(r["user"]["displayName"], "Sam's Admin");
+    assert_eq!(s.call("setProfile", &[("displayName", &"x".repeat(65))]).await["error"]["code"], 10);
+    assert_eq!(s.call("setProfile", &[("displayName", "a\nb")]).await["error"]["code"], 10);
+    let users = s.ok("getUsers", &[]).await;
+    let mine = users["users"]["user"].as_array().unwrap().iter().find(|u| u["username"] == USER).unwrap().clone();
+    assert_eq!(mine["displayName"], "Sam's Admin");
+    assert_eq!(s.ok("setProfile", &[("displayName", "")]).await["user"]["displayName"], "");
+
+    // a picture: cut to its middle square, 512×512, a JPEG
+    let (code, r) = s.upload_avatar(USER, PASS, &[], picture(600, 300, image::ImageFormat::Png)).await;
+    assert_eq!((code, r["status"].as_str()), (200, Some("ok")), "{r}");
+    let token = r["user"]["avatar"].as_str().unwrap().to_string();
+    assert!(!token.is_empty());
+    assert_eq!(s.ok("getUser", &[]).await["user"]["avatar"], token.as_str());
+    let pic = s.http.get(s.url("getAvatar", &[("v", &token)])).send().await.unwrap();
+    assert_eq!(pic.headers()["content-type"], "image/jpeg");
+    assert_eq!(pic.headers()["cache-control"], "private, max-age=86400");
+    let etag = pic.headers()["etag"].to_str().unwrap().to_string();
+    assert!(etag.contains(&token), "{etag}");
+    let img = image::load_from_memory(&pic.bytes().await.unwrap()).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (512, 512));
+    let (left, right) = (img.get_pixel(20, 256).0, img.get_pixel(490, 256).0);
+    assert!(left[0] > 180 && right[2] > 180, "the middle of the picture: {left:?} {right:?}");
+    // asked again with its ETag: nothing sent
+    let again = s.http.get(s.url("getAvatar", &[])).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(again.status(), 304);
+    // smaller on asking, never under 32 or over 512
+    for (size, side) in [("64", 64), ("5", 32), ("4000", 512)] {
+        let b = s.http.get(s.url("getAvatar", &[("size", size)])).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(image::load_from_memory(&b).unwrap().width(), side, "size {size}");
+    }
+    // anyone signed in sees it
+    let theirs = s.http.get(format!("{}/rest/getAvatar.view?u=sam&p=sam%20pass&v=1.16.1&c=test&f=json&username={USER}", s.base)).send().await.unwrap();
+    assert_eq!(theirs.headers()["content-type"], "image/jpeg");
+    let files = s.avatar_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+
+    // another one in its place: a new token, and the old file is gone. A photo's location isn't kept.
+    let photo = with_location(&picture(400, 400, image::ImageFormat::Jpeg));
+    assert!(image::load_from_memory(&photo).is_ok());
+    let (_, r) = s.upload_avatar(USER, PASS, &[], photo).await;
+    let token2 = r["user"]["avatar"].as_str().unwrap().to_string();
+    assert!(!token2.is_empty() && token2 != token, "{r}");
+    let files = s.avatar_files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let kept = std::fs::read(s.st.cfg.avatars_dir().join(&files[0])).unwrap();
+    let has = |w: &[u8]| kept.windows(w.len()).any(|x| x == w);
+    assert!(!has(b"Exif") && !has(b"secret place") && !has(b"GPS"), "the photo's EXIF is gone");
+    // WebP too
+    let (_, r) = s.upload_avatar(USER, PASS, &[], picture(100, 100, image::ImageFormat::WebP)).await;
+    assert_eq!(r["status"], "ok", "{r}");
+
+    // refused: not a picture (or not one of the three), too small, too many pixels (from the header alone), too big
+    let (_, r) = s.upload_avatar(USER, PASS, &[], b"GIF89a....".to_vec()).await;
+    assert_eq!((r["error"]["code"].as_i64(), r["error"]["message"].as_str()), (Some(10), Some("The picture must be JPEG, PNG or WebP")));
+    let (_, r) = s.upload_avatar(USER, PASS, &[], picture(1000, 40, image::ImageFormat::Png)).await;
+    assert_eq!(r["error"]["code"], 10);
+    assert!(r["error"]["message"].as_str().unwrap().contains("too small"), "{r}");
+    let (_, r) = s.upload_avatar(USER, PASS, &[], picture(8100, 64, image::ImageFormat::Png)).await;
+    assert_eq!(r["error"]["code"], 10);
+    assert!(r["error"]["message"].as_str().unwrap().contains("too large"), "{r}");
+    let mut bomb = picture(64, 64, image::ImageFormat::Png);
+    bomb[16..24].copy_from_slice(&[0, 1, 0x86, 0xA0, 0, 1, 0x86, 0xA0]); // 100 000 × 100 000 (its CRC now wrong too)
+    let (_, r) = s.upload_avatar(USER, PASS, &[], bomb).await;
+    assert_eq!(r["error"]["code"], 10, "{r}");
+    let mut big = picture(64, 64, image::ImageFormat::Png);
+    big.resize((8 << 20) + 1, 0);
+    let (code, r) = s.upload_avatar(USER, PASS, &[], big).await;
+    assert_eq!(code, 413, "{r}");
+    assert_eq!(r["error"]["message"], "The picture is too large (8 MB at most)");
+    assert_eq!(s.avatar_files().len(), 1, "nothing refused was kept");
+
+    // someone else's: nobody chooses a picture for anyone (not even an admin); an admin may take it away or name them
+    let (_, r) = s.upload_avatar(USER, PASS, &[("username", "sam")], picture(100, 100, image::ImageFormat::Png)).await;
+    assert_eq!(r["error"]["code"], 50, "{r}");
+    let (_, r) = s.upload_avatar("sam", "sam pass", &[("username", USER)], picture(100, 100, image::ImageFormat::Png)).await;
+    assert_eq!(r["error"]["code"], 50, "{r}");
+    assert_eq!(s.call_as("sam", "sam pass", "deleteAvatar", &[("username", USER)]).await["error"]["code"], 50);
+    assert_eq!(s.call_as("sam", "sam pass", "setProfile", &[("username", USER), ("displayName", "Boss")]).await["error"]["code"], 50);
+    let (_, r) = s.upload_avatar("sam", "sam pass", &[], picture(100, 100, image::ImageFormat::Png)).await;
+    assert_ne!(r["user"]["avatar"], "", "{r}");
+    assert_eq!(s.ok_as("sam", "sam pass", "setProfile", &[("displayName", "Sam Rivers")]).await["user"]["displayName"], "Sam Rivers");
+    assert_eq!(s.avatar_files().len(), 2);
+    let r = s.ok("setProfile", &[("username", "sam"), ("displayName", "Samuel")]).await;
+    assert_eq!((r["user"]["username"].as_str(), r["user"]["displayName"].as_str()), (Some("sam"), Some("Samuel")));
+    let r = s.ok("deleteAvatar", &[("username", "sam")]).await;
+    assert_eq!(r["user"]["avatar"], "");
+    assert_eq!(s.avatar_files().len(), 1);
+    let drawn = s.http.get(s.url("getAvatar", &[("username", "sam")])).send().await.unwrap();
+    assert_eq!(drawn.headers()["content-type"], "image/png");
+    assert_eq!(s.call("deleteAvatar", &[("username", "nobody")]).await["error"]["code"], 70);
+    // their own, back to the drawn one; and a deleted user's picture goes with them
+    let (_, _) = s.upload_avatar("sam", "sam pass", &[], picture(100, 100, image::ImageFormat::Png)).await;
+    assert_eq!(s.avatar_files().len(), 2);
+    assert_eq!(s.ok_as("sam", "sam pass", "deleteAvatar", &[]).await["user"]["avatar"], "");
+    let (_, _) = s.upload_avatar("sam", "sam pass", &[], picture(100, 100, image::ImageFormat::Png)).await;
+    s.ok("deleteUser", &[("username", "sam")]).await;
+    assert_eq!(s.avatar_files().len(), 1, "sam's picture went with them");
+
+    // XML has them too
+    let xml = s.http.get(s.url("getUser", &[("f", "xml")]).replace("f=json&", "")).send().await.unwrap().text().await.unwrap();
+    assert!(xml.contains(r#"displayName="""#) && xml.contains(&format!(r#"avatar="{}""#, s.ok("getUser", &[]).await["user"]["avatar"].as_str().unwrap())), "{xml}");
+}
+
 #[tokio::test]
 async fn backup_and_restore() {
     if !have_ffmpeg() {
@@ -5032,6 +5203,9 @@ async fn backup_and_restore() {
     }
     let s = Server::start().await;
     s.ok("createPlaylist", &[("name", "Keep me")]).await;
+    let (_, r) = s.upload_avatar(USER, PASS, &[], picture(100, 100, image::ImageFormat::Png)).await;
+    let token = r["user"]["avatar"].as_str().unwrap().to_string();
+    let pic = s.avatar_files().pop().unwrap();
     let out = s._dir.path().join("b/backup.zip");
     let n = conductor::backup::make(&s.st.cfg, &s.st.db, &out).await.unwrap();
     assert!(n > 1000);
@@ -5052,6 +5226,12 @@ async fn backup_and_restore() {
     let pls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist WHERE name = 'Keep me'").fetch_one(&pool).await.unwrap();
     let songs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track").fetch_one(&pool).await.unwrap();
     assert_eq!((pls, songs), (1, 3));
+    // the picture came back, and is still theirs
+    assert!(r.files.contains(&format!("avatars/{pic}")), "{r:?}");
+    let back = std::fs::read(cfg.avatars_dir().join(&pic)).unwrap();
+    assert_eq!(image::load_from_memory(&back).unwrap().width(), 512);
+    let kept: (String, i64) = sqlx::query_as("SELECT avatar_path, avatar_changed_at FROM user WHERE name = ?").bind(USER).fetch_one(&pool).await.unwrap();
+    assert_eq!(conductor::profile::token(Some(&kept.0), Some(kept.1)), token);
     pool.close().await;
     drop(pool);
 
@@ -5064,6 +5244,7 @@ async fn backup_and_restore() {
     let r = conductor::backup::restore(&cfg2, &out, true).unwrap();
     let aside = r.moved_aside.unwrap();
     assert!(aside.join("conductor.db").is_file() && aside.join("secret.key").is_file());
+    assert!(aside.join("avatars").join(&pic).is_file() && cfg2.avatars_dir().join(&pic).is_file());
 
     // not a backup
     std::fs::write(fresh.path().join("x.zip"), b"nope").unwrap();

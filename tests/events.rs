@@ -748,3 +748,32 @@ async fn a_song_whose_details_were_fixed_tells_every_app() {
     let (e, _) = theirs.until("songsChanged").await;
     assert_eq!(e.data["ids"], json!([one]));
 }
+
+#[tokio::test]
+async fn a_new_picture_or_name_tells_everyone_signed_in() {
+    if !ffmpeg_or_skip() {
+        return;
+    }
+    let s = Server::start().await;
+    let mut mine = s.open(USER, &[]).await;
+    let mut theirs = s.open(OTHER, &[]).await;
+    // a name: their other devices and everyone else's People hear whose
+    s.ok_as(OTHER, "setProfile", &[("displayName", "Olive")]).await;
+    let (e, _) = theirs.until("profile").await;
+    assert_eq!(e.data, json!({ "username": OTHER }));
+    let (e, _) = mine.until("profile").await;
+    assert_eq!(e.data, json!({ "username": OTHER }));
+    // the same name again changes nothing, so nothing is heard; a picture is
+    s.ok_as(OTHER, "setProfile", &[("displayName", "Olive")]).await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(80, 80, image::Rgb([9, 99, 199])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let r: Value = s.http.post(s.url(USER, "setAvatar", &[])).body(png.into_inner()).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r["subsonic-response"]["status"], "ok", "{r}");
+    let (e, before) = theirs.until("profile").await;
+    assert_eq!(e.data, json!({ "username": USER }));
+    assert!(!before.iter().any(|f| f.event == "profile"), "{before:?}");
+    // an admin taking it away
+    s.ok("deleteAvatar", &[]).await;
+    let (e, _) = theirs.until("profile").await;
+    assert_eq!(e.data["username"], USER);
+}

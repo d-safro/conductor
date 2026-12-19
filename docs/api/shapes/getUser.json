@@ -5,11 +5,17 @@
   "user.adminRole": [
     "boolean"
   ],
+  "user.avatar": [
+    "string"
+  ],
   "user.commentRole": [
     "boolean"
   ],
   "user.coverArtRole": [
     "boolean"
+  ],
+  "user.displayName": [
+    "string"
   ],
   "user.downloadRole": [
     "boolean"

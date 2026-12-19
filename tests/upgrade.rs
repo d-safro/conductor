@@ -143,7 +143,12 @@ async fn check(fixture: &Path) {
     // what's new works on the old data: a backup of it, users over the API
     let out = o._dir.path().join("b.zip");
     conductor::backup::make(&o.st.cfg, &o.st.db, &out).await.unwrap();
-    assert_eq!(o.ok("getUsers", &[]).await["users"]["user"].as_array().unwrap().len(), 2, "{from}: users");
+    let users = o.ok("getUsers", &[]).await["users"]["user"].as_array().unwrap().clone();
+    assert_eq!(users.len(), 2, "{from}: users");
+    // no one had chosen a name or a picture before 1.15 (encore.account): none, and the drawn picture
+    for u in &users {
+        assert_eq!((u["displayName"].as_str(), u["avatar"].as_str()), (Some(""), Some("")), "{from}: {u}");
+    }
 
     personal_libraries(&o, &want).await;
 }
