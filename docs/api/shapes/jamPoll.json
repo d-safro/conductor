@@ -22,5 +22,38 @@
   ],
   "jam.guests": [
     "number"
+  ],
+  "jam.listen": [
+    "boolean"
+  ],
+  "jam.now": [
+    "number"
+  ],
+  "jam.people": [
+    "array"
+  ],
+  "jam.peopleRev": [
+    "number"
+  ],
+  "jam.people[]": [
+    "object"
+  ],
+  "jam.people[].at": [
+    "number"
+  ],
+  "jam.people[].diffMs": [
+    "number"
+  ],
+  "jam.people[].id": [
+    "string"
+  ],
+  "jam.people[].name": [
+    "string"
+  ],
+  "jam.people[].positionMs": [
+    "number"
+  ],
+  "jam.people[].state": [
+    "string"
   ]
 }

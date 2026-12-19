@@ -44,6 +44,13 @@
   .hide { display:none !important; }
   dialog { background:var(--card); color:var(--text); border:0; border-radius:20px; padding:20px; width:min(92vw,380px); }
   dialog::backdrop { background:rgba(0,0,0,.6); }
+  .listen { display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap; }
+  .listen .a { flex:1; min-width:120px; white-space:normal; }
+  .listen input[type=range] { width:96px; padding:0; border:0; background:none; accent-color:var(--accent); }
+  .who { display:flex; gap:10px; align-items:center; padding:8px 4px; }
+  .who + .who { border-top:1px solid #1d2027; }
+  .dot { width:8px; height:8px; border-radius:50%; background:#3a3f4b; flex:none; }
+  .dot.ok { background:#7fd6a0; } .dot.late { background:#ffd27a; } .dot.wait { background:var(--warn); }
 </style>
 </head>
 <body>
@@ -63,6 +70,17 @@
       </div>
       <button class="icon" id="skip" title="Skip">⏭</button>
     </div>
+    <div class="listen hide" id="listen-row">
+      <button class="primary" id="listen">Listen along</button>
+      <div class="a" id="listen-status" role="status"></div>
+      <input id="vol" class="hide" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume">
+    </div>
+  </div>
+  <audio id="au-a" preload="auto"></audio><audio id="au-b" preload="auto"></audio>
+
+  <div id="people-wrap" class="hide">
+    <h2>Here now</h2>
+    <div id="people"></div>
   </div>
 
   <h2>Add a song</h2>
@@ -165,8 +183,223 @@
     const st = (state && state.state) || {}, now = st.now;
     if (!now || !now.duration) { $('np-bar').style.width = '0'; return; }
     let pos = (st.positionMs || 0) / 1000;
-    if (st.playing && st.sentAt) pos += Math.max(0, (Date.now() - st.sentAt) / 1000);
+    const t = target();
+    if (t && t.song.id === now.id) pos = t.pos / 1000; // by the server's clock, not this device's against the host's
+    else if (st.playing && st.sentAt) pos += Math.max(0, (Date.now() - st.sentAt) / 1000);
     $('np-bar').style.width = Math.min(100, (pos / now.duration) * 100) + '%';
+  }
+
+  // ── Listening along: this device plays the song itself, at the place the host is ──
+  // The host's app says where it is as a playhead (state.play): a position and the server's time it was that. This
+  // page asks the server for its clock, works out where the song is now, and keeps its own player there: a little
+  // faster or slower when it's a little off, a jump when it's far off.
+
+  // The server's clock, from the answer that came back fastest (half its round trip is the most it can be wrong by).
+  let clock = null;
+  const local = () => performance.timeOrigin + performance.now();
+  const serverNow = () => local() + (clock ? clock.offset : 0);
+  async function askTime() {
+    try {
+      const t0 = local();
+      const r = await fetch(base + '/time', { cache: 'no-store' });
+      const j = await r.json(), t1 = local();
+      if (!r.ok || typeof j.now !== 'number') return;
+      const rtt = t1 - t0;
+      // an answer as fast as the one kept replaces it; the kept one counts for less as it ages (5 ms a minute)
+      if (!clock || rtt <= clock.rtt + ((t1 - clock.when) / 60000) * 5) clock = { offset: j.now - (t0 + t1) / 2, rtt, when: t1 };
+    } catch (e) {}
+  }
+  // until the clock was asked: the time a state came with (off by however long it travelled)
+  function roughClock(now) { if (!clock && typeof now === 'number') clock = { offset: now - local(), rtt: 2000, when: local() }; }
+
+  const speedOf = (p) => (p && p.speed > 0.25 && p.speed < 4 ? p.speed : 1);
+  const ms = (song) => (song && (song.durationMs || (song.duration || 0) * 1000)) || 0;
+  // What should be heard now: the song and the place in it. Past the end of the song (the host's next word is late,
+  // or its phone is away for a moment), it's the next one in the queue.
+  function target() {
+    const st = state && state.state, p = st && st.play, now = st && st.now;
+    if (!p || !now || p.id !== now.id || typeof p.positionMs !== 'number' || typeof p.at !== 'number') return null;
+    let pos = p.positionMs + (p.playing ? (serverNow() - p.at) * speedOf(p) : 0); // (the host's playback speed, when it isn't 1)
+    let song = now, dur = p.durationMs || ms(now), i = 0;
+    const q = st.queue || [];
+    while (p.playing && dur > 0 && pos >= dur && i < q.length) { pos -= dur; song = q[i++]; dur = ms(song); }
+    if (p.playing && dur > 0 && pos >= dur) return { song, pos: dur, playing: false, next: null };
+    return { song, pos: Math.max(0, pos), playing: !!p.playing, next: q[i] || null };
+  }
+
+  const players = [$('au-a'), $('au-b')]; // one plays; the other loads the next song ahead, so the change is on time
+  let cur = 0, listening = false, heard = '', cant = '', tries = 0, blocked = false, status = 'off', diff = 0, jumpAt = 0, lead = 120, volume = 1;
+  const streamOf = (id) => base + '/stream/' + encodeURIComponent(id);
+  const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
+  const WORDS = { off: '', idle: 'Nothing is playing', sync: 'In sync', late: 'Catching up', buffering: 'Buffering…', paused: 'Paused by the host',
+                  cant: "This song can't be played here", tap: 'Tap the button to hear it', waiting: "Waiting for the host's app" };
+
+  function setStatus(s) {
+    if (s === status) return;
+    status = s;
+    $('listen-status').textContent = WORDS[s] || '';
+    reportSoon();
+  }
+
+  function load(el, id) { el.dataset.id = id; el.src = streamOf(id); el.load(); }
+
+  // Jump to where the song should be, a little ahead: by as long as a jump takes on this device (measured each time).
+  function jump(el, pos) {
+    const began = performance.now();
+    jumpAt = began;
+    el.playbackRate = speedOf(state && state.state && state.state.play);
+    el.addEventListener('seeked', () => { lead = Math.max(0, Math.min(1500, 0.6 * lead + 0.4 * (performance.now() - began))); }, { once: true });
+    try { el.currentTime = (pos + lead) / 1000; } catch (e) {}
+  }
+
+  function follow() {
+    if (!listening) return;
+    const t = target();
+    let a = players[cur];
+    if (!t) { a.pause(); setStatus(state && state.state && state.state.now ? 'waiting' : 'idle'); return; }
+    if (heard !== t.song.id) {
+      // another song: the one loaded ahead if it is that, else this player loads it
+      const other = players[1 - cur];
+      if (other.dataset.id === t.song.id) { a.pause(); cur = 1 - cur; a = other; } else load(a, t.song.id);
+      heard = t.song.id; cant = ''; tries = 0; jumpAt = 0; diff = 0;
+      a.volume = volume; a.playbackRate = 1;
+      setMeta(t.song);
+    }
+    if (cant === heard) { setStatus('cant'); return; }
+    if (a.readyState < 1) { setStatus('buffering'); return; } // nothing known of the file yet
+    if (!t.playing) {
+      if (!a.paused) a.pause();
+      if (Math.abs(a.currentTime * 1000 - t.pos) > 60 && !a.seeking) { try { a.currentTime = t.pos / 1000; } catch (e) {} }
+      diff = 0;
+      setStatus(state.state.play && state.state.play.playing ? 'idle' : 'paused');
+      return;
+    }
+    diff = a.currentTime * 1000 - t.pos; // +: ahead of the host
+    const now = performance.now(), base = speedOf(state.state.play);
+    if (Math.abs(diff) > 400) {
+      if (!a.seeking && now - jumpAt > 1500) jump(a, t.pos);
+    } else if (Math.abs(diff) > 40) {
+      a.playbackRate = base * (diff > 0 ? 0.97 : 1.03); // (the pitch stays: browsers keep it)
+    } else if (Math.abs(diff) < 20 || a.playbackRate === 1) {
+      if (a.playbackRate !== base) a.playbackRate = base;
+    }
+    if (a.paused && !blocked) {
+      a.play().catch((e) => { if (e && e.name === 'NotAllowedError') { blocked = true; $('listen').textContent = 'Listen along'; setStatus('tap'); } });
+    }
+    if (blocked) return;
+    if (a.seeking || a.readyState < 3) { setStatus('buffering'); return; }
+    setStatus(Math.abs(diff) < 150 ? 'sync' : 'late');
+    // the next song, loaded while this one plays
+    const other = players[1 - cur], next = t.next;
+    if (next && next.id && !next.lookup && other.dataset.id !== next.id) { other.pause(); load(other, next.id); }
+  }
+
+  function setMeta(song) {
+    try {
+      if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
+      navigator.mediaSession.metadata = new MediaMetadata({ title: song.title || '', artist: song.artist || '', album: song.album || '',
+        artwork: song.cover ? [{ src: cover(song.cover, 300), sizes: '300x300', type: 'image/jpeg' }] : [] });
+    } catch (e) {}
+  }
+
+  // Where this guest is, for the host and the others: every 5 s, and soon after it changes.
+  let reportTimer;
+  function reportSoon() { clearTimeout(reportTimer); reportTimer = setTimeout(report, 300); }
+  function report() {
+    if (!gid) return;
+    const a = players[cur];
+    const said = listening && heard && cant !== heard
+      ? { g: gid, n: me || '', id: heard, positionMs: Math.round(a.currentTime * 1000), at: Math.round(serverNow()),
+          state: a.paused ? 'paused' : (a.seeking || a.readyState < 3 ? 'buffering' : 'playing'), diffMs: Math.round(diff) }
+      : { g: gid, n: me || '', state: 'off' };
+    fetch(base + '/here', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(said), keepalive: true }).catch(() => {});
+  }
+
+  function startListening() {
+    listening = true; blocked = false; heard = ''; cant = ''; tries = 0;
+    // (inside the tap: both players may play from now on, also the one that takes over at the next song)
+    players.forEach((el) => { el.dataset.id = ''; el.volume = volume; el.src = SILENCE; const p = el.play(); if (p) p.then(() => el.pause()).catch(() => {}); });
+    $('listen').textContent = 'Stop listening';
+    $('listen').classList.remove('primary');
+    $('vol').classList.remove('hide');
+    askTime().then(follow);
+    follow();
+  }
+  function stopListening() {
+    listening = false; heard = '';
+    players.forEach((el) => { el.pause(); el.removeAttribute('src'); el.dataset.id = ''; el.load(); });
+    $('listen').textContent = 'Listen along';
+    $('listen').classList.add('primary');
+    $('vol').classList.add('hide');
+    status = 'off'; $('listen-status').textContent = '';
+    renderListen();
+    report();
+  }
+  $('listen').onclick = () => {
+    if (listening && blocked) { blocked = false; $('listen').textContent = 'Stop listening'; follow(); return; } // (the tap the browser wanted)
+    if (listening) stopListening(); else startListening();
+  };
+  $('vol').oninput = () => { volume = Number($('vol').value); players.forEach((el) => { el.volume = volume; }); };
+  players.forEach((el) => {
+    el.addEventListener('error', () => {
+      if (!(listening && el === players[cur] && el.dataset.id === heard && heard)) return;
+      const id = heard;
+      if (tries >= 3) { cant = id; setStatus('cant'); return; } // a file this browser can't play
+      // a dropped connection, or the server busy for a moment: the same song again shortly (after 2, 4 and 8 s)
+      const wait = 2000 << tries; tries += 1; setStatus('buffering');
+      setTimeout(() => { if (listening && heard === id && el === players[cur] && cant !== id) { jumpAt = 0; load(el, id); } }, wait);
+    });
+    el.addEventListener('timeupdate', () => { if (el === players[cur]) follow(); }); // (timers slow down in a hidden tab; this doesn't)
+    el.addEventListener('canplay', () => { if (el === players[cur]) follow(); });
+  });
+
+  // The people here: the host, then everyone on the page, each with where they are when they listen.
+  function clockText(positionMs) { return fmt(positionMs / 1000); }
+  function renderPeople() {
+    const s = state || {}, people = s.people || [], st = s.state || {};
+    const show = !!s.listen && (people.length > 0);
+    $('people-wrap').classList.toggle('hide', !show);
+    if (!show) return;
+    const t = target(), box = $('people');
+    box.textContent = '';
+    const row = (name, dot, words) => { const r = el('div', 'who'); r.append(el('span', 'dot ' + dot), el('div', 't grow', name), el('div', 'a', words)); box.append(r); };
+    row((s.host || 'The host') + ' · host', s.online ? 'ok' : 'wait',
+        !s.online ? 'Away' : (t ? (t.playing ? clockText(t.pos) : 'Paused · ' + clockText(t.pos)) : (st.now ? 'Playing' : 'Nothing playing')));
+    people.forEach((p) => {
+      const name = (p.name || 'A guest') + (p.me ? ' (you)' : '');
+      if (p.state === 'here' || !p.id) { row(name, '', 'Not listening'); return; }
+      const pos = (p.positionMs || 0) + (p.state === 'playing' ? Math.max(0, serverNow() - (p.at || 0)) : 0);
+      if (t && p.id !== t.song.id) { row(name, 'late', 'On another song'); return; }
+      if (p.state === 'buffering') row(name, 'wait', 'Buffering · ' + clockText(pos));
+      else if (p.state === 'paused') row(name, '', 'Paused · ' + clockText(pos));
+      else row(name, Math.abs(p.diffMs || 0) < 150 ? 'ok' : 'late', (Math.abs(p.diffMs || 0) < 150 ? 'In sync · ' : 'Catching up · ') + clockText(pos));
+    });
+  }
+
+  function renderListen() {
+    const s = state || {}, st = s.state || {};
+    $('listen-row').classList.toggle('hide', !s.listen);
+    if (!s.listen) { if (listening) stopListening(); return; }
+    const can = !!st.play || listening;
+    $('listen').disabled = !can;
+    if (!listening) $('listen-status').textContent = can ? 'Hear it on this device, in time with ' + (s.host || 'the host') : (st.now ? "The host's Encore needs an update for this" : '');
+  }
+
+  // The state again whenever it changes, without asking: a pause or a seek is heard at once.
+  let live = null, liveOpen = false;
+  function openLive() {
+    if (live || !window.EventSource) return;
+    live = new EventSource(base + '/events?g=' + encodeURIComponent(gid) + '&n=' + encodeURIComponent(me || ''));
+    live.onopen = () => { liveOpen = true; };
+    live.onerror = () => { liveOpen = false; if (live && live.readyState === 2) { live = null; setTimeout(openLive, 15000); } };
+    live.addEventListener('state', (e) => { try { take(JSON.parse(e.data)); } catch (err) {} });
+    live.addEventListener('ended', () => { live.close(); live = null; ended(); });
+  }
+  function ended() { if (listening) stopListening(); $('app').classList.add('hide'); $('ended').classList.remove('hide'); }
+  function take(s) {
+    // (an answer that left before a newer one arrived another way)
+    if (state && typeof s.now === 'number' && typeof state.now === 'number' && s.now < state.now) return;
+    state = s; roughClock(s.now); render(); renderListen(); renderPeople(); follow();
   }
 
   let polling = false;
@@ -174,8 +407,8 @@
     if (polling) return; polling = true;
     try {
       const r = await fetch(base + '/state?g=' + encodeURIComponent(gid) + '&n=' + encodeURIComponent(me || ''), { cache: 'no-store' });
-      if (r.status === 410) { $('app').classList.add('hide'); $('ended').classList.remove('hide'); return; }
-      if (r.ok) { state = await r.json(); render(); }
+      if (r.status === 410) { ended(); return; }
+      if (r.ok) take(await r.json());
     } catch (e) {} finally { polling = false; }
   }
 
@@ -208,7 +441,7 @@
     const d = $('namebox');
     if (!d.showModal) { me = 'A guest'; return; }
     d.showModal();
-    const done = () => { me = $('name').value.trim().slice(0, 30) || 'A guest'; store.set('jamName', me); d.close(); poll(); };
+    const done = () => { me = $('name').value.trim().slice(0, 30) || 'A guest'; store.set('jamName', me); d.close(); poll(); if (live) { live.close(); live = null; } openLive(); };
     $('name-ok').onclick = done;
     $('name').onkeydown = (e) => { if (e.key === 'Enter') done(); };
     d.oncancel = (e) => e.preventDefault();
@@ -216,9 +449,21 @@
   if (!me) askName();
 
   poll();
-  setInterval(() => { if (!document.hidden) poll(); }, 2500);
+  askTime();
+  openLive();
+  // (with the live stream open the state arrives by itself: asking is then only the safety net, and says we're here)
+  let asked = 0;
+  setInterval(() => { const now = Date.now(); if ((!document.hidden || listening) && now - asked >= (liveOpen ? 15000 : 2500)) { asked = now; poll(); } }, 2500);
   setInterval(tick, 500);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+  setInterval(follow, 250);
+  setInterval(() => { renderPeople(); }, 1000);
+  setInterval(() => { if (listening) report(); }, 5000);
+  // the clock: five answers to choose from at first, then one a minute
+  let asks = 0;
+  const early = setInterval(() => { askTime(); if (++asks >= 4) clearInterval(early); }, 700);
+  setInterval(askTime, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); askTime(); } });
+  window.addEventListener('pagehide', () => { if (listening) { listening = false; report(); } });
 })();
 </script>
 </body>

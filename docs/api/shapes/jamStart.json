@@ -2,6 +2,12 @@
   "jam": [
     "object"
   ],
+  "jam.listen": [
+    "boolean"
+  ],
+  "jam.now": [
+    "number"
+  ],
   "jam.token": [
     "string"
   ],
