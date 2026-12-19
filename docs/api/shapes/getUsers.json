@@ -11,11 +11,17 @@
   "users.user[].adminRole": [
     "boolean"
   ],
+  "users.user[].avatar": [
+    "string"
+  ],
   "users.user[].commentRole": [
     "boolean"
   ],
   "users.user[].coverArtRole": [
     "boolean"
+  ],
+  "users.user[].displayName": [
+    "string"
   ],
   "users.user[].downloadRole": [
     "boolean"

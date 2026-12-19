@@ -80,6 +80,7 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/users", get(users).post(add_user))
         .route("/admin/api/users/{name}/password", post(set_password))
         .route("/admin/api/users/{name}/library", post(set_library))
+        .route("/admin/api/users/{name}/avatar", get(user_avatar).delete(remove_avatar))
         .route("/admin/api/personal", get(personal))
         .route("/admin/api/personal/share", post(personal_share))
         .route("/admin/api/personal/delete", post(personal_delete))
@@ -687,16 +688,55 @@ async fn lidarr_retry(State(st): State<Shared>, h: HeaderMap, Path(id): Path<i64
 
 async fn users(State(st): State<Shared>, h: HeaderMap) -> Response {
     need_admin!(st, h, false);
-    let rows: Vec<(String, String, bool, i64, bool)> =
-        sqlx::query_as("SELECT id, name, is_admin, created_at, library_mode = 'own' FROM user ORDER BY name").fetch_all(&st.db).await.unwrap_or_default();
+    type Row = (String, String, bool, i64, bool, String, Option<String>, Option<i64>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, name, is_admin, created_at, library_mode = 'own', display_name, avatar_path, avatar_changed_at FROM user ORDER BY name",
+    )
+    .fetch_all(&st.db)
+    .await
+    .unwrap_or_default();
     let mut out = vec![];
-    for (id, n, a, c, own) in rows {
+    for (id, n, a, c, own, shown, pic, pic_at) in rows {
         // how many songs their library lists
         let scope = crate::shelf::Scope::of(&st.db, &id, own).await;
         let songs = crate::shelf::counts(&st.db, &scope).await.map(|c| c.0).unwrap_or(0);
-        out.push(json!({ "name": n, "admin": a, "created": c, "ownLibrary": own, "songs": songs }));
+        let avatar = crate::profile::token(pic.as_deref(), pic_at);
+        out.push(json!({ "name": n, "admin": a, "created": c, "ownLibrary": own, "songs": songs, "displayName": shown, "avatar": avatar }));
     }
     Json(out).into_response()
+}
+
+/// Someone's picture (as getAvatar sends it), for the users list.
+async fn user_avatar(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    need_admin!(st, h, false);
+    let row: Option<(String, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT name, avatar_path, avatar_changed_at FROM user WHERE name = ?").bind(&name).fetch_optional(&st.db).await.ok().flatten();
+    let Some((name, pic, pic_at)) = row else { return err(StatusCode::NOT_FOUND, "No such user") };
+    match crate::profile::picture(&st, &name, pic.as_deref(), pic_at, Some(64), &h).await {
+        Ok(p) => {
+            let headers = [(header::CONTENT_TYPE, p.kind.to_string()), (header::CACHE_CONTROL, "private, max-age=86400".to_string()), (header::ETAG, p.etag)];
+            match p.bytes {
+                Some(b) => (headers, b).into_response(),
+                None => (StatusCode::NOT_MODIFIED, [headers[1].clone(), headers[2].clone()]).into_response(),
+            }
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't read the picture"),
+    }
+}
+
+/// Back to the drawn picture (an admin may take someone's picture away, never choose one for them).
+async fn remove_avatar(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    let by = need_admin!(st, h, true);
+    let Ok(Some((id, name))) = sqlx::query_as::<_, (String, String)>("SELECT id, name FROM user WHERE name = ?").bind(&name).fetch_optional(&st.db).await else {
+        return err(StatusCode::NOT_FOUND, "No such user");
+    };
+    match crate::profile::remove_picture(&st, &id, &name).await {
+        Ok(()) => {
+            tracing::info!(user = %name, by = %by.name, "picture taken away");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn't take the picture away"),
+    }
 }
 
 #[derive(Deserialize)]

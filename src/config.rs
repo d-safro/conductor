@@ -510,11 +510,11 @@ pub fn give_to_data_owner(cfg: &Config) {
             return;
         }
         // "tiddl": the TIDAL sign-in `conductor tidal login` keeps there
-        let mut paths: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images", "tiddl"]
+        let mut paths: Vec<PathBuf> = ["conductor.db", "conductor.db-wal", "conductor.db-shm", "secret.key", "playlist-images", "avatars", "tiddl"]
             .iter()
             .map(|n| cfg.data_dir.join(n))
             .collect();
-        for inside in ["playlist-images", "tiddl"] {
+        for inside in ["playlist-images", "avatars", "tiddl"] {
             if let Ok(rd) = std::fs::read_dir(cfg.data_dir.join(inside)) {
                 paths.extend(rd.flatten().map(|e| e.path()));
             }
@@ -898,6 +898,11 @@ impl Config {
     /// data folder moves (the rename from Maestro, a backup restored elsewhere).
     pub fn playlist_images_dir(&self) -> PathBuf {
         self.data_dir.join("playlist-images")
+    }
+
+    /// People's own pictures (encore.account): `<user id>_<random>.jpg`, the user keeping only the file's name.
+    pub fn avatars_dir(&self) -> PathBuf {
+        self.data_dir.join("avatars")
     }
 
     /// The picture a playlist keeps (`image_path`), in this data folder. Older versions kept the whole path: the

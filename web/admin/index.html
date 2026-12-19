@@ -43,6 +43,7 @@
   #login .card { display:flex; flex-direction:column; gap:10px; }
   #login label { display:flex; flex-direction:column; gap:4px; }
   .muted { color:var(--muted); } .err { color:var(--bad); min-height:1.5em; }
+  .who { display:flex; align-items:center; gap:.6em; } .face { border-radius:50%; flex:none; }
   code { font-size:13px; word-break:break-all; }
   .song { border-top:1px solid var(--line); padding:12px 0; }
   .song:first-of-type { border-top:0; }
@@ -466,8 +467,9 @@ let personal = [];
 async function loadUsers() {
   const rows = await api('users');
   $('userList').innerHTML = '<tr><th>Name</th><th>Role</th><th>Library</th><th></th></tr>' + rows.map((u) =>
-    `<tr><td>${esc(u.name)}</td><td>${u.admin ? 'admin' : 'user'}</td><td>${u.ownLibrary ? 'their own' : 'shared'}<br><span class="muted">${u.songs} songs</span></td>
+    `<tr><td><span class="who"><img class="face" alt="" width="32" height="32" src="/admin/api/users/${encodeURIComponent(u.name)}/avatar?v=${esc(u.avatar || '')}"><span>${u.displayName ? `${esc(u.displayName)}<br><span class="muted">${esc(u.name)}</span>` : esc(u.name)}</span></span></td><td>${u.admin ? 'admin' : 'user'}</td><td>${u.ownLibrary ? 'their own' : 'shared'}<br><span class="muted">${u.songs} songs</span></td>
      <td><button class="act" data-pw="${esc(u.name)}">Set password</button> <button class="act" data-key="${esc(u.name)}">New API key</button>
+     ${u.avatar ? `<button class="act" data-unpic="${esc(u.name)}">Remove picture</button>` : ''}
      ${u.ownLibrary ? `<button class="act" data-lib="${esc(u.name)}" data-own="0">Give the shared library</button>`
        : `<button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="shared">Own library, keeping everything</button> <button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="mine">Own library, only their hearts and playlists</button>`}</td></tr>`).join('');
   personal = await api('personal');
@@ -659,6 +661,7 @@ document.addEventListener('click', async (e) => {
     if (d.cancel) { await api(`requests/${encodeURIComponent(d.cancel)}`, { method: 'DELETE' }); loadReqs(); }
     if (d.lretry) { await api(`lidarr/${d.lretry}/retry`, { method: 'POST' }); loadGrabs(); }
     if (d.lib) { await api(`users/${encodeURIComponent(d.lib)}/library`, { method: 'POST', body: JSON.stringify({ ownLibrary: d.own === '1', start: d.start || 'shared' }) }); loadUsers(); }
+    if (d.unpic) { await api(`users/${encodeURIComponent(d.unpic)}/avatar`, { method: 'DELETE' }); loadUsers(); }
     if (d.key) { const k = await api(`users/${encodeURIComponent(d.key)}/apikey`, { method: 'POST' }); $('keyOut').innerHTML = `New API key for ${esc(d.key)} (shown once): <code>${esc(k.key)}</code>`; }
   } catch (x) { $('userErr').textContent = x.message; }
 });

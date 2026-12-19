@@ -185,8 +185,8 @@ A backup from a newer version is refused by an older one.
 ## Backups
 
 Every day Conductor saves one zip in `<data>/backups` and keeps the newest 7 (`backup_keep`, `backup_dir`). It holds a
-consistent copy of the database, `secret.key` (without it the saved passwords can't be read), your settings and the
-playlist pictures; not the music and not the cache. **The zip holds secrets: keep copies somewhere private.**
+consistent copy of the database, `secret.key` (without it the saved passwords can't be read), your settings, the
+playlist pictures and people's pictures; not the music and not the cache. **The zip holds secrets: keep copies somewhere private.**
 
 `conductor backup [FILE]` makes one now. To bring one back, stop Conductor, then `conductor restore FILE` (add
 `--force` over an existing library; what was there is moved to `before-restore-<time>/`, never deleted). On another
