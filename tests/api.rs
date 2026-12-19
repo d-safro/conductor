@@ -755,7 +755,7 @@ async fn encore_extensions() {
         let mut g = s.st.live.lock();
         let j = g.jams.get_mut(&tok).unwrap();
         for i in 0..999 {
-            j.guests.insert(format!("made-up-{i}"), (String::new(), conductor::db::now_ms()));
+            j.guests.insert(format!("made-up-{i}"), conductor::live::Guest { seen_ms: conductor::db::now_ms(), ..Default::default() });
         }
     }
     let st: Value = s.http.get(format!("{jbase}/jam/{tok}/state?g=one-more")).send().await.unwrap().json().await.unwrap();
@@ -781,6 +781,106 @@ async fn encore_extensions() {
     assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/cover/{alpha_album}?s=120")).send().await.unwrap().status(), 200);
     assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/cover/someother")).send().await.unwrap().status(), 404);
     assert_eq!(s.http.get(format!("{jbase}/rest/ping")).send().await.unwrap().status(), 404); // nothing else on this port
+
+    // listening along: each guest hears the song on their own device, at the host's place in it
+    let clock: Value = s.http.get(format!("{jbase}/jam/{tok}/time")).send().await.unwrap().json().await.unwrap();
+    assert!((clock["now"].as_i64().unwrap() - conductor::db::now_ms()).abs() < 5000);
+    assert!(s.ok("jamTime", &[]).await["jam"]["now"].as_i64().unwrap() > 0);
+    // not until the host says so: the link alone adds songs, it doesn't play the library
+    assert_eq!(st["listen"], false);
+    assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/stream/{one}")).send().await.unwrap().status(), 403);
+    let r = s.ok("jamStart", &[("name", "Tester"), ("listen", "true")]).await;
+    assert_eq!(r["jam"]["token"], tok.as_str(), "the same Jam, now with listening");
+    assert_eq!(r["jam"]["listen"], true);
+    let three = found["songs"][0]["id"].as_str().unwrap().to_string();
+    let two = s.ok("search3", &[("query", "Two")]).await["searchResult3"]["song"][0]["id"].as_str().unwrap().to_string();
+    // the playing song, and no other: a guest can't walk through the library by its ids
+    let song = s.http.get(format!("{jbase}/jam/{tok}/stream/{one}")).send().await.unwrap();
+    assert_eq!(song.status(), 200);
+    assert!(song.headers()["content-type"].to_str().unwrap().starts_with("audio/"));
+    assert!(song.bytes().await.unwrap().len() > 1000);
+    let part = s.http.get(format!("{jbase}/jam/{tok}/stream/{one}")).header("range", "bytes=100-199").send().await.unwrap();
+    assert_eq!(part.status(), 206, "seeking: a guest who joins in the middle of a song starts there");
+    assert_eq!(part.bytes().await.unwrap().len(), 100);
+    assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/stream/{three}")).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/stream/..")).send().await.unwrap().status(), 404);
+    // the playhead: a position and the server's time it was that (never ahead of the server's clock)
+    let far = conductor::db::now_ms() + 60_000;
+    let state = serde_json::json!({"now": {"id": two}, "queue": [{"id": three}], "listen": true,
+                                   "play": {"id": two, "positionMs": 1500, "at": far, "playing": true, "n": 2}})
+    .to_string();
+    let sent = s.ok("jamState", &[("token", &tok), ("state", &state)]).await;
+    assert!(sent["jam"]["now"].as_i64().unwrap() > 0);
+    let st: Value = s.http.get(format!("{jbase}/jam/{tok}/state?g=guest1&n=Bob")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st["listen"], true);
+    assert_eq!(st["state"]["play"]["positionMs"], 1500);
+    assert!(st["state"]["play"]["at"].as_i64().unwrap() <= st["now"].as_i64().unwrap() + 250);
+    // the next song may be loaded ahead, and the one that just played finished
+    for id in [&two, &three, &one] {
+        assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/stream/{id}")).send().await.unwrap().status(), 200);
+    }
+    // where each guest is: said by the guest, seen by the others and the host
+    assert_eq!(st["people"][0]["name"], "Bob");
+    assert_eq!(st["people"][0]["state"], "here");
+    assert_eq!(st["people"][0]["me"], true);
+    let before = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "0")]).await["jam"]["peopleRev"].as_i64().unwrap();
+    let said = serde_json::json!({"g": "guest1", "n": "Bob", "id": two, "positionMs": 1700, "at": conductor::db::now_ms(),
+                                  "state": "playing", "diffMs": -35});
+    assert_eq!(s.http.post(format!("{jbase}/jam/{tok}/here")).json(&said).send().await.unwrap().status(), 200);
+    // (the host's wait ends for it: nothing new to do, but someone to show)
+    let r = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "5"), ("people", &before.to_string())]).await;
+    assert!(r["jam"]["peopleRev"].as_i64().unwrap() > before);
+    assert_eq!(r["jam"]["listen"], true);
+    let bob = &r["jam"]["people"][0];
+    assert_eq!((bob["name"].as_str(), bob["state"].as_str(), bob["id"].as_str()), (Some("Bob"), Some("playing"), Some(two.as_str())));
+    assert_eq!((bob["positionMs"].as_i64(), bob["diffMs"].as_i64()), (Some(1700), Some(-35)));
+    assert!(bob.get("me").is_none());
+    let other: Value = s.http.get(format!("{jbase}/jam/{tok}/state?g=guest2&n=Cy")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(other["people"].as_array().unwrap().len(), 2);
+    assert_eq!(other["people"][0]["state"], "playing");
+    assert!(other["people"][0].get("me").is_none());
+    assert_eq!(other["people"][1]["me"], true);
+    for bad in [serde_json::json!({"g": "guest1", "state": "dancing"}), serde_json::json!({"state": "playing", "id": two}), serde_json::json!([1])] {
+        assert_eq!(s.http.post(format!("{jbase}/jam/{tok}/here")).json(&bad).send().await.unwrap().status(), 400);
+    }
+    // not said for a while: only here
+    s.st.live.lock().jams.get_mut(&tok).unwrap().guests.get_mut("guest1").unwrap().hearing.as_mut().unwrap().said_ms -= 60_000;
+    let st: Value = s.http.get(format!("{jbase}/jam/{tok}/state")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st["people"][0]["state"], "here");
+    // stopped listening
+    let off = serde_json::json!({"g": "guest1", "n": "Bob", "state": "off"});
+    assert_eq!(s.http.post(format!("{jbase}/jam/{tok}/here")).json(&off).send().await.unwrap().status(), 200);
+    // the live stream: the state at once, and again when the host pauses
+    let mut live = s.http.get(format!("{jbase}/jam/{tok}/events?g=guest1&n=Bob")).send().await.unwrap();
+    assert_eq!(live.status(), 200);
+    assert!(live.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    assert!(live.headers().get("content-encoding").is_none());
+    async fn next_state(live: &mut reqwest::Response) -> Value {
+        let mut text = String::new();
+        loop {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), live.chunk()).await.expect("no event").unwrap().expect("closed");
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+            if let Some(at) = text.find("event: state\ndata: ")
+                && let Some(end) = text[at..].find("\n\n")
+            {
+                return serde_json::from_str(&text[at + 19..at + end]).unwrap();
+            }
+        }
+    }
+    let first = next_state(&mut live).await;
+    assert_eq!(first["state"]["play"]["playing"], true);
+    let paused = serde_json::json!({"now": {"id": two}, "queue": [{"id": three}], "listen": true,
+                                    "play": {"id": two, "positionMs": 2500, "at": conductor::db::now_ms(), "playing": false, "n": 3}})
+    .to_string();
+    s.ok("jamState", &[("token", &tok), ("state", &paused)]).await;
+    let second = next_state(&mut live).await;
+    assert_eq!(second["state"]["play"]["playing"], false);
+    assert_eq!(second["state"]["play"]["positionMs"], 2500);
+    assert!(second["rev"].as_u64().unwrap() > first["rev"].as_u64().unwrap());
+    drop(live);
+    // the host turns listening off: the songs are no longer there for guests
+    assert_eq!(s.ok("jamStart", &[("listen", "false")]).await["jam"]["listen"], false);
+    assert_eq!(s.http.get(format!("{jbase}/jam/{tok}/stream/{two}")).send().await.unwrap().status(), 403);
     // the state is limited too (generously: the page asks every 2.5 s, and a party may share one address)
     let mut n = 0;
     while s.http.get(format!("{jbase}/jam/{tok}/state")).send().await.unwrap().status() == 200 {

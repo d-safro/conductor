@@ -5,6 +5,12 @@
 //!   GET  /jam/<token>                 the page          GET /jam/<token>/state?g=<guest>&n=<name>
 //!   GET  /jam/<token>/search?q=       songs to add      GET /jam/<token>/cover/<id>?s=<size>
 //!   POST /jam/<token>/add | move | remove | skip        (JSON body, becomes a command the app picks up)
+//!
+//! Listening along, each on their own device (when the host allows it: jamStart `listen`):
+//!   GET  /jam/<token>/time            the server's clock, which the host's playhead (`state.play`) is told in
+//!   GET  /jam/<token>/events          the state again, at once, whenever it changes (server-sent events)
+//!   GET  /jam/<token>/stream/<id>     the playing song's file, or one of the next few (with Range)
+//!   POST /jam/<token>/here            where this guest is in the song, every few seconds
 //!   /jam/pl/...: collaborative playlists (`collab`)
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
@@ -35,7 +41,8 @@ fn csp() -> &'static str {
 }
 
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
-                   img-src 'self' https://*.dzcdn.net data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+                   img-src 'self' https://*.dzcdn.net data:; media-src 'self' data:; base-uri 'none'; form-action 'none'; \
+                   frame-ancestors 'none'";
 
 pub fn router(st: Shared) -> Router {
     Router::new()
@@ -43,6 +50,10 @@ pub fn router(st: Shared) -> Router {
         .route("/jam/{token}/state", get(state))
         .route("/jam/{token}/search", get(search))
         .route("/jam/{token}/cover/{id}", get(cover))
+        .route("/jam/{token}/time", get(time))
+        .route("/jam/{token}/events", get(events))
+        .route("/jam/{token}/stream/{id}", get(stream))
+        .route("/jam/{token}/here", post(here))
         .route("/jam/{token}/{action}", post(action))
         .merge(crate::collab::router())
         .merge(crate::api::shares::router())
@@ -205,23 +216,271 @@ async fn state(
     let now = now_ms();
     let mut g = st.live.lock();
     let Some(j) = g.jams.get_mut(&token) else { return err(StatusCode::GONE, "This Jam has ended") };
-    if !q.g.is_empty() {
-        let id: String = q.g.chars().take(40).collect();
-        if !j.guests.contains_key(&id) && j.guests.len() >= MAX_GUESTS {
-            j.guests.retain(|_, (_, t)| now - *t < live::JAM_GUEST_SECS * 1000);
-        }
-        // past the limit a new guest still sees the Jam, just isn't counted
-        if j.guests.contains_key(&id) || j.guests.len() < MAX_GUESTS {
-            let new = j.guests.insert(id, (q.n.chars().take(30).collect(), now)).is_none();
-            if new {
-                let (owner, out) = (j.owner_id.clone(), j.public(now));
-                drop(g);
-                jam_changed(&st, &owner); // a new guest: the host's app shows how many
-                return (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(out)).into_response();
+    let new = j.see_guest(&q.g, &q.n, now, MAX_GUESTS);
+    let (owner, out) = (j.owner_id.clone(), j.public(now, Some(q.g.as_str()).filter(|g| !g.is_empty())));
+    drop(g);
+    if new {
+        jam_changed(&st, &owner); // a new guest: the host's app shows how many
+    }
+    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(out)).into_response()
+}
+
+// ── Listening along ──
+
+/// The server's clock (ms). A guest asks a few times and keeps the answer that came back fastest: the playhead's
+/// time (`state.play.at`) is this clock's, so the guest's own clock needn't be right.
+async fn time(State(st): State<Shared>, Path(token): Path<String>, ConnectInfo(peer): ConnectInfo<SocketAddr>, h: HeaderMap) -> Response {
+    if !exists(&st, &token) {
+        return err(StatusCode::GONE, "This Jam has ended");
+    }
+    if limited(&st, &token, &format!("{} time", client_ip(&h, peer)), 600) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "now": now_ms() }))).into_response()
+}
+
+/// Live streams one Jam keeps open, and all Jams together (the apps' own streams have their limits in `live`).
+const MAX_JAM_STREAMS: usize = 300;
+const MAX_ALL_JAM_STREAMS: usize = 1500;
+static ALL_JAM_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// How often an open stream looks at the people without anything having changed (someone left quietly).
+const PEOPLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An open live stream, counted until it's dropped.
+struct JamStream(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for JamStream {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.0.fetch_sub(1, Relaxed);
+        ALL_JAM_STREAMS.fetch_sub(1, Relaxed);
+    }
+}
+
+fn sse(out: &mut String, kind: &str, data: &Value) {
+    out.push_str("event: ");
+    out.push_str(kind);
+    out.push_str("\ndata: ");
+    out.push_str(&data.to_string()); // (one line: JSON as serde writes it has no newlines)
+    out.push_str("\n\n");
+}
+
+/// The Jam's state as `/state` gives it, sent again whenever it changes: a pause or a seek reaches someone who
+/// listens along at once, not at their next question. `ended` when the Jam is over. A guest who doesn't read what
+/// they're sent is dropped, not kept for.
+async fn events(
+    State(st): State<Shared>,
+    Path(token): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Query(q): Query<StateQ>,
+) -> Response {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !exists(&st, &token) {
+        return err(StatusCode::GONE, "This Jam has ended");
+    }
+    // (a stream that drops comes back after a few seconds: this is how often one address may open one)
+    if limited(&st, &token, &format!("{} events", client_ip(&h, peer)), 60) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    let counter = {
+        let g = st.live.lock();
+        let Some(j) = g.jams.get(&token) else { return err(StatusCode::GONE, "This Jam has ended") };
+        j.streams_open.clone()
+    };
+    let (here, everywhere) = (counter.fetch_add(1, Relaxed), ALL_JAM_STREAMS.fetch_add(1, Relaxed));
+    let ticket = JamStream(counter); // (counted until it's dropped, also when it's turned away just below)
+    if here >= MAX_JAM_STREAMS || everywhere >= MAX_ALL_JAM_STREAMS {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Too many people are listening live");
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+    let _ = tx.try_send(Bytes::from_static(b"retry: 3000\n\n")); // at once: the page (and any proxy) knows it's open
+    let guest: String = q.g.chars().take(40).collect();
+    tokio::spawn(async move {
+        let _ticket = ticket;
+        let mut tick = st.live.subscribe();
+        let (mut sent_rev, mut sent_people) = (u64::MAX, String::new());
+        let mut next_alive = tokio::time::Instant::now() + st.live.keepalive();
+        loop {
+            let now = now_ms();
+            let news = {
+                let mut g = st.live.lock();
+                match g.jams.get_mut(&token) {
+                    None => None,
+                    Some(j) => {
+                        if let Some(me) = j.guests.get_mut(&guest) {
+                            me.seen_ms = now; // here for as long as the stream is open
+                        }
+                        let people = j.people_mark(now);
+                        let changed = j.rev != sent_rev || people != sent_people;
+                        (sent_rev, sent_people) = (j.rev, people);
+                        Some(changed.then(|| j.public(now, Some(guest.as_str()).filter(|g| !g.is_empty()))))
+                    }
+                }
+            };
+            let mut out = String::new();
+            match news {
+                None => {
+                    sse(&mut out, "ended", &json!({}));
+                    let _ = tx.try_send(Bytes::from(out));
+                    return;
+                }
+                Some(Some(state)) => sse(&mut out, "state", &state),
+                Some(None) => {}
+            }
+            if tokio::time::Instant::now() >= next_alive {
+                out.push_str(": keep-alive\n\n");
+                next_alive = tokio::time::Instant::now() + st.live.keepalive();
+            }
+            if !out.is_empty() && tx.try_send(Bytes::from(out)).is_err() {
+                return; // gone, or too far behind to be worth keeping what's sent
+            }
+            let wake = (tokio::time::Instant::now() + PEOPLE_EVERY).min(next_alive);
+            tokio::select! {
+                r = tick.changed() => if r.is_err() { return },
+                _ = tokio::time::sleep_until(wake) => {}
+                _ = tx.closed() => return,
             }
         }
+    });
+    let body = axum::body::Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        let b = rx.recv().await?;
+        Some((Ok::<Bytes, std::convert::Infallible>(b), rx))
+    }));
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache, no-store, no-transform"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"), // nginx: don't hold it back
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The file of a song guests may hear now: the playing one, the next few (loaded ahead, so a change of song is on
+/// time) and the last few that played. Any other song of the library isn't there for a guest, whatever its id.
+async fn stream(
+    State(st): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((token, id)): Path<(String, String)>,
+    req: axum::extract::Request,
+) -> Response {
+    if !token_ok(&token) || !id_ok(&id) {
+        return StatusCode::NOT_FOUND.into_response();
     }
-    (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(j.public(now))).into_response()
+    let allowed = st.live.lock().jams.get(&token).map(|j| (j.listen, j.may_stream(&id)));
+    match allowed {
+        None => return err(StatusCode::GONE, "This Jam has ended"),
+        Some((false, _)) => return err(StatusCode::FORBIDDEN, "The host hasn't turned on listening along"),
+        Some((true, false)) => return StatusCode::NOT_FOUND.into_response(),
+        Some((true, true)) => {}
+    }
+    // a player asks for a song in a few pieces (seeking, loading the next one ahead), and in Docker every guest has
+    // one address (the proxy's, see client_ip): generous, but not a firehose
+    if limited(&st, &token, &format!("{} stream", client_ip(req.headers(), peer)), 600) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let row: Option<(i64, String, String)> =
+        sqlx::query_as("SELECT library_id, rel_path, content_type FROM track WHERE id = ? AND missing_since IS NULL")
+            .bind(&id)
+            .fetch_optional(&st.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((lib, rel, content_type)) = row else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(path) = crate::library::track_path(&st.libs, lib, &rel).filter(|p| p.is_file()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut fwd = axum::http::Request::builder().uri("/");
+    for k in [header::RANGE, header::IF_RANGE] {
+        if let Some(v) = req.headers().get(&k) {
+            fwd = fwd.header(&k, v);
+        }
+    }
+    let Ok(fwd) = fwd.body(axum::body::Body::empty()) else { return StatusCode::BAD_REQUEST.into_response() };
+    use tower::ServiceExt;
+    let resp = match tower_http::services::ServeFile::new(path).oneshot(fwd).await {
+        Ok(r) => r,
+        Err(never) => match never {},
+    };
+    let (mut parts, body) = resp.into_parts();
+    if parts.status.is_success()
+        && let Ok(v) = content_type.parse()
+    {
+        parts.headers.insert(header::CONTENT_TYPE, v);
+    }
+    // kept by the guest's own browser for the length of a Jam (the next song is loaded before it plays), by nobody else
+    parts.headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    Response::from_parts(parts, axum::body::Body::new(body))
+}
+
+/// Where a guest who listens along is: the song, the position and the server's time it was that, whether it's
+/// playing, buffering or paused, and how far from the host they measured themselves. The host and the other guests
+/// see it (`people`). Said every few seconds; not said for 15 s, the guest is only "here".
+async fn here(
+    State(st): State<Shared>,
+    Path(token): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !exists(&st, &token) {
+        return err(StatusCode::GONE, "This Jam has ended");
+    }
+    if limited(&st, &token, &format!("{} here", client_ip(&h, peer)), 600) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
+    if body.len() > 2048 {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "Too big");
+    }
+    let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(&body) else { return err(StatusCode::BAD_REQUEST, "Bad request") };
+    let text = |k: &str, n: usize| b.get(k).and_then(Value::as_str).unwrap_or("").chars().take(n).collect::<String>();
+    let num = |k: &str| b.get(k).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)));
+    let (guest, name, song) = (text("g", 40), text("n", 30), text("id", 64));
+    if guest.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Bad request");
+    }
+    let now = now_ms();
+    let state = match b.get("state").and_then(Value::as_str) {
+        Some(s @ ("playing" | "buffering" | "paused")) if id_ok(&song) => Some(s.to_string()),
+        Some("off") | None => None, // stopped listening: only here
+        _ => return err(StatusCode::BAD_REQUEST, "Bad request"),
+    };
+    let hearing = state.map(|state| live::Hearing {
+        song,
+        position_ms: num("positionMs").unwrap_or(0).clamp(0, 24 * 3600 * 1000),
+        // (their idea of the server's clock: a moment either side of ours, never far)
+        at_ms: num("at").unwrap_or(now).clamp(now - 10_000, now + 1000),
+        state,
+        diff_ms: num("diffMs").unwrap_or(0).clamp(-3_600_000, 3_600_000),
+        said_ms: now,
+    });
+    let (owner, changed, new) = {
+        let mut g = st.live.lock();
+        let Some(j) = g.jams.get_mut(&token) else { return err(StatusCode::GONE, "This Jam has ended") };
+        let new = j.see_guest(&guest, &name, now, MAX_GUESTS);
+        let mut changed = false;
+        if let Some(me) = j.guests.get_mut(&guest) {
+            let before = me.hearing_at(now).cloned();
+            // worth telling the others: started or stopped, another song or state, or not where they'd be by now
+            changed = match (&before, &hearing) {
+                (None, None) => false,
+                (Some(a), Some(b)) => a.song != b.song || a.state != b.state || (a.position_at(now) - b.position_at(now)).abs() > 1500,
+                _ => true,
+            };
+            me.hearing = hearing;
+            if changed {
+                j.people_changed();
+            }
+        }
+        (j.owner_id.clone(), changed, new)
+    };
+    if changed || new {
+        jam_changed(&st, &owner); // the host's app shows who is where (and every wait wakes: the guests' streams)
+    }
+    Json(json!({ "ok": true, "now": now })).into_response()
 }
 
 #[derive(Deserialize, Default)]

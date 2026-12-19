@@ -33,10 +33,28 @@ EXTENSIONS = {
                         ("pairPoll", "Wait for the approval: waiting, then done with the login."),
                         ("pairApprove", "A signed-in device approves the code, handing over a login.")], ""),
     "encore.jam": ("Ensemble: listen together. The host starts a Jam; guests open a link on the separate Jam "
-                   "listener (`jam_listen`, `jam_public_url`), search, add and reorder songs.",
-                   [("jamStart", "Start one; its link and token."), ("jamState", "The host's queue and position, "
-                    "sent for the guests."), ("jamPoll", "Wait for what guests did."), ("jamEnd", "End it: the link "
-                    "stops working.")], ""),
+                   "listener (`jam_listen`, `jam_public_url`), search, add and reorder songs. From version 2 they can "
+                   "also hear the music on their own devices, in time with the host.",
+                   [("jamStart", "Start one; its link and token. `listen` (true / false): guests may hear the music "
+                     "on their own devices. Asked again by the host, it's the same Jam, with `listen` changed."),
+                    ("jamTime", "The server's clock (`now`, ms), for the playhead. Asked a few times; the answer "
+                     "that came back fastest is the one to keep (half its round trip is the most it's wrong by)."),
+                    ("jamState", "The host's queue and position, sent for the guests. For listening along it "
+                     "carries the playhead, `play`: `id` (the song), `positionMs`, `at` (the server's time that "
+                     "position was true, by jamTime's clock), `playing`, `durationMs` and `n` (goes up with every "
+                     "change); and `listen` again, so a restarted server knows."),
+                    ("jamPoll", "Wait for what guests did. With `people` (the `peopleRev` of an earlier answer), "
+                     "the wait also ends when the people change: who is here, who listens, and where each is "
+                     "(`state` here / playing / buffering / paused, the song's `id`, `positionMs` at the server's "
+                     "time `at`, and `diffMs`, how far from the host they measured themselves)."),
+                    ("jamEnd", "End it: the link stops working.")],
+                   "Guests, on the Jam listener (no login, the link is the key; each limited per address): "
+                   "`GET /jam/<token>/state` (also `listen`, `now`, `rev` and `people`), `GET /jam/<token>/time`, "
+                   "`GET /jam/<token>/events` (server-sent events: `state`, the same answer again whenever it "
+                   "changes; `ended`), `GET /jam/<token>/stream/<id>` (the file of the playing song, one of the "
+                   "next 5 or the last 3, with Range; 403 while `listen` is off, 404 for any other song) and "
+                   "`POST /jam/<token>/here` (`g`, `n`, `id`, `positionMs`, `at`, `state` playing / buffering / "
+                   "paused / off, `diffMs`: where this guest is, every 5 s; not said for 15 s, they're only here)."),
     "encore.stats": ("Listening stats from your plays, and the real folders.",
                      [("getListeningStats", "period = week | month | year | all, offset back in time; minutes, "
                        "plays, top songs, artists, albums, genres, by day and hour (local time)."),

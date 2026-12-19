@@ -1,5 +1,8 @@
 {
   "jam": [
     "object"
+  ],
+  "jam.now": [
+    "number"
   ]
 }

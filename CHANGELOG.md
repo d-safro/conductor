@@ -4,6 +4,32 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.14.0 (2026-12-19)
+
+### Added
+- **Ensemble: friends hear the music on their own devices, in time with you.** Until now a Jam's link let friends
+  add, reorder and skip songs, and only the host's device played. With listening turned on by the host (Encore's
+  switch; `listen` of `jamStart`), the guest page has **Listen along**: it plays the song itself, at the host's
+  place in it, wherever the guest is.
+  - **One clock.** The host's app says where it is as a playhead: a position and the server's time at which it
+    was that (`state.play` in `jamState`). Every device asks the server for its clock (`jamTime`,
+    `/jam/<token>/time`) and works out where the song is now, so nobody's own clock has to be right.
+  - **Staying there.** The page compares its player with the playhead four times a second: a little off, it plays
+    3% faster or slower (the pitch stays) until it's within 20 ms; more than 0.4 s off, it jumps. A pause, a seek
+    or a skip by the host arrives at once on a live stream (`/jam/<token>/events`), not at the page's next
+    question. The next song is loaded while the current one plays, so the change is on time; if the host's phone
+    is away at the end of a song, the page goes on to the next one in the queue by itself.
+  - **Who is where.** Each listener says where it is every 5 seconds (`/jam/<token>/here`). The page lists
+    everyone ("Here now": in sync, catching up, buffering, not listening, and the place in the song), and the
+    host's app gets the same list from `jamPoll` (`people`).
+  - **Only what's playing.** A guest can load the playing song, the next 5 in the queue and the last 3 that played
+    (`/jam/<token>/stream/<id>`, the file itself, with seeking): no other song of the library, whatever its id,
+    nothing while listening is off, and nothing once the Jam has ended. Limited per address like the rest of the
+    page.
+  - Nothing new to set up: it's all on the Jam listener you already have (`jam_listen`, `jam_public_url`). A Jam
+    started by an app from before this (no `listen`) is as it was: no sound for guests.
+  - For apps: `encore.jam` is now version 2 (docs/api/encore.jam.md).
+
 ## 1.13.0 (2026-12-18)
 
 ### Added
