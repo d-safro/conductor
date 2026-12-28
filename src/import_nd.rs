@@ -453,9 +453,13 @@ pub struct ImportReport {
     pub radio_stations: usize,
 }
 
-/// Navidrome's times ("2026-11-12 19:17:06.918+00:00") as Unix seconds.
-fn nd_time(s: Option<String>) -> Option<i64> {
-    s.and_then(|s| db::parse_iso(&s))
+/// One of Navidrome's times as Unix seconds: whole milliseconds from 0.66 on, before that text
+/// ("2026-11-12 19:17:06.918+00:00").
+fn nd_time(r: &sqlx::sqlite::SqliteRow, column: &str) -> Option<i64> {
+    if let Ok(ms) = r.try_get::<Option<i64>, _>(column) {
+        return ms.filter(|ms| *ms > 0).map(|ms| ms / 1000);
+    }
+    r.try_get::<Option<String>, _>(column).ok().flatten().and_then(|s| db::parse_iso(&s))
 }
 
 /// This server has plays, hearts, playlists, play queues, radio stations or song ids already: a Navidrome import
@@ -549,7 +553,7 @@ pub async fn run(
                     .bind(&name)
                     .bind(enc)
                     .bind(u.get::<bool, _>("is_admin"))
-                    .bind(nd_time(u.get("created_at")).unwrap_or_else(db::now))
+                    .bind(nd_time(&u, "created_at").unwrap_or_else(db::now))
                     .execute(&mut *tx)
                     .await?;
                 rep.users_imported += 1;
@@ -618,9 +622,9 @@ pub async fn run(
             .bind(kind)
             .bind(r.get::<String, _>("item_id"))
             .bind(r.get::<Option<i64>, _>("play_count").unwrap_or(0))
-            .bind(nd_time(r.get("play_date")))
+            .bind(nd_time(&r, "play_date"))
             .bind(r.get::<Option<i64>, _>("rating").unwrap_or(0))
-            .bind(if starred { nd_time(r.get("starred_at")).or(Some(db::now())) } else { None })
+            .bind(if starred { nd_time(&r, "starred_at").or(Some(db::now())) } else { None })
             .execute(&mut *tx)
             .await?;
         rep.annotations += 1;
@@ -665,8 +669,8 @@ pub async fn run(
             .bind(r.get::<bool, _>("public"))
             .bind(image)
             .bind(rules)
-            .bind(nd_time(r.get("created_at")).unwrap_or_else(db::now))
-            .bind(nd_time(r.get("updated_at")).unwrap_or_else(db::now))
+            .bind(nd_time(&r, "created_at").unwrap_or_else(db::now))
+            .bind(nd_time(&r, "updated_at").unwrap_or_else(db::now))
             .execute(&mut *tx)
             .await?;
         let tracks: Vec<String> =
@@ -711,7 +715,7 @@ pub async fn run(
             .bind(current)
             .bind(r.get::<Option<i64>, _>("position").unwrap_or(0))
             .bind(r.get::<Option<String>, _>("changed_by").unwrap_or_default())
-            .bind(nd_time(r.get("updated_at")).unwrap_or_else(db::now))
+            .bind(nd_time(&r, "updated_at").unwrap_or_else(db::now))
             .execute(&mut *tx)
             .await?;
         rep.play_queues += 1;
@@ -728,9 +732,11 @@ pub async fn run(
     }
     tx.commit().await?;
     // when each song and album was added, set after the rescan below (which would otherwise use file times)
-    let added_songs: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, created_at FROM media_file").fetch_all(&nd).await?;
-    let added_albums: Vec<(String, Option<String>)> = sqlx::query_as("SELECT id, created_at FROM album").fetch_all(&nd).await?;
+    let added = |rows: Vec<sqlx::sqlite::SqliteRow>| -> Vec<(String, Option<i64>)> {
+        rows.iter().map(|r| (r.get("id"), nd_time(r, "created_at"))).collect()
+    };
+    let added_songs = added(sqlx::query("SELECT id, created_at FROM media_file").fetch_all(&nd).await?);
+    let added_albums = added(sqlx::query("SELECT id, created_at FROM album").fetch_all(&nd).await?);
     nd.close().await;
 
     info!("ids carried over; scanning the music folders with them");
@@ -739,7 +745,7 @@ pub async fn run(
     let mut tx = ours.begin().await?;
     for (table, rows) in [("track", &added_songs), ("album", &added_albums)] {
         for (id, at) in rows {
-            if let Some(t) = nd_time(at.clone()) {
+            if let Some(t) = at {
                 sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET created_at = ? WHERE id = ?")))
                     .bind(t)
                     .bind(id)
