@@ -195,6 +195,16 @@ async fn find_local(st: &AppState, s: &Song) -> Option<String> {
     Some(found.id)
 }
 
+/// Your copy of a song asked for before, once it's here.
+async fn arrived(st: &AppState, key: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT t.id FROM request r JOIN track t ON t.id = r.local_id WHERE r.key = ? AND t.missing_since IS NULL")
+        .bind(key)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The Deezer song for a Spotify song: by ISRC, else by name.
 async fn deezer_key(st: &AppState, s: &Song) -> Option<String> {
     let artist = s.artists.first().cloned().unwrap_or_default();
@@ -320,7 +330,17 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                     if let Some(key) = deezer_key(st, s).await
                         && catalog::ask_synced(st, &key, &owner, name == LIKED, Some(&pid), None).await?
                     {
-                        asked_n += 1;
+                        // here already, but its own tags call it another version (whoever shared it tagged it): it's
+                        // the one that came for this song, and stays in the list
+                        match arrived(st, &key).await {
+                            Some(t) => {
+                                if !ids.contains(&t) {
+                                    ids.push(t);
+                                    liked_at.push(s.liked_at);
+                                }
+                            }
+                            None => asked_n += 1,
+                        }
                     }
                 }
             }

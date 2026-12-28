@@ -412,11 +412,16 @@ fn locate_in(downloads: &Path, remote: &str, size: u64, all: &mut Option<Vec<Pat
     let last = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     all.iter()
         .filter_map(|p| {
-            let (here, sized) = (last(p), sized(p));
-            // (another name is taken for it only when it's the same size)
+            let here = last(p);
+            // (another name is taken for it only when it's the same size; the size is asked only of what may be it, as
+            // this may be a big folder on a network drive)
             let exact = here == **name;
+            if !exact && !as_slskd_names(name, &here) && !renamed(name, &here) {
+                return None;
+            }
+            let sized = sized(p);
             let same_folder = folder.is_some_and(|f| p.parent().is_some_and(|d| as_slskd_names(f, &last(d))));
-            (exact || (sized && (as_slskd_names(name, &here) || renamed(name, &here))) && p.is_file()).then_some(((sized, same_folder, exact), p))
+            ((exact || sized) && p.is_file()).then_some(((sized, same_folder, exact), p))
         })
         .max_by_key(|(rank, _)| *rank)
         .map(|(_, p)| p.clone())

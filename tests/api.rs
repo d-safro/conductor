@@ -2786,6 +2786,12 @@ async fn spotify_sync() {
         .map(|x| x["title"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(order, ["Psycho Killer", "One"]);
+    // the copy that came is tagged as another version by whoever shared it: it's still the song that was asked for
+    sqlx::query("UPDATE track SET title = 'Psycho Killer (Live)' WHERE title = 'Psycho Killer'").execute(&s.st.db).await.unwrap();
+    s.st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (_, have, asked) = conductor::spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!((have, asked), (3, 0));
+    assert_eq!(s.ok("getPlaylist", &[("id", &liked)]).await["playlist"]["entry"][0]["title"], "Psycho Killer (Live)");
     // Spotify can't give a playlist's songs: it's left as it is, not emptied
     broken.store(true, std::sync::atomic::Ordering::SeqCst);
     conductor::spotify::sync_once(&s.st).await.unwrap();
