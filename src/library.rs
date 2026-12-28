@@ -779,8 +779,8 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     sqlx::query(
         "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
             duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
-            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, missing_since)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, missing_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
          ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
             content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
             bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
@@ -789,7 +789,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
             year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
             has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
             rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-            rg_album_peak=excluded.rg_album_peak, missing_since=NULL",
+            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL",
     )
     .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
     .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
@@ -797,6 +797,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     .bind(ids.album(&m.album_group, &m.album_raw)).bind(&m.album).bind(m.disc).bind(m.number).bind(m.year)
     .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
     .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
+    .bind(m.album_group.trim())
     .execute(&mut *tx)
     .await?;
     for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
@@ -852,8 +853,86 @@ pub async fn reread_file(db: &Db, lib_id: i64, root: &Path, rel: &str, over: Opt
     Ok(Some(ids.track(lib_id, rel)))
 }
 
-/// Album and artist totals from the songs that are present.
+/// An album or artist (its id), what it's called, what some of its songs call it, and how many do.
+type Said = (String, String, String, i64);
+
+/// Those whose songs mostly call them something else than they're called now, with that name.
+fn called_otherwise(said: Vec<Said>) -> Vec<(String, String)> {
+    let mut by: HashMap<String, (String, HashMap<String, i64>)> = HashMap::new();
+    for (id, now, name, n) in said {
+        *by.entry(id).or_insert_with(|| (now, HashMap::new())).1.entry(name).or_default() += n;
+    }
+    by.into_iter()
+        .filter_map(|(id, (now, names))| {
+            // (as many for one as for the other: it stays what it is)
+            let (name, _) = names.into_iter().max_by(|a, b| (a.1, a.0 == now, &b.0).cmp(&(b.1, b.0 == now, &a.0)))?;
+            (name != now).then_some((id, name))
+        })
+        .collect()
+}
+
+/// Albums and artists are called what most of their songs that are there call them. (Their ids leave out capitals
+/// and the kind of quotes, and an album that's renamed keeps its id, so one can be there under a name its songs no
+/// longer have.)
+async fn refresh_names(db: &Db) -> Result<()> {
+    let ids = Ids::load(db).await?;
+    let said: Vec<Said> = sqlx::query_as(
+        "SELECT al.id, al.name, t.album_name, COUNT(*) FROM track t JOIN album al ON al.id = t.album_id
+          WHERE t.missing_since IS NULL GROUP BY al.id, t.album_name",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE album SET name = ?, sort_name = ? WHERE id = ?").bind(&name).bind(sort_key(&name)).bind(&id).execute(db).await?;
+    }
+    // (a song whose file wasn't read since its album artist is kept: what its album says, or its own artist's name
+    // when that's who the album is by)
+    let said: Vec<Said> = sqlx::query_as(
+        "SELECT al.id, al.artist_name,
+                COALESCE(t.album_artist, CASE WHEN t.artist_id = al.artist_id AND al.artist_name = ar.name THEN t.artist_name ELSE al.artist_name END) AS said,
+                COUNT(*)
+           FROM track t JOIN album al ON al.id = t.album_id LEFT JOIN artist ar ON ar.id = al.artist_id
+          WHERE t.missing_since IS NULL GROUP BY al.id, said",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE album SET artist_name = ? WHERE id = ?").bind(&name).bind(&id).execute(db).await?;
+        // who that is: the name, or the first of several joined
+        for one in [name.as_str(), name.split(ARTIST_JOINER).next().unwrap_or(&name).trim()] {
+            let artist = ids.artist(one);
+            let set = sqlx::query("UPDATE album SET artist_id = ?1 WHERE id = ?2 AND EXISTS (SELECT 1 FROM artist WHERE id = ?1)")
+                .bind(&artist)
+                .bind(&id)
+                .execute(db)
+                .await?;
+            if set.rows_affected() > 0 {
+                break;
+            }
+        }
+    }
+    let mut said: Vec<Said> = sqlx::query_as(
+        "SELECT ar.id, ar.name, t.artist_name, COUNT(*) FROM track t JOIN artist ar ON ar.id = t.artist_id
+          WHERE t.missing_since IS NULL GROUP BY ar.id, t.artist_name
+         UNION ALL
+         SELECT ar.id, ar.name, COALESCE(t.album_artist, al.artist_name) AS said, COUNT(*)
+           FROM track t JOIN album al ON al.id = t.album_id JOIN artist ar ON ar.id = al.artist_id
+          WHERE t.missing_since IS NULL GROUP BY ar.id, said",
+    )
+    .fetch_all(db)
+    .await?;
+    // (not several artists joined into one name)
+    said.retain(|(_, now, name, _)| now == name || artist_key(now) == artist_key(name));
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE artist SET name = ?, sort_name = ? WHERE id = ?").bind(&name).bind(sort_key(&name)).bind(&id).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Album and artist names and totals from the songs that are present.
 pub async fn refresh_counts(db: &Db) -> Result<()> {
+    // (before the transaction: one that reads first can't write once anyone else has)
+    refresh_names(db).await?;
     let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE album SET

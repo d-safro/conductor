@@ -666,3 +666,148 @@ async fn a_changed_file_keeps_its_permissions_its_links_and_its_place() {
     assert_eq!(library::read_meta(&elsewhere).title, "Changed", "to the file it was");
     assert_eq!((std::fs::metadata(&two).unwrap().nlink(), library::read_meta(&twin).title.as_str()), (2, "Changed"), "one file in two places stays one");
 }
+
+impl Server {
+    /// Every album as the list has it: "name / artist (songs)".
+    async fn albums(&self) -> Vec<String> {
+        let r = self.ok("getAlbumList2", &[("type", "alphabeticalByName"), ("size", "500")]).await;
+        r["albumList2"]["album"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| format!("{} / {} ({})", a["name"].as_str().unwrap(), a["artist"].as_str().unwrap(), a["songCount"]))
+            .collect()
+    }
+
+    async fn artists(&self) -> Vec<String> {
+        let r = self.ok("getArtists", &[]).await;
+        let of = |i: &Value| i["artist"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        r["artists"]["index"].as_array().unwrap().iter().flat_map(of).collect()
+    }
+
+    /// setSongTags or undoSongTags, for what it does: which details its answer has differs with the song, so it isn't
+    /// held to the recorded answers.
+    async fn change(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let r: Value = self.http.get(self.url(USER, method, params)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["subsonic-response"]["status"], "ok", "{method}: {r}");
+        r["subsonic-response"].clone()
+    }
+
+    async fn scan(&self, full: bool) {
+        library::scan(&self.st.db, &self.st.libs, &self.st.scan, full).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_name_whose_capitals_are_fixed_shows_that_way_everywhere() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    for i in 1..=3 {
+        let track = format!("track={i}");
+        tone(&s.music.join(format!("pf/{i}.flac")), &["title=T", "artist=pink floyd", "album=dark side’s", &track]);
+    }
+    s.scan(false).await;
+    let id = s.id("pf/1.flac").await;
+    // one song of three: the lists go by what most of the songs say
+    s.change("setSongTags", &[("id", &id), ("artist", "Pink Floyd"), ("album", "Dark Side's")]).await;
+    assert!(s.albums().await.contains(&"dark side’s / pink floyd (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"pink floyd".to_string()));
+    // the album's details on all of them
+    let r = s.change("setSongTags", &[("id", &id), ("title", "Time"), ("albumArtist", "Pink Floyd"), ("album", "Dark Side's"), ("wholeAlbum", "true")]).await;
+    assert_eq!(r["songTags"]["tags"]["albumArtist"], "Pink Floyd", "{r}");
+    for full in [false, true] {
+        assert!(s.albums().await.contains(&"Dark Side's / Pink Floyd (3)".to_string()), "{:?}", s.albums().await);
+        s.scan(full).await;
+    }
+    for i in 2..=3 {
+        s.change("setSongTags", &[("id", &s.id(&format!("pf/{i}.flac")).await), ("artist", "Pink Floyd")]).await;
+    }
+    assert!(s.artists().await.contains(&"Pink Floyd".to_string()), "{:?}", s.artists().await);
+
+    // files put right by another program: a scan is enough
+    for i in 1..=3 {
+        let track = format!("track={i}");
+        tone(&s.music.join(format!("pf/{i}.flac")), &["title=Again", "artist=PINK FLOYD", "album=DARK SIDE'S", &track]);
+    }
+    s.scan(true).await;
+    assert!(s.albums().await.contains(&"DARK SIDE'S / PINK FLOYD (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"PINK FLOYD".to_string()), "{:?}", s.artists().await);
+
+    // names fixed before Conductor kept the album artist of each song: the next scan puts the lists right
+    for q in [
+        "UPDATE track SET album_artist = NULL",
+        "UPDATE album SET name = 'dark side’s', artist_name = 'pink floyd' WHERE artist_name = 'PINK FLOYD'",
+        "UPDATE artist SET name = 'pink floyd' WHERE name = 'PINK FLOYD'",
+    ] {
+        sqlx::query(q).execute(&s.st.db).await.unwrap();
+    }
+    s.scan(false).await;
+    assert!(s.albums().await.contains(&"DARK SIDE'S / PINK FLOYD (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"PINK FLOYD".to_string()), "{:?}", s.artists().await);
+}
+
+#[tokio::test]
+async fn an_artist_spelt_two_ways_shows_as_most_songs_have_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    // the odd spelling was there first
+    tone(&s.music.join("b/1.flac"), &["title=Uno", "artist=beta", "album=Solo", "track=1"]);
+    s.scan(false).await;
+    for i in 2..5 {
+        tone(&s.music.join(format!("b/{i}.flac")), &[&format!("title=N{i}"), "artist=Beta", "album=Band", &format!("track={i}")]);
+    }
+    s.scan(false).await;
+    assert!(s.artists().await.contains(&"Beta".to_string()), "{:?}", s.artists().await);
+    // and the fix Conductor offers for the odd one takes
+    let id = s.id("b/1.flac").await;
+    let r = s.change("setSongTags", &[("id", &id), ("artist", "Beta"), ("albumArtist", "Beta")]).await;
+    assert_eq!(r["songTags"]["tags"]["albumArtist"], "Beta", "{r}");
+    assert!(s.albums().await.contains(&"Solo / Beta (1)".to_string()), "{:?}", s.albums().await);
+}
+
+#[tokio::test]
+async fn a_renamed_albums_old_name_comes_back_and_can_be_another_albums() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for by_hand in [false, true] {
+        let s = Server::start().await;
+        let (one, two) = (s.id("Alpha/First/01 One.flac").await, s.id("Alpha/First/02 Two.flac").await);
+        let album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].as_str().unwrap().to_string();
+        s.ok("star", &[("albumId", &album)]).await;
+        let mine = async || -> Vec<String> { s.albums().await.into_iter().filter(|a| a.contains("First") || a.contains("Wrong")).collect() };
+        // twice, as the names' keys are taken by then
+        for _ in 0..2 {
+            s.change("setSongTags", &[("id", &one), ("album", "Wrong"), ("albumArtist", "Nobody"), ("wholeAlbum", "true")]).await;
+            assert_eq!(mine().await, ["Wrong / Nobody (2)"]);
+            if by_hand {
+                s.change("setSongTags", &[("id", &one), ("album", "First"), ("albumArtist", "Alpha"), ("wholeAlbum", "true")]).await;
+            } else {
+                s.change("undoSongTags", &[("id", &one)]).await;
+                assert_eq!(mine().await, ["First / Alpha (1)", "Wrong / Nobody (1)"], "half undone");
+                s.change("undoSongTags", &[("id", &two)]).await;
+            }
+            for full in [false, true] {
+                assert_eq!(mine().await, ["First / Alpha (2)"], "by hand: {by_hand}");
+                s.scan(full).await;
+            }
+            let song = s.ok("getSong", &[("id", &two)]).await["song"].clone();
+            assert_eq!((song["album"].as_str(), song["albumId"].as_str()), (Some("First"), Some(album.as_str())), "the album it was, with its heart");
+        }
+
+        // renamed for good, and then an album that really has the old name: two albums
+        s.change("setSongTags", &[("id", &one), ("album", "Right First"), ("wholeAlbum", "true")]).await;
+        tone(&s.music.join("new/9.flac"), &["title=Nine", "artist=Alpha", "album=First"]);
+        for full in [false, true] {
+            s.scan(full).await;
+            assert_eq!(mine().await, ["First / Alpha (1)", "Right First / Alpha (2)"]);
+        }
+        let song = s.ok("getSong", &[("id", &one)]).await["song"].clone();
+        assert_eq!(song["albumId"], json!(album));
+        assert!(s.ok("getAlbum", &[("id", &album)]).await["album"]["starred"].is_string());
+    }
+}
