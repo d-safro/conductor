@@ -140,9 +140,10 @@ The detailed list. The [README](../README.md) has the short version.
 - **A song's details, fixed by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year
   and genre (`getSongTags`, `setSongTags`), one song or the album's details on all its songs. The change is written
   into the file's own tags (MP3, FLAC, M4A, Ogg, Opus, WAV…), so every app and a later scan see it; where the file
-  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. The
-  song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too. `undoSongTags`
-  brings back what the file said before the first change.
+  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. A file is
+  only changed once a copy with the new tags is found to have the same sound; if it wouldn't, the change is kept on
+  the server too. The song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too.
+  `undoSongTags` brings back what the file said before the first change.
 - **Suggested fixes** (`getTagSuggestions`), the likeliest first, each with how sure it is: what was asked for when
   the song was downloaded, Deezer (by the file's ISRC, else by name and length), MusicBrainz, Conductor's own rules
   ("Artist - Title" in the title, a track number in it, "(Official Video)" / "[320kbps]" / a site's name, letters

@@ -523,7 +523,6 @@ pub mod youtube {
 
         pub(crate) fn write(&self, path: &Path) -> Result<()> {
             use lofty::{
-                config::WriteOptions,
                 prelude::*,
                 tag::{ItemKey, Tag},
             };
@@ -544,8 +543,7 @@ pub mod youtube {
             if let Some(y) = self.year {
                 tag.set_year(y);
             }
-            tag.save_to_path(path, WriteOptions::default())?;
-            Ok(())
+            crate::tags::write::save(tag, path)
         }
     }
 }

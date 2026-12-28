@@ -10,6 +10,7 @@
 pub mod clean;
 pub mod problems;
 pub mod suggest;
+pub(crate) mod write;
 
 use std::{collections::HashMap, path::Path};
 
@@ -253,7 +254,7 @@ fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
 
 /// Write these details into the file's tags (null takes a field out). Everything else in the tag stays.
 fn write_file(path: &Path, p: &Patch) -> Result<()> {
-    use lofty::{config::WriteOptions, file::TaggedFileExt as _, prelude::*};
+    use lofty::{file::TaggedFileExt as _, prelude::*};
     let mut tf = open(path)?;
     let tag = tf.primary_tag_mut().ok_or_else(|| anyhow!("this kind of file has no tags to write"))?;
     for (k, v) in p {
@@ -307,7 +308,7 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
             _ => {}
         }
     }
-    tag.save_to_path(path, WriteOptions::default()).with_context(|| format!("writing the tags of {}", path.display()))?;
+    write::save(tag, path).with_context(|| format!("writing the tags of {}", path.display()))?;
     Ok(())
 }
 

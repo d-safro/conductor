@@ -552,3 +552,117 @@ mod contract {
         }
     }
 }
+
+/// What a file sounds like: its decoded sound, and how much of it ffmpeg stumbled over.
+fn sound(p: &Path) -> String {
+    let o = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(p).args(["-map", "0:a", "-f", "md5", "-"]).output().unwrap();
+    format!("{} ({} errors)", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).lines().count())
+}
+
+/// Twenty seconds of a tone, written with these ffmpeg options.
+fn long_tone(path: &Path, extra: &[&str]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=20"]).args(extra);
+    assert!(c.arg(path).status().unwrap().success(), "ffmpeg failed for {}", path.display());
+}
+
+/// Take the box for tags (udta) out of an M4A whose header comes before its sound, as programs other than ffmpeg
+/// write them: the header gets shorter, so every place it points at moves with it.
+fn without_a_tag_box(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let find = |b: &[u8], n: &[u8]| b.windows(4).position(|w| w == n).unwrap() - 4;
+    let be = |b: &[u8], i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+    let (moov, udta, mdat, stco) = (find(&b, b"moov"), find(&b, b"udta"), find(&b, b"mdat"), find(&b, b"stco"));
+    assert!(moov < udta && udta < mdat);
+    let n = be(&b, udta);
+    for i in 0..be(&b, stco + 12) as usize {
+        let at = stco + 16 + 4 * i;
+        let v = be(&b, at) - n;
+        b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    let len = be(&b, moov) - n;
+    b[moov..moov + 4].copy_from_slice(&len.to_be_bytes());
+    b.drain(udta..udta + n as usize);
+    std::fs::write(p, &b).unwrap();
+}
+
+#[tokio::test]
+async fn changing_a_songs_details_never_harms_its_sound() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    // (file, how it's written, whether its details can go into it): M4As in every order their parts come in, two of
+    // which the tag library can't write without ruining them, and the other kinds of file
+    let frag = ["-c:a", "aac", "-frag_duration", "2000000", "-movflags"];
+    let kinds: Vec<(&str, Vec<&str>, bool)> = vec![
+        ("plain.m4a", vec!["-c:a", "aac"], true),
+        ("faststart.m4a", vec!["-c:a", "aac", "-movflags", "+faststart"], true),
+        ("fragments.m4a", [&frag[..], &["frag_keyframe+empty_moov+default_base_moof"]].concat(), true),
+        ("dash.m4a", [&frag[..], &["+dash"]].concat(), true),
+        ("absolute.m4a", [&frag[..], &["frag_keyframe+empty_moov"]].concat(), false),
+        ("bare.m4a", vec!["-c:a", "aac", "-movflags", "+faststart"], false),
+        ("a.mp3", vec!["-id3v2_version", "3", "-write_id3v1", "1"], true),
+        ("a.flac", vec![], true),
+        ("a.ogg", vec!["-c:a", "libvorbis"], true),
+        ("a.opus", vec!["-c:a", "libopus"], true),
+        ("a.wav", vec![], true),
+        ("a.aiff", vec![], true),
+        ("a.wv", vec![], true),
+        ("a.aac", vec![], true),
+    ];
+    for (name, how, _) in &kinds {
+        long_tone(&s.music.join("k").join(name), how);
+    }
+    without_a_tag_box(&s.music.join("k/bare.m4a"));
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    for (name, _, fits) in &kinds {
+        let rel = format!("k/{name}");
+        let (id, path) = (s.id(&rel).await, s.music.join(&rel));
+        let (heard, bytes) = (sound(&path), std::fs::read(&path).unwrap());
+        assert!(heard.starts_with("MD5=") && heard.ends_with("(0 errors)"), "{name}: {heard}");
+        let title = "A new and rather longer title than it had before";
+        let t = s.ok("setSongTags", &[("id", &id), ("title", title), ("artist", "Somebody")]).await["songTags"].clone();
+        assert_eq!(sound(&path), heard, "{name}: its sound is what it was");
+        assert_eq!(t["tags"]["title"], title, "{name}: either way the library shows the change");
+        assert_eq!(t["inFile"], json!(fits), "{name}: {t}");
+        if *fits {
+            assert_eq!(s.file(&rel).title, title, "{name}");
+        } else {
+            assert!(std::fs::read(&path).unwrap() == bytes, "{name}: the file is untouched");
+            assert!(t["note"].as_str().unwrap().contains("sound"), "{name}: {t}");
+        }
+        s.ok("undoSongTags", &[("id", &id)]).await;
+        assert_eq!(sound(&path), heard, "{name}: and after undoing it");
+    }
+    let left: Vec<_> = std::fs::read_dir(s.music.join("k")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
+    assert!(left.is_empty(), "nothing is left beside the songs: {left:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_changed_file_keeps_its_permissions_its_links_and_its_place() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let elsewhere = s.music.with_file_name("elsewhere.flac");
+    tone(&elsewhere, &["title=Linked", "artist=L"]);
+    std::os::unix::fs::symlink(&elsewhere, s.music.join("dl/linked.flac")).unwrap();
+    let one = s.music.join("Alpha/First/01 One.flac");
+    std::fs::set_permissions(&one, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let two = s.music.join("Alpha/First/02 Two.flac");
+    let twin = s.music.with_file_name("twin.flac");
+    std::fs::hard_link(&two, &twin).unwrap();
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    for rel in ["Alpha/First/01 One.flac", "Alpha/First/02 Two.flac", "dl/linked.flac"] {
+        let t = s.ok("setSongTags", &[("id", &s.id(rel).await), ("title", "Changed")]).await["songTags"].clone();
+        assert_eq!((t["inFile"].clone(), s.file(rel).title), (json!(true), "Changed".to_string()), "{rel}: {t}");
+    }
+    assert_eq!(std::fs::metadata(&one).unwrap().permissions().mode() & 0o777, 0o664);
+    assert!(std::fs::symlink_metadata(s.music.join("dl/linked.flac")).unwrap().is_symlink(), "a link stays a link");
+    assert_eq!(library::read_meta(&elsewhere).title, "Changed", "to the file it was");
+    assert_eq!((std::fs::metadata(&two).unwrap().nlink(), library::read_meta(&twin).title.as_str()), (2, "Changed"), "one file in two places stays one");
+}
