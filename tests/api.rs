@@ -1787,6 +1787,9 @@ async fn a_song_you_dont_have_plays_at_once() {
     assert_eq!(runs.len(), 2, "{runs:?}");
     assert!(runs[0].contains("--flat-playlist") && runs[0].ends_with("https://music.youtube.com/search?q=Talking+Heads+Psycho+Killer#songs"), "{runs:?}");
     assert!(runs[1].contains("-f bestaudio/best --no-part --fixup never --print before_dl:%()j") && runs[1].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    // the video it was is remembered: playing it again goes straight to it
+    let video: String = sqlx::query_scalar("SELECT video FROM youtube_match WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(video, "SONG0000001");
     // hearing it asks for nothing by itself: what's kept is what was asked for (a heart, a playlist, a trial)
     let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
     assert_eq!(asked, 0);
@@ -1815,6 +1818,56 @@ async fn a_song_you_dont_have_plays_at_once() {
     assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
     let mine = s.http.get(s.url("stream", &[("id", &local)])).send().await.unwrap();
     assert_eq!(mine.bytes().await.unwrap()[..], std::fs::read(&file).unwrap()[..]);
+}
+
+/// A song whose video was found before is played from that video at once, with no search; one that isn't to be had
+/// any more is forgotten, and the search finds the song again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_played_before_plays_without_a_search() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else { return };
+    std::fs::write(tools.join("go"), "").unwrap();
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let remembered = async |s: &Server| -> Option<String> {
+        sqlx::query_scalar("SELECT video FROM youtube_match WHERE key = 'dz-t-900'").fetch_optional(&s.st.db).await.unwrap()
+    };
+    let start = async || {
+        Server::start_with(|c| {
+            c.deezer_url = dz.clone();
+            c.youtube_music = true;
+            c.ytdlp = Some(tools.join("yt-dlp"));
+        })
+        .await
+    };
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+
+    // remembered: one run of yt-dlp, the one that plays it
+    let s = start().await;
+    sqlx::query("INSERT INTO youtube_match (key, video, at) VALUES ('dz-t-900', 'SONG0000001', 1)").execute(&s.st.db).await.unwrap();
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "the download to end").await;
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs[0].contains("--print before_dl:%()j") && runs[0].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
+
+    // remembered, but gone: forgotten, then found by the search as before
+    std::fs::remove_file(tools.join("ytdlp.log")).unwrap();
+    let s = start().await;
+    sqlx::query("INSERT INTO youtube_match (key, video, at) VALUES ('dz-t-900', 'GONE0000001', 1)").execute(&s.st.db).await.unwrap();
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert!(runs[0].ends_with("watch?v=GONE0000001") && runs[1].contains("--flat-playlist") && runs[2].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
 }
 
 /// Where a song can't be played at once, everything is as it was: silence for the app that waits, the preview for

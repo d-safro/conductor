@@ -382,6 +382,72 @@ pub mod youtube {
         Ok((likely.take(LOOKS).map(|(id, _)| id.clone()).collect(), found.len()))
     }
 
+    /// The video a look has already found to be this song (`youtube_match`), if any.
+    async fn remembered(st: &AppState, key: &str) -> Option<String> {
+        sqlx::query_scalar::<_, String>("SELECT video FROM youtube_match WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&st.db)
+            .await
+            .ok()
+            .flatten()
+            .filter(|v| is_id(v))
+    }
+
+    /// This video is the song: the next time, it's gone to straight away.
+    async fn remember(st: &AppState, key: &str, video: &str) {
+        let _ = sqlx::query(
+            "INSERT INTO youtube_match (key, video, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (key) DO UPDATE SET video = excluded.video, at = excluded.at",
+        )
+        .bind(key)
+        .bind(video)
+        .bind(crate::db::now())
+        .execute(&st.db)
+        .await;
+    }
+
+    /// The video remembered for this song isn't to be had any more (or isn't the song after all).
+    async fn unremember(st: &AppState, key: &str, video: &str) {
+        let _ = sqlx::query("DELETE FROM youtube_match WHERE key = ? AND video = ?").bind(key).bind(video).execute(&st.db).await;
+    }
+
+    /// The videos to look at for this song, one at a time: the one remembered for it first (no search for it), then,
+    /// only if that one doesn't do, the search's likely ones.
+    struct Candidates {
+        next: std::collections::VecDeque<String>,
+        remembered: Option<String>,
+        /// how many songs the search gave (None: not searched yet)
+        found: Option<usize>,
+    }
+
+    impl Candidates {
+        async fn new(st: &AppState, r: &Req) -> Self {
+            let remembered = remembered(st, &r.key).await;
+            Self { next: remembered.iter().cloned().collect(), remembered, found: None }
+        }
+
+        async fn next(&mut self, st: &AppState, r: &Req) -> Result<Option<String>> {
+            if self.next.is_empty() && self.found.is_none() {
+                let (likely, found) = likely(st, r).await?;
+                self.found = Some(found);
+                self.next = likely.into_iter().filter(|id| Some(id) != self.remembered.as_ref()).collect();
+            }
+            Ok(self.next.pop_front())
+        }
+
+        /// A look at this video said it isn't the song, or it isn't to be had: it's forgotten if it was remembered.
+        async fn didnt_do(&self, st: &AppState, r: &Req, id: &str) {
+            if self.remembered.as_deref() == Some(id) {
+                unremember(st, &r.key, id).await;
+            }
+        }
+
+        /// How many songs the search gave in all (as many as were looked at, when it wasn't needed).
+        fn found(&self) -> usize {
+            self.found.unwrap_or(1)
+        }
+    }
+
     /// A song arriving from YouTube Music, to be played while it does (instant.rs): `file` grows from its first
     /// byte to its last, exactly as it is there (nothing is done to it after), until `child` ends.
     pub(crate) struct Started {
@@ -399,9 +465,9 @@ pub mod youtube {
     /// the song is heard a few seconds sooner than with `fetch`'s separate look. None: nothing there is this song.
     pub(crate) async fn start(st: &AppState, r: &Req, work: &Path) -> Result<Option<Started>> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt};
-        let (likely, found) = likely(st, r).await?;
+        let mut looks = Candidates::new(st, r).await;
         let mut failed = None;
-        for id in likely {
+        while let Some(id) = looks.next(st, r).await? {
             let url = format!("{WATCH}?v={id}");
             let mut cmd = ytdlp(&st.cfg);
             let mut home = std::ffi::OsString::from("home:");
@@ -443,9 +509,14 @@ pub mod youtube {
                     for f in walkdir::WalkDir::new(work).min_depth(1).into_iter().flatten().filter(|e| e.file_type().is_file()) {
                         let _ = tokio::fs::remove_file(f.path()).await;
                     }
+                    // (one that never answered may be there next time: only a clear answer forgets it)
+                    if !matches!(other, Err(_)) {
+                        looks.didnt_do(st, r, &id).await;
+                    }
                     continue;
                 }
             };
+            remember(st, &r.key, &id).await;
             tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
             let ext: String = info["ext"].as_str().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).take(8).collect();
             if ext.is_empty() {
@@ -455,7 +526,7 @@ pub mod youtube {
             return Ok(Some(Started { id, info, file: work.join(format!("song.{ext}")), child, said }));
         }
         match failed {
-            Some(why) if found <= 1 => bail!("YouTube Music didn't give the song: {why}"),
+            Some(why) if looks.found() <= 1 => bail!("YouTube Music didn't give the song: {why}"),
             _ => Ok(None),
         }
     }
@@ -469,20 +540,23 @@ pub mod youtube {
 
     /// The song from YouTube Music into `work`: (video id, its album there). None: nothing there is this song.
     pub async fn fetch(st: &AppState, r: &Req, work: &Path) -> Result<Option<(String, Option<String>)>> {
-        let (likely, found) = likely(st, r).await?;
+        let mut looks = Candidates::new(st, r).await;
         let mut failed = None;
-        for id in &likely {
+        while let Some(id) = looks.next(st, r).await? {
             let url = format!("{WATCH}?v={id}");
             let mut cmd = ytdlp(&st.cfg);
             cmd.args(["--dump-json", "-f", "bestaudio/best", "--"]).arg(&url);
             let ran = run(cmd, "yt-dlp", 120).await?;
             let Some(info) = ran.out.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(|_| ran.ok) else {
                 failed = Some(ran.problem()); // not to be had (private, another country, a sign-in asked): the next one
+                looks.didnt_do(st, r, &id).await;
                 continue;
             };
             if !fits(r, &info) {
+                looks.didnt_do(st, r, &id).await;
                 continue;
             }
+            remember(st, &r.key, &id).await;
             // as it is there (Opus or AAC), only taken out of its container: never converted again
             let mut cmd = ytdlp(&st.cfg);
             // (the folder by -P and not in -o: there a % in its path would be read as part of the name's pattern)
@@ -499,10 +573,10 @@ pub mod youtube {
                 // (it would be filed under its file's name with no artist: better not at all)
                 bail!("the song from YouTube Music couldn't be tagged: {e:#}");
             }
-            return Ok(Some((id.clone(), album)));
+            return Ok(Some((id, album)));
         }
         match failed {
-            Some(why) if found <= 1 => bail!("YouTube Music didn't give the song: {why}"),
+            Some(why) if looks.found() <= 1 => bail!("YouTube Music didn't give the song: {why}"),
             _ => Ok(None),
         }
     }
