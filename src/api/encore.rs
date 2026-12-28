@@ -135,7 +135,9 @@ pub async fn device_command(c: &Ctx) -> Result<Reply, ApiError> {
     let out = {
         let mut g = c.st.live.lock();
         let Some(d) = g.devices.get_mut(&(c.user.id.clone(), target.to_string())) else { return Err(gone()) };
-        d.seq += 1;
+        // (the time, not just one more: an app that changes accounts counts across both, and this device may have been
+        // here longer than the last command it did for the other)
+        d.seq = live::first_seq().max(d.seq + 1);
         let mut cmd = Value::Object(cmd);
         cmd["seq"] = d.seq.into();
         cmd["sender"] = c.p.get("id").unwrap_or("").into();

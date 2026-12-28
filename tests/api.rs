@@ -732,6 +732,32 @@ async fn an_app_that_stayed_open_gets_commands_after_the_server_restarts() {
 }
 
 #[tokio::test]
+async fn an_app_that_changes_accounts_still_gets_its_commands() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    let id = "phone-bbbb2222";
+    let send = async |user: &str, pass: &str| {
+        let r = s.ok_as(user, pass, "deviceCommand", &[("id", "desktop-aaaa1111"), ("target", id), ("command", r#"{"type":"next"}"#)]).await;
+        r["deviceCommand"]["seq"].as_i64().unwrap()
+    };
+    // one phone, signed in as one person and later as another: the app counts what it did across both
+    s.ok("deviceHello", &[("id", id)]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    s.ok_as("sam", "sam pass", "deviceHello", &[("id", id)]).await;
+    let done = send("sam", "sam pass").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // and back: the first one's device is still known, and older than the last command done
+    s.ok("deviceHello", &[("id", id)]).await;
+    let sent = send(USER, PASS).await;
+    let r = s.ok("devicePoll", &[("id", id), ("ack", &done.to_string()), ("since", "0"), ("wait", "0")]).await;
+    assert_eq!(r["devicePoll"]["commands"][0]["seq"], sent, "a command for the account the app came back to was lost: {r}");
+}
+
+#[tokio::test]
 async fn encore_extensions() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
