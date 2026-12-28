@@ -114,6 +114,7 @@ impl Draft {
             }
         };
         let mut cfg = read(path)?;
+        cfg.remove(config::SETTINGS_FILE); // (settings kept in this file from now on: it no longer says they're elsewhere)
         let mut secrets = read(&config::secrets_path(path))?;
         // secrets an older config.toml held move to secrets.toml
         for k in SECRET_KEYS {
@@ -519,7 +520,8 @@ impl Wizard<'_> {
     // ── 2. server ──
     fn server(&mut self, explicit_config: bool) -> Result<()> {
         self.ui.say("\n2. Where Conductor keeps its data, and its address");
-        let cur = self.d.str("data_dir");
+        // (CONDUCTOR_DATA_DIR, as in the Docker image, is where the data goes whatever is set here)
+        let cur = config::var_os("DATA_DIR").filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().to_string()).or_else(|| self.d.str("data_dir"));
         let data = self.ask_or("data", "Data folder (the database; on the internal disk, not the music drive)", cur, &config::default_data_dir().to_string_lossy());
         self.d.set("data_dir", data.clone());
         if !explicit_config {
@@ -556,7 +558,7 @@ impl Wizard<'_> {
         if p != was && p.is_file() {
             // settings there from before: what isn't answered here stays as it is in them
             let there = Draft::load(&p)?;
-            for (k, v) in there.cfg.into_iter().filter(|(k, _)| k != config::SETTINGS_FILE) {
+            for (k, v) in there.cfg {
                 self.d.cfg.entry(k).or_insert(v);
             }
             for (k, v) in there.secrets {
@@ -568,9 +570,11 @@ impl Wizard<'_> {
         if p == place || real(&p) == real(&place) {
             return Ok(());
         }
-        // (settings of another Conductor in the default folder stay: this one was asked for with --data)
-        if place != was && place.is_file() && config::follow(place.clone()) == place {
-            self.ui.say(&format!("  Another Conductor's settings are in {}: start this one with --config {}", place.display(), p.display()));
+        // (another Conductor that's found by itself stays so, in the default folder or where word there says: this one
+        // was asked for with --data)
+        let found = config::follow(place.clone());
+        if found != was && real(&found).is_some_and(|f| real(&p) != Some(f)) {
+            self.ui.say(&format!("  Another Conductor's settings are in {}: start this one with --config {}", found.display(), p.display()));
         } else if let Err(e) = config::point_to(&place, &p) {
             self.ui.say(&format!("  ! {e:#}: start Conductor with --config {}", p.display()));
         }

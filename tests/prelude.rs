@@ -875,3 +875,40 @@ fn plain_conductor_uses_the_data_folder_chosen_in_setup() {
     assert!(ok && out.contains("start this one with --config"), "{out}");
     assert_eq!(read(&place), "listen = \"127.0.0.1:45952\"\n");
 }
+
+/// Which folder `conductor` finds by itself stays right: a second server set up with --data doesn't take the first one's
+/// place, the default folder can be chosen again, and with CONDUCTOR_DATA_DIR (the Docker image) it's that folder.
+#[test]
+fn setup_leaves_word_of_the_right_data_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let setup = |home: &str, args: &[&str], data_dir: Option<&Path>| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_conductor"));
+        let home = root.join(home);
+        std::fs::create_dir_all(&home).unwrap();
+        c.args(["setup", "server", "--yes"]).args(args).env("HOME", &home).env("XDG_DATA_HOME", &home).env("ProgramData", &home).current_dir(root);
+        match data_dir {
+            Some(d) => c.env("CONDUCTOR_DATA_DIR", d),
+            None => c.env_remove("CONDUCTOR_DATA_DIR"),
+        };
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).to_string()
+    };
+    let place = root.join("home/conductor/config.toml");
+    let (first, second) = (root.join("first"), root.join("second"));
+    setup("home", &["--data", first.to_str().unwrap()], None);
+    assert_eq!(conductor::config::follow(place.clone()), first.join("config.toml"));
+    let out = setup("home", &["--data", second.to_str().unwrap()], None);
+    assert!(out.contains("start this one with --config"), "{out}");
+    assert_eq!(conductor::config::follow(place.clone()), first.join("config.toml"), "still the first");
+    // the default folder after all
+    setup("home", &["--data", place.parent().unwrap().to_str().unwrap()], None);
+    assert_eq!(conductor::config::follow(place.clone()), place, "{}", read(&place));
+
+    // in the container the settings stay in its data folder: a home folder there goes with the container
+    let data = root.join("data");
+    setup("container", &[], Some(&data));
+    assert!(read(&data.join("config.toml")).contains("listen"), "{}", read(&data.join("config.toml")));
+    assert!(!root.join("container/conductor").exists());
+}
