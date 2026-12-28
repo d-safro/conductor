@@ -76,7 +76,7 @@ pub async fn load(st: &AppState) {
     let mut g = st.live.lock();
     for (token, owner_id, host_name, seen) in rows {
         if now_ms() - seen < LIFETIME_MS {
-            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, ..Default::default() });
+            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, seq: live::first_seq(), ..Default::default() });
         }
     }
 }
@@ -121,21 +121,35 @@ fn exists(st: &AppState, token: &str) -> bool {
 }
 
 /// Who's asking, for the rate limits. X-Forwarded-For counts only when the connection comes from a proxy on this
-/// computer (Tailscale Funnel, Caddy…), and then only its last address: the one that proxy added. The ones before it
-/// are whatever the guest sent, so a guest could otherwise be someone new on every request. Behind a proxy on
-/// another computer the header isn't believed: everyone has the proxy's address, and shares its limits.
-pub fn client_ip(h: &HeaderMap, peer: SocketAddr) -> String {
-    if !peer.ip().is_loopback() {
-        return peer.ip().to_string();
+/// computer (Tailscale Funnel, Caddy…) or one named in `trusted_proxies`, and then only its last address: the one that
+/// proxy added. The ones before it are whatever the guest sent, so a guest could otherwise be someone new on every
+/// request. Behind any other proxy (on another computer; in Docker, also one on this computer) the header isn't
+/// believed: everyone has the proxy's address, and shares its limits.
+pub fn client_ip(cfg: &crate::config::Config, h: &HeaderMap, peer: SocketAddr) -> String {
+    let own = peer.ip().to_canonical();
+    if !cfg.is_proxy(own) {
+        return own.to_string();
     }
+    forwarded_for(h).map(String::from).unwrap_or_else(|| own.to_string())
+}
+
+/// The last address in X-Forwarded-For, whoever wrote it.
+fn forwarded_for(h: &HeaderMap) -> Option<&str> {
     h.get_all("x-forwarded-for")
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .map(str::trim)
         .rfind(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| peer.ip().to_string())
+}
+
+/// Who is signing in, for the limit on wrong passwords (`auth::Throttle`): their address, and what tells their
+/// device from others at that address. That includes X-Forwarded-For even where it isn't believed: it gives nobody an
+/// address, it only keeps devices behind such a proxy apart once each has signed in.
+pub fn asker(cfg: &crate::config::Config, h: &HeaderMap, peer: SocketAddr) -> crate::auth::Asker {
+    let agent = h.get(header::USER_AGENT).map(|v| v.as_bytes()).unwrap_or_default();
+    let device = format!("{}\n{}\n{}", peer.ip().to_canonical(), forwarded_for(h).unwrap_or(""), String::from_utf8_lossy(agent));
+    crate::auth::Asker::new(client_ip(cfg, h, peer), &device)
 }
 
 /// Something happened in the Jam of `owner` (a guest's command, a new guest): the host's jamPoll and event stream.
@@ -210,7 +224,7 @@ async fn state(
         return err(StatusCode::GONE, "This Jam has ended");
     }
     // the page asks every 2.5 s; generous, for a party of guests behind one address
-    if limited(&st, &token, &format!("{} state", client_ip(&h, peer)), 600) {
+    if limited(&st, &token, &format!("{} state", client_ip(&st.cfg, &h, peer)), 600) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let now = now_ms();
@@ -233,7 +247,7 @@ async fn time(State(st): State<Shared>, Path(token): Path<String>, ConnectInfo(p
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &format!("{} time", client_ip(&h, peer)), 600) {
+    if limited(&st, &token, &format!("{} time", client_ip(&st.cfg, &h, peer)), 600) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "now": now_ms() }))).into_response()
@@ -280,7 +294,7 @@ async fn events(
         return err(StatusCode::GONE, "This Jam has ended");
     }
     // (a stream that drops comes back after a few seconds: this is how often one address may open one)
-    if limited(&st, &token, &format!("{} events", client_ip(&h, peer)), 60) {
+    if limited(&st, &token, &format!("{} events", client_ip(&st.cfg, &h, peer)), 60) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let counter = {
@@ -379,7 +393,7 @@ async fn stream(
     }
     // a player asks for a song in a few pieces (seeking, loading the next one ahead), and in Docker every guest has
     // one address (the proxy's, see client_ip): generous, but not a firehose
-    if limited(&st, &token, &format!("{} stream", client_ip(req.headers(), peer)), 600) {
+    if limited(&st, &token, &format!("{} stream", client_ip(&st.cfg, req.headers(), peer)), 600) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let row: Option<(i64, String, String)> =
@@ -429,7 +443,7 @@ async fn here(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &format!("{} here", client_ip(&h, peer)), 600) {
+    if limited(&st, &token, &format!("{} here", client_ip(&st.cfg, &h, peer)), 600) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 2048 {
@@ -499,7 +513,7 @@ async fn search(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&h, peer), 40) {
+    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
@@ -575,7 +589,7 @@ async fn action(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&h, peer), 60) {
+    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 60) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 8192 {
@@ -663,14 +677,19 @@ mod tests {
     fn who_is_asking() {
         let local: std::net::SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let far: std::net::SocketAddr = "198.51.100.7:5000".parse().unwrap();
+        let cfg = crate::config::Config { trusted_proxies: vec!["172.30.0.1".into()], ..Default::default() };
         let mut h = HeaderMap::new();
-        assert_eq!(client_ip(&h, far), "198.51.100.7");
-        assert_eq!(client_ip(&h, local), "127.0.0.1");
+        assert_eq!(client_ip(&cfg, &h, far), "198.51.100.7");
+        assert_eq!(client_ip(&cfg, &h, local), "127.0.0.1");
         // the guest's own header, then what the proxy here added
         h.insert("x-forwarded-for", "1.2.3.4, 203.0.113.5".parse().unwrap());
-        assert_eq!(client_ip(&h, local), "203.0.113.5", "the proxy's address, not the one the guest made up");
-        assert_eq!(client_ip(&h, far), "198.51.100.7", "not through a proxy here: the header is the guest's own");
+        assert_eq!(client_ip(&cfg, &h, local), "203.0.113.5", "the proxy's address, not the one the guest made up");
+        assert_eq!(client_ip(&cfg, &h, far), "198.51.100.7", "not through a proxy here: the header is the guest's own");
+        // Docker's gateway, named in the settings
+        let gateway: std::net::SocketAddr = "[::ffff:172.30.0.1]:5000".parse().unwrap();
+        assert_eq!(client_ip(&cfg, &h, gateway), "203.0.113.5");
+        assert_eq!(client_ip(&Default::default(), &h, gateway), "172.30.0.1", "not named: not believed");
         h.append("x-forwarded-for", "203.0.113.6".parse().unwrap());
-        assert_eq!(client_ip(&h, local), "203.0.113.6");
+        assert_eq!(client_ip(&cfg, &h, local), "203.0.113.6");
     }
 }

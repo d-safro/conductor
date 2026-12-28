@@ -75,7 +75,8 @@ pub async fn device_hello(c: &Ctx) -> Result<Reply, ApiError> {
             state: Map::new(),
             seen_ms: 0,
             cmds: vec![],
-            seq: 0,
+            seq: live::first_seq(),
+            given: (0, 0),
         });
         d.name = Some(clean(c.p.get("name"), 60)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Encore".into());
         let kind = c.p.get("kind").unwrap_or("phone");
@@ -134,7 +135,9 @@ pub async fn device_command(c: &Ctx) -> Result<Reply, ApiError> {
     let out = {
         let mut g = c.st.live.lock();
         let Some(d) = g.devices.get_mut(&(c.user.id.clone(), target.to_string())) else { return Err(gone()) };
-        d.seq += 1;
+        // (the time, not just one more: an app that changes accounts counts across both, and this device may have been
+        // here longer than the last command it did for the other)
+        d.seq = live::first_seq().max(d.seq + 1);
         let mut cmd = Value::Object(cmd);
         cmd["seq"] = d.seq.into();
         cmd["sender"] = c.p.get("id").unwrap_or("").into();
@@ -172,7 +175,7 @@ pub async fn device_poll(c: &Ctx) -> Result<Reply, ApiError> {
                 let key = (owner.clone(), id.clone());
                 let Some(d) = g.devices.get_mut(&key) else { return Some(None) };
                 d.seen_ms = now_ms();
-                let new: Vec<Value> = d.cmds.iter().filter(|x| x["seq"].as_i64().unwrap_or(0) > ack).cloned().collect();
+                let new = d.commands_after(ack, d.seen_ms);
                 let changed = g.devices.iter().any(|((o, did), x)| *o == owner && *did != id && x.state_at() > since);
                 if new.is_empty() && !changed && !last {
                     return None;
@@ -327,7 +330,7 @@ pub async fn pair_approve(c: &Ctx) -> Result<Reply, ApiError> {
     }
     // Wrong codes are counted per account, and a right one doesn't clear the count (anyone can ask for a code and
     // approve it), so codes can't be guessed in bulk.
-    if c.st.login_fails.blocked("pair", "", &c.user.id, PAIR_TRIES) {
+    if c.st.login_fails.blocked("pair", &Default::default(), &c.user.id, PAIR_TRIES) {
         return Err(ApiError::new(10, "Too many wrong codes. Try again in a few minutes."));
     }
     let name = {
@@ -335,7 +338,7 @@ pub async fn pair_approve(c: &Ctx) -> Result<Reply, ApiError> {
         expire_pairs(&mut g);
         let Some(p) = g.pairs.values_mut().find(|p| p.code == code && p.login.is_none()) else {
             drop(g);
-            c.st.login_fails.failed("pair", "", &c.user.id);
+            c.st.login_fails.failed("pair", &Default::default(), &c.user.id, true);
             return Err(ApiError::new(70, "That code isn't right, or it has run out. Check the code on the computer."));
         };
         let mut l = Map::new();
@@ -702,6 +705,7 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
             token: token.clone(),
             owner_id: c.user.id.clone(),
             host_name: host.clone(),
+            seq: live::first_seq(),
             ..Default::default()
         });
         j.seen_ms = now_ms();
@@ -788,7 +792,7 @@ pub async fn jam_poll(c: &Ctx) -> Result<Reply, ApiError> {
                 let Some(j) = g.jams.get_mut(&token).filter(|j| j.owner_id == owner) else { return Some(None) };
                 let now = now_ms();
                 j.seen_ms = now;
-                let new: Vec<Value> = j.cmds.iter().filter(|x| x["seq"].as_i64().unwrap_or(0) > ack).cloned().collect();
+                let new = j.commands_after(ack);
                 let people_news = people.is_some_and(|p| p != j.people_rev as i64);
                 if new.is_empty() && !people_news && !last {
                     return None;

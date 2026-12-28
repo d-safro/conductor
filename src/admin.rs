@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
@@ -38,9 +38,9 @@ async fn page() -> Response {
 }
 
 /// Whether this request came over HTTPS: its own, or (from a proxy on this computer, as Prelude's Caddy, a Cloudflare
-/// Tunnel or Tailscale serve are) what the proxy says it was.
-fn https(h: &HeaderMap, peer: std::net::SocketAddr) -> bool {
-    peer.ip().is_loopback()
+/// Tunnel or Tailscale serve are, or one in `trusted_proxies`) what the proxy says it was.
+fn https(cfg: &crate::config::Config, h: &HeaderMap, peer: std::net::SocketAddr) -> bool {
+    cfg.is_proxy(peer.ip())
         && (h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|p| p.eq_ignore_ascii_case("https"))
             || h.get("forwarded").and_then(|v| v.to_str().ok()).is_some_and(|f| f.to_ascii_lowercase().contains("proto=https")))
 }
@@ -49,7 +49,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/admin", get(page))
         .route("/admin/", get(page))
-        .route("/admin/api/login", post(login))
+        .route("/admin/api/login", post(login).layer(DefaultBodyLimit::max(auth::LOGIN_BODY)))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/settings", get(settings).post(set_setting))
         .route("/admin/api/status", get(status))
@@ -85,6 +85,8 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/personal/share", post(personal_share))
         .route("/admin/api/personal/delete", post(personal_delete))
         .route("/admin/api/users/{name}/apikey", post(new_api_key))
+        .route("/admin/api/users/{name}/apikeys", get(api_keys))
+        .route("/admin/api/users/{name}/apikeys/{id}", delete(delete_api_key))
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {
@@ -104,9 +106,9 @@ async fn admin(st: &Shared, h: &HeaderMap, write: bool) -> Result<User, Response
         return Err(err(StatusCode::FORBIDDEN, "missing X-Conductor header"));
     }
     let tok = cookie_of(h).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))?;
-    let uid = {
+    let (uid, enc) = {
         let t = st.native_tokens.lock().await;
-        t.get(&format!("admin:{tok}")).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())
+        t.get(&format!("admin:{tok}")).filter(|s| s.expires > now()).map(|s| (s.user_id.clone(), s.password_enc.clone()))
     }
     .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))?;
     let u: Option<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
@@ -116,6 +118,7 @@ async fn admin(st: &Shared, h: &HeaderMap, write: bool) -> Result<User, Response
         .ok()
         .flatten();
     match u {
+        Some(u) if u.password_enc != enc => Err(err(StatusCode::UNAUTHORIZED, "sign in")), // changed since
         Some(u) if u.is_admin => Ok(u),
         _ => Err(err(StatusCode::FORBIDDEN, "admins only")),
     }
@@ -145,22 +148,23 @@ async fn login(
     if h.get("x-conductor").and_then(|v| v.to_str().ok()) != Some("1") {
         return err(StatusCode::FORBIDDEN, "missing X-Conductor header");
     }
-    let ip = crate::jam::client_ip(&h, peer);
-    if st.login_fails.blocked("admin", &ip, &b.username, auth::ADMIN_TRIES) {
+    let from = crate::jam::asker(&st.cfg, &h, peer);
+    if st.login_fails.blocked("admin", &from, &b.username, auth::ADMIN_TRIES) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(u)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("admin", &ip, &b.username);
+        st.login_fails.wrong(&st.db, &st.secrets, "admin", &from, &b.username, |p| auth::constant_eq(p, &b.password)).await;
         return err(StatusCode::UNAUTHORIZED, "Wrong username or password");
     };
-    st.login_fails.clear("admin", &ip, &b.username);
+    st.login_fails.passed("admin", &from, &u);
     if !u.is_admin {
         return err(StatusCode::FORBIDDEN, "This page is for admins");
     }
     let tok = format!("{}{}", db::random_id(), db::random_id());
-    st.native_tokens.lock().await.insert(format!("admin:{tok}"), (u.id, now() + HOURS * 3600));
+    let session = auth::Session { user_id: u.id, expires: now() + HOURS * 3600, password_enc: u.password_enc };
+    st.native_tokens.lock().await.insert(format!("admin:{tok}"), session);
     // Secure when it came over HTTPS (a domain through Prelude's proxy): the browser then never sends it in the clear
-    let secure = if https(&h, peer) { "; Secure" } else { "" };
+    let secure = if https(&st.cfg, &h, peer) { "; Secure" } else { "" };
     let c = format!("{COOKIE}={tok}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={}{secure}", HOURS * 3600);
     let mut r = Json(json!({ "ok": true, "name": u.name })).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).unwrap());
@@ -849,13 +853,44 @@ struct Password {
 }
 
 async fn set_password(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<Password>) -> Response {
-    need_admin!(st, h, true);
+    let me = need_admin!(st, h, true);
     if b.password.len() < 6 {
         return err(StatusCode::BAD_REQUEST, "At least 6 characters");
     }
     match auth::set_password(&st.db, &st.secrets, &name, &b.password).await {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(true) => {
+            // your own: this page stays signed in, your other sign-ins end
+            if let (Ok(Some(u)), Some(tok)) = (auth::user_by_name(&st.db, &name).await, cookie_of(&h))
+                && u.id == me.id
+                && let Some(s) = st.native_tokens.lock().await.get_mut(&format!("admin:{tok}"))
+            {
+                s.password_enc = u.password_enc;
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
         _ => err(StatusCode::NOT_FOUND, "No such user"),
+    }
+}
+
+async fn api_keys(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    need_admin!(st, h, false);
+    let Ok(Some(u)) = auth::user_by_name(&st.db, &name).await else { return err(StatusCode::NOT_FOUND, "No such user") };
+    match auth::api_keys(&st.db, &u.id).await {
+        Ok(k) => Json(k.iter().map(auth::ApiKey::json).collect::<Vec<_>>()).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "database"),
+    }
+}
+
+async fn delete_api_key(State(st): State<Shared>, h: HeaderMap, Path((name, id)): Path<(String, String)>) -> Response {
+    let me = need_admin!(st, h, true);
+    let Ok(Some(u)) = auth::user_by_name(&st.db, &name).await else { return err(StatusCode::NOT_FOUND, "No such user") };
+    match auth::delete_api_key(&st.db, &u.id, &id).await {
+        Ok(true) => {
+            tracing::info!(user = %u.name, by = %me.name, "API key removed");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, "No such API key"),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "database"),
     }
 }
 

@@ -22,7 +22,9 @@ EXTENSIONS = {
                         ("deviceState", "What it's playing, and where."),
                         ("deviceList", "Your devices, the others' state."),
                         ("deviceCommand", "Send a command (play, pause, next, seek, volume…) to a device."),
-                        ("devicePoll", "Wait for commands for this device (answers at once when one comes)."),
+                        ("devicePoll", "Wait for commands for this device (answers at once when one comes). `ack`: the "
+                         "`seq` of the last one done; those up to it are dropped, so ask again with it soon after. "
+                         "Numbers only go up (they start from the clock), also when the server restarts."),
                         ("deviceBye", "The device goes away.")], ""),
     "encore.sync": ("Settings and small lists kept the same on all your devices: newest change wins, sets merge.",
                     [("syncGet", "What's stored, with when each part changed."), ("syncSet", "Store a part.")], ""),
@@ -369,7 +371,7 @@ EXTENSIONS = {
                     "- Errors: anyone but an admin code 50; an unknown `id` 70; a value that can't be (an empty "
                     "title, a year that isn't one, an unknown `kind`) 10; nothing to undo, or a file that's gone, "
                     "code 0 with why.\n"),
-    "encore.account": ("People's own pictures and names (Conductor 1.15). Each account may choose a picture and a "
+    "encore.account": ("People's own pictures and names (Conductor 1.15), and their API keys (version 2). Each account may choose a picture and a "
                        "name to show; without them apps show the username and the picture Conductor draws from it. "
                        "Anyone signed in sees anyone's picture and hears when one changes; nobody who isn't signed "
                        "in does. The username itself never changes (logins, API keys and shares use it).",
@@ -390,7 +392,12 @@ EXTENSIONS = {
                          "picture. The `user` as getUser gives it."),
                         ("setProfile", "`displayName` (0 to 64 characters once trimmed, no control characters; \"\" "
                          "takes it away), `username` (an admin, for someone else; default: you). The `user` as getUser "
-                         "gives it. Named for the whole profile: later fields join it.")],
+                         "gives it. Named for the whole profile: later fields join it."),
+                        ("getApiKeys", "From version 2. The API keys your apps sign in with, oldest first: `id`, "
+                         "`label`, `created`, `lastUsed` (absent: never). Never the key itself, which is shown only "
+                         "when it's made. `username` (an admin, for someone else; default: you)."),
+                        ("deleteApiKey", "From version 2. `id` (from getApiKeys): that key stops working at once. "
+                         "`username` (an admin, for someone else; default: you). An unknown `id`: code 70.")],
                        "- An admin may take away someone's picture and change their name, but never choose a picture "
                        "for them.\n"
                        "- Every app signed in hears `profile` (`username`) on the event stream (encore.events) after "

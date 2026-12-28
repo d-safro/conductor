@@ -58,8 +58,8 @@ pub struct AppState {
     pub scan: Arc<ScanStatus>,
     /// user id → what each player reported last (scrobble submission=false, reportPlayback)
     pub now_playing: Mutex<HashMap<(String, String), NowPlaying>>,
-    /// sign-in tokens for the Navidrome stand-in: token → (user id, expires)
-    pub native_tokens: Mutex<HashMap<String, (String, i64)>>,
+    /// sign-in tokens for the Navidrome stand-in, and Podium's (`admin:…`)
+    pub native_tokens: Mutex<HashMap<String, auth::Session>>,
     /// devices, sign-in codes, Jams
     pub live: crate::live::Live,
     /// wakes the podcast worker (something to download, a new show)
@@ -197,7 +197,7 @@ pub fn router(state: Shared) -> Router {
 /// A request's address as it may be logged: passwords, tokens and keys in the query (`p`, `t`, `s`, `apiKey`,
 /// the /setup `token`) are left out.
 pub fn loggable_uri(uri: &axum::http::Uri) -> String {
-    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password"];
+    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password", "currentpassword"];
     let Some(q) = uri.query() else { return uri.path().to_string() };
     let kept: Vec<String> = form_urlencoded::parse(q.as_bytes())
         .map(|(k, v)| if SECRET.contains(&k.to_ascii_lowercase().as_str()) { format!("{k}=…") } else { format!("{k}={v}") })
@@ -330,7 +330,7 @@ const MAX_FORM: usize = 8 << 20;
 async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Request) -> Response {
     let method = method.strip_suffix(".view").unwrap_or(&method).to_string();
     let headers = req.headers().clone();
-    let ip = request_ip(&req);
+    let from = request_from(&st, &req);
     let mut pairs: Vec<(String, String)> =
         req.uri().query().map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
     let is_form = headers
@@ -375,14 +375,14 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
     };
     if method == "pairStart" || method == "pairPoll" {
         let r = if method == "pairStart" {
-            encore::pair_start(&st, p.get("name"), &ip).await
+            encore::pair_start(&st, p.get("name"), &from.ip).await
         } else {
             encore::pair_poll(&st, p.get("token").unwrap_or(""), p.int("wait").unwrap_or(20).clamp(0, 25) as u64).await
         };
         return render(fmt, r.map(|v| Reply::Ok(json!({ "pair": v }))));
     }
     let creds = Credentials { u: p.get("u"), p: p.get("p"), t: p.get("t"), s: p.get("s"), api_key: p.get("apiKey") };
-    let user = match app_login(&st, &ip, creds).await {
+    let user = match app_login(&st, &from, creds).await {
         Ok(u) => u,
         Err(None) => return render(fmt, Err(ApiError::new(40, "Too many wrong passwords. Try again in a few minutes."))),
         Err(Some(e)) => {
@@ -415,40 +415,44 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
 
 /// An app's login, with the limit on wrong passwords (`auth::Throttle`). Err(None): too many wrong ones lately.
 ///
-/// Passwords are counted per user per address. API keys are counted per key per address (by a hash of it): a
-/// right key never fails, so it always gets in, and one app with a revoked key can't lock out the other apps
-/// behind the same address.
+/// Passwords are counted per user per address, and apart for each device that has signed in before. API keys are
+/// counted per key per address (by a hash of it): a right key never fails, so it always gets in, and one app with a
+/// revoked key can't lock out the other apps behind the same address.
 ///
-/// The address is the connection's. X-Forwarded-For is believed only when the connection comes from this
-/// computer (a proxy on it), since anyone can send that header. So behind a proxy on another computer every app
-/// has the proxy's address and shares its limit.
-pub(crate) async fn app_login(st: &AppState, ip: &str, creds: Credentials<'_>) -> Result<User, Option<LoginError>> {
+/// The address is the connection's. X-Forwarded-For is believed only when the connection comes from this computer
+/// (a proxy on it) or from one of `trusted_proxies`, since anyone can send that header. So behind any other proxy
+/// every app has the proxy's address and shares its limit.
+pub(crate) async fn app_login(st: &AppState, from: &auth::Asker, creds: Credentials<'_>) -> Result<User, Option<LoginError>> {
     let who = match creds.api_key {
         Some(k) => format!("\napikey {}", &auth::sha256(k)[..16]),
         None => creds.u.unwrap_or("").to_string(),
     };
-    if st.login_fails.blocked("app", ip, &who, auth::APP_TRIES) {
+    if st.login_fails.blocked("app", from, &who, auth::APP_TRIES) {
         return Err(None);
     }
     match auth::login(&st.db, &st.secrets, creds).await {
         Ok(u) => {
-            st.login_fails.clear("app", ip, &who);
+            if creds.api_key.is_none() {
+                st.login_fails.passed("app", from, &u);
+            }
             Ok(u)
         }
         Err(e) => {
-            if matches!(e, LoginError::Wrong | LoginError::InvalidKey) {
-                st.login_fails.failed("app", ip, &who);
+            match e {
+                LoginError::Wrong => st.login_fails.wrong(&st.db, &st.secrets, "app", from, &who, |p| creds.fits(p) == Some(true)).await,
+                LoginError::InvalidKey => st.login_fails.failed("app", from, &who, false),
+                _ => {}
             }
             Err(Some(e))
         }
     }
 }
 
-/// The address a request came from (`jam::client_ip`), "" when unknown.
-pub(crate) fn request_ip(req: &Request) -> String {
+/// Who a request came from (`jam::asker`), nobody in particular when unknown.
+pub(crate) fn request_from(st: &AppState, req: &Request) -> auth::Asker {
     req.extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| crate::jam::client_ip(req.headers(), ci.0))
+        .map(|ci| crate::jam::asker(&st.cfg, req.headers(), ci.0))
         .unwrap_or_default()
 }
 
@@ -497,7 +501,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.search", "versions": [1] },
             { "name": "encore.library", "versions": [1] },
             { "name": "encore.tags", "versions": [1] },
-            { "name": "encore.account", "versions": [1] },
+            { "name": "encore.account", "versions": [1, 2] },
         ] })),
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
@@ -573,6 +577,8 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "updateUser" => users::update_user(c).await,
         "deleteUser" => users::delete_user(c).await,
         "changePassword" => users::change_password(c).await,
+        "getApiKeys" => users::get_api_keys(c).await,
+        "deleteApiKey" => users::delete_api_key(c).await,
         "getAvatar" => users::get_avatar(c).await,
         "setAvatar" => users::set_avatar(c).await,
         "deleteAvatar" => users::delete_avatar(c).await,
@@ -772,6 +778,7 @@ mod tests {
         let u: axum::http::Uri = "/rest/stream.view?u=me&p=enc%3A736563726574&t=abc&s=salt&apiKey=k1&id=42&c=app".parse().unwrap();
         let l = loggable_uri(&u);
         assert_eq!(l, "/rest/stream.view?u=me&p=…&t=…&s=…&apiKey=…&id=42&c=app");
+        assert_eq!(loggable_uri(&"/rest/changePassword?password=a&currentPassword=b".parse().unwrap()), "/rest/changePassword?password=…&currentPassword=…");
         assert_eq!(loggable_uri(&"/setup?token=abc".parse().unwrap()), "/setup?token=…");
         assert_eq!(loggable_uri(&"/health".parse().unwrap()), "/health");
     }

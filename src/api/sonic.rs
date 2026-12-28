@@ -57,9 +57,9 @@ pub async fn passthrough(State(st): State<Shared>, Path(endpoint): Path<String>,
     let Some(base) = st.cfg.audiomuse_url.clone() else {
         return json_err(StatusCode::NOT_FOUND, "AudioMuse-AI isn't set up on this server");
     };
-    let ip = super::request_ip(&req);
+    let from = super::request_from(&st, &req);
     let creds = Credentials { u: get("u"), p: get("p"), t: get("t"), s: get("s"), api_key: get("apiKey") };
-    match super::app_login(&st, &ip, creds).await {
+    match super::app_login(&st, &from, creds).await {
         Ok(_) => {}
         Err(None) => return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes."),
         Err(Some(_)) => return json_err(StatusCode::UNAUTHORIZED, "wrong login"),

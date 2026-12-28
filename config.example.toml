@@ -7,6 +7,9 @@
 # data_dir = "/var/lib/conductor"
 
 listen = "127.0.0.1:4533"
+# Reverse proxies believed about who they ask for (X-Forwarded-For), besides one on this computer. In Docker, the
+# bridge's gateway, where a proxy on the same computer arrives from (publish the port on 127.0.0.1 only then).
+# trusted_proxies = ["172.30.0.1"]
 # Never write to the music folders (no downloads, trial moves or covers): for a trial run beside another server.
 read_only = false
 scan_interval_min = 15

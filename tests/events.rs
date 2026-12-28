@@ -614,7 +614,7 @@ async fn a_changed_password_or_stopping_server_ends_the_stream() {
     s.st.live.set_keepalive(Duration::from_millis(200));
     let mut mine = s.open(USER, &[]).await;
     let mut theirs = s.open(OTHER, &[]).await;
-    s.ok_as(OTHER, "changePassword", &[("username", OTHER), ("password", "a new one")]).await;
+    s.ok_as(OTHER, "changePassword", &[("username", OTHER), ("password", "a new one"), ("currentPassword", OTHER_PASS)]).await;
     assert!(theirs.ends(5).await, "the stream outlived the password it was opened with");
     assert!(!mine.ends(1).await, "another account's stream ended");
     let key = auth::create_api_key(&s.st.db, USER, "k").await.unwrap();

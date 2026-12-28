@@ -15,6 +15,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 |---|---|---|
 | `data_dir` | see below | Where the database, the password key and caches live. Keep it on the internal disk, not the music drive. |
 | `listen` | "0.0.0.0:4533" | Address for the apps (Subsonic API). |
+| `trusted_proxies` | [] | Reverse proxies that are believed about who they ask for (`X-Forwarded-For`), besides one on this computer: addresses or networks, e.g. ["172.30.0.1"]. Needed when Conductor runs in Docker, where a proxy on the same computer arrives as Docker's gateway: without it every app and guest has that one address, and they share its limits (wrong passwords, a Jam's searches). Name only the proxy's own address, and let nothing but the proxy reach Conductor from it (publish the port as `127.0.0.1:4533:4533`): whoever does can say they're anyone. |
 | `libraries` | [] | Music folders. Each one is a library. Environment: `CONDUCTOR_MUSIC`. |
 | `read_only` | false | Never write to the music folders: no downloads filed, no trial songs moved or deleted, no covers saved. For running beside another server (a trial run) on the same music. |
 | `scan_interval_min` | 15 | Minutes between full scans (0: only at start and on request). |
