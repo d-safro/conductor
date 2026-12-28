@@ -5,12 +5,12 @@
 The published image, `ghcr.io/d-safro/conductor` (tags: the version, its `x.y`, and `latest`):
 
 ```bash
-docker run -d --name conductor -p 127.0.0.1:4533:4533 \
+docker run -d --name conductor -p 127.0.0.1:4533:4533 -e TZ=Europe/London \
   -e CONDUCTOR_ADMIN_USER=me -e CONDUCTOR_ADMIN_PASSWORD='…' \
   -v /srv/conductor:/data -v /path/to/music:/music ghcr.io/d-safro/conductor
 ```
 
-Without the two admin settings, the first admin is made at `/setup` (from the server itself, or with the one-time
+`TZ` is your own time zone: local time is UTC without it. Without the two admin settings, the first admin is made at `/setup` (from the server itself, or with the one-time
 link `docker exec conductor conductor setup link` shows). To build the image from the source instead:
 `docker build -f deploy/Dockerfile -t conductor:dev .`
 

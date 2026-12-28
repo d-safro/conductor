@@ -468,7 +468,7 @@ async function loadUsers() {
   const rows = await api('users');
   $('userList').innerHTML = '<tr><th>Name</th><th>Role</th><th>Library</th><th></th></tr>' + rows.map((u) =>
     `<tr><td><span class="who"><img class="face" alt="" width="32" height="32" src="/admin/api/users/${encodeURIComponent(u.name)}/avatar?v=${esc(u.avatar || '')}"><span>${u.displayName ? `${esc(u.displayName)}<br><span class="muted">${esc(u.name)}</span>` : esc(u.name)}</span></span></td><td>${u.admin ? 'admin' : 'user'}</td><td>${u.ownLibrary ? 'their own' : 'shared'}<br><span class="muted">${u.songs} songs</span></td>
-     <td><button class="act" data-pw="${esc(u.name)}">Set password</button> <button class="act" data-key="${esc(u.name)}">New API key</button>
+     <td><button class="act" data-pw="${esc(u.name)}">Set password</button> <button class="act" data-key="${esc(u.name)}">New API key</button> <button class="act" data-keys="${esc(u.name)}">API keys</button>
      ${u.avatar ? `<button class="act" data-unpic="${esc(u.name)}">Remove picture</button>` : ''}
      ${u.ownLibrary ? `<button class="act" data-lib="${esc(u.name)}" data-own="0">Give the shared library</button>`
        : `<button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="shared">Own library, keeping everything</button> <button class="act" data-lib="${esc(u.name)}" data-own="1" data-start="mine">Own library, only their hearts and playlists</button>`}</td></tr>`).join('');
@@ -654,9 +654,23 @@ $('loginForm').addEventListener('submit', async (e) => {
 });
 $('logout').addEventListener('click', async () => { await api('logout', { method: 'POST' }).catch(() => {}); show(false); });
 $('scan').addEventListener('click', async () => { await api('scan', { method: 'POST' }); $('scanNote').textContent = 'Scanning…'; setTimeout(loadStatus, 3000); });
+async function showKeys(name) {
+  const keys = await api(`users/${encodeURIComponent(name)}/apikeys`);
+  const day = (t) => new Date(t).toLocaleDateString();
+  $('keyOut').innerHTML = keys.length
+    ? `<p>API keys of ${esc(name)}</p><table><tr><th>Key</th><th>Made</th><th>Last used</th><th></th></tr>` + keys.map((k) =>
+      `<tr><td>${esc(k.label)}<br><span class="muted">${esc(k.id)}</span></td><td>${day(k.created)}</td><td>${k.lastUsed ? day(k.lastUsed) : 'never'}</td>
+       <td><button class="act" data-unkey="${esc(k.id)}" data-who="${esc(name)}">Remove</button></td></tr>`).join('') + '</table>'
+    : `<p class="muted">${esc(name)} has no API keys.</p>`;
+}
 document.addEventListener('click', async (e) => {
   const d = e.target.dataset || {};
   try {
+    if (d.keys) await showKeys(d.keys);
+    if (d.unkey && confirm('Remove this API key? Apps that sign in with it stop working.')) {
+      await api(`users/${encodeURIComponent(d.who)}/apikeys/${encodeURIComponent(d.unkey)}`, { method: 'DELETE' });
+      await showKeys(d.who);
+    }
     if (d.retry) { await api(`requests/${encodeURIComponent(d.retry)}/retry`, { method: 'POST' }); loadReqs(); }
     if (d.cancel) { await api(`requests/${encodeURIComponent(d.cancel)}`, { method: 'DELETE' }); loadReqs(); }
     if (d.lretry) { await api(`lidarr/${d.lretry}/retry`, { method: 'POST' }); loadGrabs(); }

@@ -87,7 +87,11 @@ impl Song {
         {
             return format!("yt:{y}");
         }
-        format!("n:{}|{}", crate::catalog::text::tk(&self.title), crate::catalog::text::ak(&self.artist))
+        use crate::catalog::text::{ak, recording, tk};
+        // (another version of a song is a song of its own; the plain one's key is as it always was)
+        let version = recording(&self.title).key();
+        let version = if version.is_empty() { version } else { format!("|{version}") };
+        format!("n:{}|{}{version}", tk(&self.title), ak(&self.artist))
     }
     /// Something to match on at all.
     pub fn usable(&self) -> bool {
@@ -421,6 +425,8 @@ mod tests {
         let a = Song::named("Movin' Out (Anthony's Song) - 2008 Remaster", "Billy Joel", "");
         let b = Song::named("Movin' Out (Anthony's Song)", "billy joel", "The Stranger");
         assert_eq!(a.key(), b.key());
+        assert_eq!(a.key(), "n:movinout|billyyoel");
+        assert_ne!(a.key(), Song::named("Movin' Out - Live", "Billy Joel", "").key());
         assert_eq!(text(b"\xef\xbb\xbfhi"), "hi");
     }
 }

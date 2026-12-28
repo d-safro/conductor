@@ -291,7 +291,10 @@ pub async fn status(st: &AppState) -> Value {
     for s in order(&st.cfg) {
         let (problem, detail): (Option<String>, String) = match s {
             Source::Soulseek => match super::requests::slskd(st) {
-                Some(sl) if sl.logged_in().await => (crate::vpn::paused(st).then(|| "the VPN is down".to_string()), String::new()),
+                Some(sl) if sl.logged_in().await => {
+                    let vpn = crate::vpn::paused(st).then(|| "the VPN is down".to_string());
+                    (vpn.or_else(|| super::acquire::folder_problem(st)), String::new())
+                },
                 _ => (Some("slskd isn't logged in to Soulseek".into()), String::new()),
             },
             Source::YouTube => match version(&st.cfg.ytdlp(), "--version", &[]).await {
@@ -683,7 +686,6 @@ pub mod youtube {
 
         pub(crate) fn write(&self, path: &Path) -> Result<()> {
             use lofty::{
-                config::WriteOptions,
                 prelude::*,
                 tag::{ItemKey, Tag},
             };
@@ -704,8 +706,7 @@ pub mod youtube {
             if let Some(y) = self.year {
                 tag.set_year(y);
             }
-            tag.save_to_path(path, WriteOptions::default())?;
-            Ok(())
+            crate::tags::write::save(tag, path)
         }
     }
 }

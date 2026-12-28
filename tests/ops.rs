@@ -275,3 +275,29 @@ fn the_setup_link_is_shown_but_not_written_to_logs() {
         assert!(!o.status.success(), "{o:?}");
     }
 }
+
+#[test]
+fn api_keys_from_the_command_line() {
+    let s = Server::new();
+    let run = |args: &[&str]| {
+        let o = conductor(&["--config", s.config.to_str().unwrap()]).args(args).env("CONDUCTOR_PASSWORD", "a password").output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+    assert!(run(&["user", "add", "sam"]).0);
+    assert_eq!(run(&["apikeys", "sam"]).1, "no API keys\n");
+    let key = run(&["apikey", "sam", "phone"]).1;
+    run(&["apikey", "sam", "car"]);
+    run(&["apikey", "sam", "old"]);
+    let list = run(&["apikeys", "sam"]).1;
+    assert!(list.lines().count() == 3 && list.contains("phone") && list.contains("never used") && !list.contains(key.trim()), "{list}");
+    let id = list.lines().next().unwrap().split(' ').next().unwrap().to_string();
+    let r = run(&["apikeys", "sam", "remove", &id]);
+    assert!(r.0 && r.1.contains("phone"), "{r:?}");
+    let list = run(&["apikeys", "sam"]).1;
+    assert!(list.lines().count() == 2 && !list.contains("phone"), "{list}");
+    let r = run(&["apikeys", "sam", "remove", &id]);
+    assert!(!r.0 && r.2.contains("no API key"), "{r:?}");
+    assert!(!run(&["apikeys", "nobody"]).0 && !run(&["apikeys", "sam", "delete"]).0);
+    assert!(run(&["apikeys", "sam", "remove", "all"]).0);
+    assert_eq!(run(&["apikeys", "sam"]).1, "no API keys\n");
+}

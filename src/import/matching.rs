@@ -1,6 +1,7 @@
 //! Finding an imported song in your library: exact ids first (the Spotify id → file map Spotify sync made, ISRC,
 //! MusicBrainz id, the file path of an M3U entry), then title + artist (the same keys the ⬇ catalog uses: any
-//! alphabet, "- Remastered" and "(feat. …)" left out), preferring the same album and a close length.
+//! alphabet, "- Remastered" and "(feat. …)" left out), preferring the same album and a close length. Another recording of it (live, acoustic, a
+//! remix, another part) isn't the song: without the one asked for, it's missing.
 //!
 //! The library is a plain list, so the same matching works on Conductor's database and on any Subsonic server's
 //! songs (`apply::Subsonic`).
@@ -10,7 +11,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 
 use super::{Album, Song};
-use crate::catalog::text::{ak, alk, norm, same_artist, tk, translit};
+use crate::catalog::text::{ak, alk, norm, same_artist, same_recording, tk, translit};
 
 #[derive(Debug, Clone, Default)]
 pub struct LibSong {
@@ -108,7 +109,10 @@ impl Library {
 
     /// The library song for an imported one, and how it was found.
     pub fn find(&self, s: &Song) -> Option<(usize, How)> {
-        if let Some(i) = s.spotify.as_ref().and_then(|x| self.spotify.get(x)).and_then(|id| self.by_id.get(id)) {
+        if let Some(i) = s.spotify.as_ref().and_then(|x| self.spotify.get(x)).and_then(|id| self.by_id.get(id))
+            // (an older Spotify sync may have kept another version of it)
+            && !(tk(&s.title) == tk(&self.songs[*i].title) && self.recording(s, *i).is_none())
+        {
             return Some((*i, How::Spotify));
         }
         if let Some(i) = s.isrc.as_ref().and_then(|x| self.by_isrc.get(&x.to_uppercase())) {
@@ -134,6 +138,11 @@ impl Library {
         self.by_name(s).map(|i| (i, How::Name))
     }
 
+    fn recording(&self, s: &Song, i: usize) -> Option<bool> {
+        let c = &self.songs[i];
+        same_recording((&s.title, &s.album, s.duration_ms / 1000), (&c.title, &c.album, c.duration_s))
+    }
+
     fn by_name(&self, s: &Song) -> Option<usize> {
         if s.title.trim().is_empty() {
             return None;
@@ -155,7 +164,13 @@ impl Library {
                 if !artist_ok {
                     continue;
                 }
-                let mut score = 10;
+                let Some(named_so) = self.recording(s, i) else {
+                    continue; // the live one, a remix, another part…
+                };
+                let mut score = if named_so { 10 } else { 8 };
+                if c.title.trim().eq_ignore_ascii_case(s.title.trim()) {
+                    score += 1; // (of two remixes, the one asked for)
+                }
                 if !want_album.is_empty() && alk(&c.album) == want_album {
                     score += 5;
                 }
@@ -241,6 +256,13 @@ mod tests {
         let mut s = Song::named("Once in a Lifetime", "talking heads", "");
         s.duration_ms = 258_000;
         assert_eq!(find(s).unwrap().0, "1");
+        // another version of it isn't the song; a live album's songs may not say they're live
+        assert_eq!(find(Song::named("Heaven - Acoustic", "Talking Heads", "Fear of Music")), None);
+        assert_eq!(find(Song::named("Heaven - Live", "Talking Heads", "Stop Making Sense")), None);
+        assert_eq!(find(Song::named("Once in a Lifetime - Live", "Talking Heads", "Stop Making Sense")).unwrap().0, "2");
+        let mut s = Song::named("Heaven - Live", "Talking Heads", "Stop Making Sense");
+        s.spotify = Some("sp1".into());
+        assert_eq!(find(s), None, "the wrong version an older sync kept");
         // another alphabet, and no artist but the album (Apple)
         assert_eq!(find(Song::named("Gruppa krovi", "Kino", "")).unwrap().0, "3");
         assert_eq!(find(Song::named("Heaven", "", "Fear of Music")).unwrap().0, "4");

@@ -552,3 +552,262 @@ mod contract {
         }
     }
 }
+
+/// What a file sounds like: its decoded sound, and how much of it ffmpeg stumbled over.
+fn sound(p: &Path) -> String {
+    let o = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(p).args(["-map", "0:a", "-f", "md5", "-"]).output().unwrap();
+    format!("{} ({} errors)", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).lines().count())
+}
+
+/// Twenty seconds of a tone, written with these ffmpeg options.
+fn long_tone(path: &Path, extra: &[&str]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=20"]).args(extra);
+    assert!(c.arg(path).status().unwrap().success(), "ffmpeg failed for {}", path.display());
+}
+
+/// Take the box for tags (udta) out of an M4A whose header comes before its sound, as programs other than ffmpeg
+/// write them: the header gets shorter, so every place it points at moves with it.
+fn without_a_tag_box(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let find = |b: &[u8], n: &[u8]| b.windows(4).position(|w| w == n).unwrap() - 4;
+    let be = |b: &[u8], i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+    let (moov, udta, mdat, stco) = (find(&b, b"moov"), find(&b, b"udta"), find(&b, b"mdat"), find(&b, b"stco"));
+    assert!(moov < udta && udta < mdat);
+    let n = be(&b, udta);
+    for i in 0..be(&b, stco + 12) as usize {
+        let at = stco + 16 + 4 * i;
+        let v = be(&b, at) - n;
+        b[at..at + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    let len = be(&b, moov) - n;
+    b[moov..moov + 4].copy_from_slice(&len.to_be_bytes());
+    b.drain(udta..udta + n as usize);
+    std::fs::write(p, &b).unwrap();
+}
+
+#[tokio::test]
+async fn changing_a_songs_details_never_harms_its_sound() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    // (file, how it's written, whether its details can go into it): M4As in every order their parts come in, two of
+    // which the tag library can't write without ruining them, and the other kinds of file
+    let frag = ["-c:a", "aac", "-frag_duration", "2000000", "-movflags"];
+    let kinds: Vec<(&str, Vec<&str>, bool)> = vec![
+        ("plain.m4a", vec!["-c:a", "aac"], true),
+        ("faststart.m4a", vec!["-c:a", "aac", "-movflags", "+faststart"], true),
+        ("fragments.m4a", [&frag[..], &["frag_keyframe+empty_moov+default_base_moof"]].concat(), true),
+        ("dash.m4a", [&frag[..], &["+dash"]].concat(), true),
+        ("absolute.m4a", [&frag[..], &["frag_keyframe+empty_moov"]].concat(), false),
+        ("bare.m4a", vec!["-c:a", "aac", "-movflags", "+faststart"], false),
+        ("a.mp3", vec!["-id3v2_version", "3", "-write_id3v1", "1"], true),
+        ("a.flac", vec![], true),
+        ("a.ogg", vec!["-c:a", "libvorbis"], true),
+        ("a.opus", vec!["-c:a", "libopus"], true),
+        ("a.wav", vec![], true),
+        ("a.aiff", vec![], true),
+        ("a.wv", vec![], true),
+        ("a.aac", vec![], true),
+    ];
+    for (name, how, _) in &kinds {
+        long_tone(&s.music.join("k").join(name), how);
+    }
+    without_a_tag_box(&s.music.join("k/bare.m4a"));
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    for (name, _, fits) in &kinds {
+        let rel = format!("k/{name}");
+        let (id, path) = (s.id(&rel).await, s.music.join(&rel));
+        let (heard, bytes) = (sound(&path), std::fs::read(&path).unwrap());
+        assert!(heard.starts_with("MD5=") && heard.ends_with("(0 errors)"), "{name}: {heard}");
+        let title = "A new and rather longer title than it had before";
+        let t = s.ok("setSongTags", &[("id", &id), ("title", title), ("artist", "Somebody")]).await["songTags"].clone();
+        assert_eq!(sound(&path), heard, "{name}: its sound is what it was");
+        assert_eq!(t["tags"]["title"], title, "{name}: either way the library shows the change");
+        assert_eq!(t["inFile"], json!(fits), "{name}: {t}");
+        if *fits {
+            assert_eq!(s.file(&rel).title, title, "{name}");
+        } else {
+            assert!(std::fs::read(&path).unwrap() == bytes, "{name}: the file is untouched");
+            assert!(t["note"].as_str().unwrap().contains("sound"), "{name}: {t}");
+        }
+        s.ok("undoSongTags", &[("id", &id)]).await;
+        assert_eq!(sound(&path), heard, "{name}: and after undoing it");
+    }
+    let left: Vec<_> = std::fs::read_dir(s.music.join("k")).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
+    assert!(left.is_empty(), "nothing is left beside the songs: {left:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_changed_file_keeps_its_permissions_its_links_and_its_place() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let elsewhere = s.music.with_file_name("elsewhere.flac");
+    tone(&elsewhere, &["title=Linked", "artist=L"]);
+    std::os::unix::fs::symlink(&elsewhere, s.music.join("dl/linked.flac")).unwrap();
+    let one = s.music.join("Alpha/First/01 One.flac");
+    std::fs::set_permissions(&one, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let two = s.music.join("Alpha/First/02 Two.flac");
+    let twin = s.music.with_file_name("twin.flac");
+    std::fs::hard_link(&two, &twin).unwrap();
+    library::scan(&s.st.db, &s.st.libs, &s.st.scan, false).await.unwrap();
+    for rel in ["Alpha/First/01 One.flac", "Alpha/First/02 Two.flac", "dl/linked.flac"] {
+        let t = s.ok("setSongTags", &[("id", &s.id(rel).await), ("title", "Changed")]).await["songTags"].clone();
+        assert_eq!((t["inFile"].clone(), s.file(rel).title), (json!(true), "Changed".to_string()), "{rel}: {t}");
+    }
+    assert_eq!(std::fs::metadata(&one).unwrap().permissions().mode() & 0o777, 0o664);
+    assert!(std::fs::symlink_metadata(s.music.join("dl/linked.flac")).unwrap().is_symlink(), "a link stays a link");
+    assert_eq!(library::read_meta(&elsewhere).title, "Changed", "to the file it was");
+    assert_eq!((std::fs::metadata(&two).unwrap().nlink(), library::read_meta(&twin).title.as_str()), (2, "Changed"), "one file in two places stays one");
+}
+
+impl Server {
+    /// Every album as the list has it: "name / artist (songs)".
+    async fn albums(&self) -> Vec<String> {
+        let r = self.ok("getAlbumList2", &[("type", "alphabeticalByName"), ("size", "500")]).await;
+        r["albumList2"]["album"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| format!("{} / {} ({})", a["name"].as_str().unwrap(), a["artist"].as_str().unwrap(), a["songCount"]))
+            .collect()
+    }
+
+    async fn artists(&self) -> Vec<String> {
+        let r = self.ok("getArtists", &[]).await;
+        let of = |i: &Value| i["artist"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        r["artists"]["index"].as_array().unwrap().iter().flat_map(of).collect()
+    }
+
+    /// setSongTags or undoSongTags, for what it does: which details its answer has differs with the song, so it isn't
+    /// held to the recorded answers.
+    async fn change(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let r: Value = self.http.get(self.url(USER, method, params)).send().await.unwrap().json().await.unwrap();
+        assert_eq!(r["subsonic-response"]["status"], "ok", "{method}: {r}");
+        r["subsonic-response"].clone()
+    }
+
+    async fn scan(&self, full: bool) {
+        library::scan(&self.st.db, &self.st.libs, &self.st.scan, full).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_name_whose_capitals_are_fixed_shows_that_way_everywhere() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    for i in 1..=3 {
+        let track = format!("track={i}");
+        tone(&s.music.join(format!("pf/{i}.flac")), &["title=T", "artist=pink floyd", "album=dark side’s", &track]);
+    }
+    s.scan(false).await;
+    let id = s.id("pf/1.flac").await;
+    // one song of three: the lists go by what most of the songs say
+    s.change("setSongTags", &[("id", &id), ("artist", "Pink Floyd"), ("album", "Dark Side's")]).await;
+    assert!(s.albums().await.contains(&"dark side’s / pink floyd (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"pink floyd".to_string()));
+    // the album's details on all of them
+    let r = s.change("setSongTags", &[("id", &id), ("title", "Time"), ("albumArtist", "Pink Floyd"), ("album", "Dark Side's"), ("wholeAlbum", "true")]).await;
+    assert_eq!(r["songTags"]["tags"]["albumArtist"], "Pink Floyd", "{r}");
+    for full in [false, true] {
+        assert!(s.albums().await.contains(&"Dark Side's / Pink Floyd (3)".to_string()), "{:?}", s.albums().await);
+        s.scan(full).await;
+    }
+    for i in 2..=3 {
+        s.change("setSongTags", &[("id", &s.id(&format!("pf/{i}.flac")).await), ("artist", "Pink Floyd")]).await;
+    }
+    assert!(s.artists().await.contains(&"Pink Floyd".to_string()), "{:?}", s.artists().await);
+
+    // files put right by another program: a scan is enough
+    for i in 1..=3 {
+        let track = format!("track={i}");
+        tone(&s.music.join(format!("pf/{i}.flac")), &["title=Again", "artist=PINK FLOYD", "album=DARK SIDE'S", &track]);
+    }
+    s.scan(true).await;
+    assert!(s.albums().await.contains(&"DARK SIDE'S / PINK FLOYD (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"PINK FLOYD".to_string()), "{:?}", s.artists().await);
+
+    // names fixed before Conductor kept the album artist of each song: the next scan puts the lists right
+    for q in [
+        "UPDATE track SET album_artist = NULL",
+        "UPDATE album SET name = 'dark side’s', artist_name = 'pink floyd' WHERE artist_name = 'PINK FLOYD'",
+        "UPDATE artist SET name = 'pink floyd' WHERE name = 'PINK FLOYD'",
+    ] {
+        sqlx::query(q).execute(&s.st.db).await.unwrap();
+    }
+    s.scan(false).await;
+    assert!(s.albums().await.contains(&"DARK SIDE'S / PINK FLOYD (3)".to_string()), "{:?}", s.albums().await);
+    assert!(s.artists().await.contains(&"PINK FLOYD".to_string()), "{:?}", s.artists().await);
+}
+
+#[tokio::test]
+async fn an_artist_spelt_two_ways_shows_as_most_songs_have_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    // the odd spelling was there first
+    tone(&s.music.join("b/1.flac"), &["title=Uno", "artist=beta", "album=Solo", "track=1"]);
+    s.scan(false).await;
+    for i in 2..5 {
+        tone(&s.music.join(format!("b/{i}.flac")), &[&format!("title=N{i}"), "artist=Beta", "album=Band", &format!("track={i}")]);
+    }
+    s.scan(false).await;
+    assert!(s.artists().await.contains(&"Beta".to_string()), "{:?}", s.artists().await);
+    // and the fix Conductor offers for the odd one takes
+    let id = s.id("b/1.flac").await;
+    let r = s.change("setSongTags", &[("id", &id), ("artist", "Beta"), ("albumArtist", "Beta")]).await;
+    assert_eq!(r["songTags"]["tags"]["albumArtist"], "Beta", "{r}");
+    assert!(s.albums().await.contains(&"Solo / Beta (1)".to_string()), "{:?}", s.albums().await);
+}
+
+#[tokio::test]
+async fn a_renamed_albums_old_name_comes_back_and_can_be_another_albums() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for by_hand in [false, true] {
+        let s = Server::start().await;
+        let (one, two) = (s.id("Alpha/First/01 One.flac").await, s.id("Alpha/First/02 Two.flac").await);
+        let album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].as_str().unwrap().to_string();
+        s.ok("star", &[("albumId", &album)]).await;
+        let mine = async || -> Vec<String> { s.albums().await.into_iter().filter(|a| a.contains("First") || a.contains("Wrong")).collect() };
+        // twice, as the names' keys are taken by then
+        for _ in 0..2 {
+            s.change("setSongTags", &[("id", &one), ("album", "Wrong"), ("albumArtist", "Nobody"), ("wholeAlbum", "true")]).await;
+            assert_eq!(mine().await, ["Wrong / Nobody (2)"]);
+            if by_hand {
+                s.change("setSongTags", &[("id", &one), ("album", "First"), ("albumArtist", "Alpha"), ("wholeAlbum", "true")]).await;
+            } else {
+                s.change("undoSongTags", &[("id", &one)]).await;
+                assert_eq!(mine().await, ["First / Alpha (1)", "Wrong / Nobody (1)"], "half undone");
+                s.change("undoSongTags", &[("id", &two)]).await;
+            }
+            for full in [false, true] {
+                assert_eq!(mine().await, ["First / Alpha (2)"], "by hand: {by_hand}");
+                s.scan(full).await;
+            }
+            let song = s.ok("getSong", &[("id", &two)]).await["song"].clone();
+            assert_eq!((song["album"].as_str(), song["albumId"].as_str()), (Some("First"), Some(album.as_str())), "the album it was, with its heart");
+        }
+
+        // renamed for good, and then an album that really has the old name: two albums
+        s.change("setSongTags", &[("id", &one), ("album", "Right First"), ("wholeAlbum", "true")]).await;
+        tone(&s.music.join("new/9.flac"), &["title=Nine", "artist=Alpha", "album=First"]);
+        for full in [false, true] {
+            s.scan(full).await;
+            assert_eq!(mine().await, ["First / Alpha (1)", "Right First / Alpha (2)"]);
+        }
+        let song = s.ok("getSong", &[("id", &one)]).await["song"].clone();
+        assert_eq!(song["albumId"], json!(album));
+        assert!(s.ok("getAlbum", &[("id", &album)]).await["album"]["starred"].is_string());
+    }
+}

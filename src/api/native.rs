@@ -29,7 +29,8 @@ const TOKEN_HOURS: i64 = 48;
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/auth/login", post(login))
+        // (a name and a password: nobody is signed in yet, so not the pictures' 15 MB)
+        .route("/auth/login", post(login).layer(DefaultBodyLimit::max(auth::LOGIN_BODY)))
         .route("/api/playlist", get(list).post(create))
         .route("/api/playlist/{id}", get(read).put(update).delete(remove))
         .route("/api/playlist/{id}/image", post(set_image).delete(delete_image))
@@ -52,21 +53,21 @@ async fn login(
     h: HeaderMap,
     Json(b): Json<LoginBody>,
 ) -> Response {
-    let ip = crate::jam::client_ip(&h, peer);
-    if st.login_fails.blocked("app", &ip, &b.username, auth::APP_TRIES) {
+    let from = crate::jam::asker(&st.cfg, &h, peer);
+    if st.login_fails.blocked("app", &from, &b.username, auth::APP_TRIES) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(user)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("app", &ip, &b.username);
+        st.login_fails.wrong(&st.db, &st.secrets, "app", &from, &b.username, |p| auth::constant_eq(p, &b.password)).await;
         return err(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
-    st.login_fails.clear("app", &ip, &b.username);
+    st.login_fails.passed("app", &from, &user);
     let token = format!("{}{}", db::random_id(), db::random_id());
     {
         let mut t = st.native_tokens.lock().await;
         let n = now();
-        t.retain(|_, (_, exp)| *exp > n);
-        t.insert(token.clone(), (user.id.clone(), n + TOKEN_HOURS * 3600));
+        t.retain(|_, s| s.expires > n);
+        t.insert(token.clone(), auth::Session { user_id: user.id.clone(), expires: n + TOKEN_HOURS * 3600, password_enc: user.password_enc.clone() });
     }
     Json(json!({ "id": user.id, "name": user.name, "username": user.name, "isAdmin": user.is_admin, "token": token }))
         .into_response()
@@ -75,15 +76,16 @@ async fn login(
 async fn user_of(st: &Shared, h: &HeaderMap) -> Option<User> {
     let v = h.get("x-nd-authorization").or_else(|| h.get("authorization"))?.to_str().ok()?;
     let tok = v.strip_prefix("Bearer ").unwrap_or(v).trim();
-    let uid = {
+    let (uid, enc) = {
         let t = st.native_tokens.lock().await;
-        t.get(tok).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())?
+        t.get(tok).filter(|s| s.expires > now()).map(|s| (s.user_id.clone(), s.password_enc.clone()))?
     };
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
+    let user: Option<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
         .bind(uid)
         .fetch_optional(&st.db)
         .await
-        .ok()?
+        .ok()?;
+    user.filter(|u| u.password_enc == enc)
 }
 
 macro_rules! need_user {

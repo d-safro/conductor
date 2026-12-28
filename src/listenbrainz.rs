@@ -133,8 +133,8 @@ pub async fn refresh(st: &AppState, kind: &str) -> Result<()> {
     let mut have = vec![];
     let mut wanted = vec![];
     sqlx::query("DELETE FROM request_want WHERE playlist_id = ?").bind(&pid).execute(&st.db).await?;
-    for (title, artist, _album, secs) in &tracks {
-        if let Some(mine) = catalog::find(st, title, artist, Some(*secs).filter(|s| *s > 0)).await {
+    for (title, artist, album, secs) in &tracks {
+        if let Some(mine) = catalog::find(st, title, artist, album, Some(*secs).filter(|s| *s > 0)).await {
             have.push(mine.id);
             continue;
         }

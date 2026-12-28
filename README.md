@@ -76,11 +76,11 @@ sudo systemctl enable --now conductor
 ```
 
 ```bash
-docker run -d --name conductor -p 4533:4533 -v conductor-data:/data -v /path/to/music:/music:ro ghcr.io/d-safro/conductor
+docker run -d --name conductor -p 4533:4533 -e TZ=Europe/London -v conductor-data:/data -v /path/to/music:/music:ro ghcr.io/d-safro/conductor
 ```
 
-(With Docker, the first admin is made at `http://<server>:4533/setup`; `docker exec conductor conductor setup link`
-shows the one-time link for doing it from another computer.) Coming from Navidrome? Prelude offers to
+(`TZ` is your own time zone: without it the Daylist, the mixes and your stats go by UTC. With Docker, the first admin
+is made at `http://<server>:4533/setup`; `docker exec conductor conductor setup link` shows the one-time link for doing it from another computer.) Coming from Navidrome? Prelude offers to
 bring everything over, keeping your songs' ids so your apps carry on where they were.
 
 ## The parts, by name

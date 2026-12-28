@@ -1,6 +1,6 @@
 //! Users over the Subsonic API: `getUser` `getUsers` `createUser` `updateUser` `deleteUser` `changePassword`
 //! `getAvatar`, and their own pictures and names (`encore.account`: `setAvatar` `deleteAvatar` `setProfile`, see
-//! `crate::profile`). Conductor has two kinds of user, admins and everyone else, so the roles follow from that:
+//! `crate::profile`) and API keys (`getApiKeys` `deleteApiKey`). Conductor has two kinds of user, admins and everyone else, so the roles follow from that:
 //! everyone may stream, download, make playlists and share; admins also manage users and podcasts. Changing other
 //! people is for admins; there's always at least one admin left. Someone's picture is chosen only by them: an admin
 //! may take it away, or change their name, but never put a picture on someone.
@@ -54,17 +54,42 @@ fn need_admin(c: &Ctx) -> Result<(), ApiError> {
     if c.user.is_admin { Ok(()) } else { Err(ApiError::new(50, "Only admins can manage users")) }
 }
 
-/// `password`, plain or `enc:` + hex (Subsonic).
+/// A password as sent: plain or `enc:` + hex (Subsonic).
+fn plain(p: &str) -> Option<String> {
+    match p.strip_prefix("enc:") {
+        Some(h) => hex::decode(h).ok().and_then(|b| String::from_utf8(b).ok()),
+        None => Some(p.to_string()),
+    }
+}
+
+/// `password`, the new one.
 fn password(c: &Ctx) -> Result<String, ApiError> {
-    let p = c.p.req("password")?;
-    let p = match p.strip_prefix("enc:") {
-        Some(h) => hex::decode(h).ok().and_then(|b| String::from_utf8(b).ok()).ok_or_else(|| ApiError::new(10, "password: bad enc: value"))?,
-        None => p.to_string(),
-    };
+    let p = plain(c.p.req("password")?).ok_or_else(|| ApiError::new(10, "password: bad enc: value"))?;
     if p.chars().count() < 6 {
         return Err(ApiError::new(10, "The password needs at least 6 characters"));
     }
     Ok(p)
+}
+
+/// Someone changing their own password must know it: being signed in isn't enough, since a token and its salt are in
+/// every address an app asks for (a log, a cast link), and whoever found one could take the account over. It's in
+/// `currentPassword`, or in `p` when the app signs in with the password itself.
+fn need_current_password(c: &Ctx) -> Result<(), ApiError> {
+    let Some(sent) = c.p.get("currentPassword").or(c.p.get("p")).filter(|p| !p.is_empty()) else {
+        return Err(ApiError::new(
+            10,
+            "Changing your password needs your current one, and this app didn't send it. Update the app, or ask your server's admin to set a new one.",
+        ));
+    };
+    // counted per account, whatever the address (as pairApprove's codes are)
+    if c.st.login_fails.blocked("current", &Default::default(), &c.user.id, auth::ADMIN_TRIES) {
+        return Err(ApiError::new(50, "Too many wrong passwords. Try again in a few minutes."));
+    }
+    if plain(sent).is_some_and(|p| auth::constant_eq(&p, &c.st.secrets.decrypt(&c.user.password_enc).unwrap_or_default())) {
+        return Ok(());
+    }
+    c.st.login_fails.failed("current", &Default::default(), &c.user.id, true);
+    Err(ApiError::new(50, "That isn't your current password"))
 }
 
 pub(super) async fn find(c: &Ctx, name: &str) -> Result<(String, String, bool), ApiError> {
@@ -124,6 +149,9 @@ pub async fn update_user(c: &Ctx) -> Result<Reply, ApiError> {
     let (id, name, was_admin) = find(c, c.p.req("username")?).await?;
     if c.p.get("password").is_some() {
         let pass = password(c)?;
+        if id == c.user.id {
+            need_current_password(c)?;
+        }
         auth::set_password(&c.st.db, &c.st.secrets, &name, &pass).await?;
     }
     if let Some(admin) = c.p.bool("adminRole")
@@ -168,8 +196,11 @@ pub async fn change_password(c: &Ctx) -> Result<Reply, ApiError> {
     if !name.eq_ignore_ascii_case(&c.user.name) && !c.user.is_admin {
         return Err(ApiError::new(50, "Only admins can change someone else's password"));
     }
-    let (_, name, _) = find(c, name).await?;
+    let (id, name, _) = find(c, name).await?;
     let pass = password(c)?;
+    if id == c.user.id {
+        need_current_password(c)?;
+    }
     auth::set_password(&c.st.db, &c.st.secrets, &name, &pass).await?;
     empty()
 }
@@ -197,6 +228,23 @@ async fn whose(c: &Ctx, admins: bool, what: &str) -> Result<Person, ApiError> {
         return Err(ApiError::new(50, what));
     }
     person(c, name).await
+}
+
+/// The API keys someone's apps sign in with: which is which (never the key itself). Yourself; admins anyone.
+pub async fn get_api_keys(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can see someone else's API keys").await?;
+    let keys = auth::api_keys(&c.st.db, &u.id).await?;
+    ok(json!({ "apiKeys": { "apiKey": keys.iter().map(auth::ApiKey::json).collect::<Vec<_>>() } }))
+}
+
+/// `id`, of getApiKeys: that key stops working at once. Yourself; admins anyone.
+pub async fn delete_api_key(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can remove someone else's API keys").await?;
+    if !auth::delete_api_key(&c.st.db, &u.id, c.p.req("id")?).await? {
+        return Err(ApiError::not_found("API key"));
+    }
+    tracing::info!(user = %u.name, by = %c.user.name, "API key removed");
+    empty()
 }
 
 /// `POST`, the picture as the body (the login in the address). Only for yourself: admins can take someone's picture

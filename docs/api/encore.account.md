@@ -2,7 +2,7 @@
 
 <!-- Written by tools/api_docs.py from its EXTENSIONS, the handlers in src/ and docs/api/shapes/: edit those, then run it. -->
 
-People's own pictures and names (Conductor 1.15). Each account may choose a picture and a name to show; without them apps show the username and the picture Conductor draws from it. Anyone signed in sees anyone's picture and hears when one changes; nobody who isn't signed in does. The username itself never changes (logins, API keys and shares use it).
+People's own pictures and names (Conductor 1.15), and their API keys (version 2). Each account may choose a picture and a name to show; without them apps show the username and the picture Conductor draws from it. Anyone signed in sees anyone's picture and hears when one changes; nobody who isn't signed in does. The username itself never changes (logins, API keys and shares use it).
 
 - An admin may take away someone's picture and change their name, but never choose a picture for them.
 - Every app signed in hears `profile` (`username`) on the event stream (encore.events) after a picture or a name changes: read that user (getUser, getUsers) and their picture again.
@@ -132,5 +132,27 @@ Parameters: `displayName`.
 | `user.uploadRole` | boolean |
 | `user.username` | string |
 | `user.videoConversionRole` | boolean |
+
+## `getApiKeys`
+
+From version 2. The API keys your apps sign in with, oldest first: `id`, `label`, `created`, `lastUsed` (absent: never). Never the key itself, which is shown only when it's made. `username` (an admin, for someone else; default: you).
+
+| Field | Type |
+|---|---|
+| `apiKeys` | object |
+| `apiKeys.apiKey` | array |
+| `apiKeys.apiKey[]` | object |
+| `apiKeys.apiKey[].created` | string |
+| `apiKeys.apiKey[].id` | string |
+| `apiKeys.apiKey[].label` | string |
+| `apiKeys.apiKey[].lastUsed` | string |
+
+## `deleteApiKey`
+
+From version 2. `id` (from getApiKeys): that key stops working at once. `username` (an admin, for someone else; default: you). An unknown `id`: code 70.
+
+Parameters: `id` (required).
+
+Answers "ok" with no fields.
 
 From 1.0, a field here may gain company but never goes away or changes type (see [STABILITY.md](../STABILITY.md)).

@@ -1,0 +1,23 @@
+{
+  "apiKeys": [
+    "object"
+  ],
+  "apiKeys.apiKey": [
+    "array"
+  ],
+  "apiKeys.apiKey[]": [
+    "object"
+  ],
+  "apiKeys.apiKey[].created": [
+    "string"
+  ],
+  "apiKeys.apiKey[].id": [
+    "string"
+  ],
+  "apiKeys.apiKey[].label": [
+    "string"
+  ],
+  "apiKeys.apiKey[].lastUsed": [
+    "string"
+  ]
+}

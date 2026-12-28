@@ -15,6 +15,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 |---|---|---|
 | `data_dir` | see below | Where the database, the password key and caches live. Keep it on the internal disk, not the music drive. |
 | `listen` | "0.0.0.0:4533" | Address for the apps (Subsonic API). |
+| `trusted_proxies` | [] | Reverse proxies that are believed about who they ask for (`X-Forwarded-For`), besides one on this computer: addresses or networks, e.g. ["172.30.0.1"]. Needed when Conductor runs in Docker, where a proxy on the same computer arrives as Docker's gateway: without it every app and guest has that one address, and they share its limits (wrong passwords, a Jam's searches). Name only the proxy's own address, and let nothing but the proxy reach Conductor from it (publish the port as `127.0.0.1:4533:4533`): whoever does can say they're anyone. |
 | `libraries` | [] | Music folders. Each one is a library. Environment: `CONDUCTOR_MUSIC`. |
 | `read_only` | false | Never write to the music folders: no downloads filed, no trial songs moved or deleted, no covers saved. For running beside another server (a trial run) on the same music. |
 | `scan_interval_min` | 15 | Minutes between full scans (0: only at start and on request). |
@@ -54,7 +55,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `deezer_url` | "https://api.deezer.com" | Deezer's API address, for the ⬇ catalog, related artists and covers (only changed for a stand-in). |
 | `slskd_url` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_api_key` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
-| `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). |
+| `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). Needed for Soulseek: without it, or with another folder, songs are downloaded but don't arrive (Podium's status says so). |
 | `slskd_incomplete` | (not set) | slskd's incomplete-downloads folder, as Conductor sees it. With it, a Soulseek download is heard while it arrives (`instant_play`): reading it is enough. |
 | `youtube_music` | false | YouTube Music as a place to get songs asked for, through yt-dlp (which must be installed, with ffmpeg). Lossy (Opus or AAC), and quick. Fetched over Conductor's own connection, or through `proxy` when one is set. |
 | `ytdlp` | (not set) | yt-dlp, for YouTube Music; found on PATH when not set. |
@@ -188,4 +189,5 @@ With the environment alone: `CONDUCTOR_MUSIC=/path/to/music` (one folder; `CONDU
 
 `data_dir` defaults to `~/.local/share/conductor` on Linux and `%ProgramData%\conductor` on Windows (the service),
 and `/data` in the Docker image. The settings file is `config.toml` in it unless `--config` or `CONDUCTOR_CONFIG`
-says otherwise.
+says otherwise. When `conductor setup` is given another data folder, the settings go there, and the `config.toml` in the
+default folder says where they are (`settings_file = "…/config.toml"`), so `conductor` alone finds them.

@@ -641,6 +641,123 @@ async fn every_song_converts_to_ogg_and_opus_at_any_bitrate() {
 }
 
 #[tokio::test]
+async fn an_app_that_starts_afresh_isnt_given_commands_it_did() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    let (a, b) = ("desktop-aaaa1111", "phone-bbbb2222");
+    let poll = async |ack: i64| -> Vec<i64> {
+        let r = s.ok("devicePoll", &[("id", b), ("ack", &ack.to_string()), ("since", "0"), ("wait", "0")]).await;
+        r["devicePoll"]["commands"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect()
+    };
+    let send = async || s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"next"}"#)]).await["deviceCommand"]["seq"].as_i64().unwrap();
+    s.ok("deviceHello", &[("id", b)]).await;
+    let sent = [send().await, send().await, send().await];
+    // sent while the app was away: it gets them, and again if the answer didn't reach it
+    assert_eq!(poll(0).await, sent);
+    assert_eq!(poll(0).await, sent);
+    assert_eq!(poll(sent[1]).await, sent[2..]);
+    assert_eq!(poll(sent[2]).await, [0; 0]);
+    // the app ends without a goodbye and starts again: it asks from 0
+    s.ok("deviceHello", &[("id", b)]).await;
+    assert_eq!(poll(0).await, [0; 0], "commands it had done were given again");
+    // one it was given but hadn't said so (it says so up to a minute later), and then a new one
+    let old = send().await;
+    assert_eq!(poll(sent[2]).await, [old]);
+    if let Some(d) = s.st.live.lock().devices.values_mut().next() {
+        d.given.1 -= conductor::live::GIVEN_MS;
+    }
+    let new = send().await;
+    s.ok("deviceHello", &[("id", b)]).await;
+    assert_eq!(poll(0).await, [new], "a command given long ago was given again");
+
+    // a Jam's: what guests did, for a host who comes back to it
+    let tok = s.ok("jamStart", &[]).await["jam"]["token"].as_str().unwrap().to_string();
+    let guests_add = |n: usize| {
+        for _ in 0..n {
+            s.st.live.lock().jams.get_mut(&tok).unwrap().push(serde_json::json!({"type": "add", "id": "x"}));
+        }
+    };
+    let jam_poll = async |ack: i64| -> Vec<i64> {
+        let r = s.ok("jamPoll", &[("token", &tok), ("ack", &ack.to_string()), ("wait", "0")]).await;
+        r["jam"]["commands"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect()
+    };
+    guests_add(3);
+    let got = jam_poll(0).await;
+    assert_eq!((got.len(), jam_poll(got[2]).await.len()), (3, 0));
+    assert_eq!(s.ok("jamStart", &[]).await["jam"]["token"], tok.as_str());
+    assert_eq!(jam_poll(0).await, [0; 0], "songs guests added were given again");
+    guests_add(1);
+    assert_eq!(jam_poll(0).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_app_that_stayed_open_gets_commands_after_the_server_restarts() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    let (a, b) = ("desktop-aaaa1111", "phone-bbbb2222");
+    let poll = async |ack: i64| -> usize {
+        let r = s.ok("devicePoll", &[("id", b), ("ack", &ack.to_string()), ("since", "0"), ("wait", "0")]).await;
+        r["devicePoll"]["commands"].as_array().unwrap().len()
+    };
+    let send = async || s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"next"}"#)]).await["deviceCommand"]["seq"].as_i64().unwrap();
+    s.ok("deviceHello", &[("id", b)]).await;
+    let tok = s.ok("jamStart", &[]).await["jam"]["token"].as_str().unwrap().to_string();
+    let guest_adds = || {
+        let mut g = s.st.live.lock();
+        let j = g.jams.get_mut(&tok).unwrap();
+        j.push(serde_json::json!({"type": "add", "id": "x"}));
+        j.seq
+    };
+    let (mut done, mut jam_done) = (0, 0);
+    for _ in 0..12 {
+        (done, jam_done) = (send().await, guest_adds());
+    }
+    assert_eq!(poll(done).await, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await; // (more than one command a millisecond isn't life)
+    // the server restarts: devices and commands were only in memory, the Jam comes back without its commands
+    *s.st.live.lock() = Default::default();
+    conductor::jam::load(&s.st).await;
+    s.ok("deviceHello", &[("id", b)]).await;
+    send().await;
+    guest_adds();
+    assert_eq!(poll(done).await, 1, "a command after the restart never reached the app that stayed open");
+    let r = s.ok("jamPoll", &[("token", &tok), ("ack", &jam_done.to_string()), ("wait", "0")]).await;
+    assert_eq!(r["jam"]["commands"].as_array().unwrap().len(), 1, "a song a guest added after the restart was lost");
+}
+
+#[tokio::test]
+async fn an_app_that_changes_accounts_still_gets_its_commands() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    let id = "phone-bbbb2222";
+    let send = async |user: &str, pass: &str| {
+        let r = s.ok_as(user, pass, "deviceCommand", &[("id", "desktop-aaaa1111"), ("target", id), ("command", r#"{"type":"next"}"#)]).await;
+        r["deviceCommand"]["seq"].as_i64().unwrap()
+    };
+    // one phone, signed in as one person and later as another: the app counts what it did across both
+    s.ok("deviceHello", &[("id", id)]).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    s.ok_as("sam", "sam pass", "deviceHello", &[("id", id)]).await;
+    let done = send("sam", "sam pass").await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // and back: the first one's device is still known, and older than the last command done
+    s.ok("deviceHello", &[("id", id)]).await;
+    let sent = send(USER, PASS).await;
+    let r = s.ok("devicePoll", &[("id", id), ("ack", &done.to_string()), ("since", "0"), ("wait", "0")]).await;
+    assert_eq!(r["devicePoll"]["commands"][0]["seq"], sent, "a command for the account the app came back to was lost: {r}");
+}
+
+#[tokio::test]
 async fn encore_extensions() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
@@ -661,13 +778,13 @@ async fn encore_extensions() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let t0 = std::time::Instant::now();
     let r = s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"pause"}"#)]).await;
-    assert_eq!(r["deviceCommand"]["seq"], 1);
+    let seq = r["deviceCommand"]["seq"].as_i64().unwrap();
     let got = poll.await.unwrap();
     assert!(t0.elapsed().as_secs() < 3, "the long-poll didn't wake up");
     assert_eq!(got["devicePoll"]["commands"][0]["type"], "pause");
     assert_eq!(got["devicePoll"]["commands"][0]["sender"], a);
     s.ok("deviceState", &[("id", a), ("state", r#"{"playing":true,"songId":"x"}"#)]).await;
-    let r = s.ok("devicePoll", &[("id", b), ("ack", "1"), ("since", "0"), ("wait", "0")]).await;
+    let r = s.ok("devicePoll", &[("id", b), ("ack", &seq.to_string()), ("since", "0"), ("wait", "0")]).await;
     let laptop = r["devicePoll"]["devices"].as_array().unwrap().iter().find(|d| d["id"] == a).unwrap().clone();
     assert_eq!(laptop["state"]["playing"], true);
     assert!(laptop["state"]["at"].as_i64().unwrap() > 0);
@@ -773,6 +890,7 @@ async fn encore_extensions() {
     let r = s.ok("jamPoll", &[("token", &tok), ("ack", "0"), ("wait", "1")]).await;
     assert_eq!(r["jam"]["commands"][0]["type"], "add");
     assert_eq!(r["jam"]["commands"][0]["by"], "Bob");
+    let done = r["jam"]["commands"][0]["seq"].to_string();
     assert_eq!(r["jam"]["guests"], 1);
     // a cover in the queue the app sent may be loaded by guests; others may not
     let alpha_album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].as_str().unwrap().to_string();
@@ -823,12 +941,12 @@ async fn encore_extensions() {
     assert_eq!(st["people"][0]["name"], "Bob");
     assert_eq!(st["people"][0]["state"], "here");
     assert_eq!(st["people"][0]["me"], true);
-    let before = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "0")]).await["jam"]["peopleRev"].as_i64().unwrap();
+    let before = s.ok("jamPoll", &[("token", &tok), ("ack", &done), ("wait", "0")]).await["jam"]["peopleRev"].as_i64().unwrap();
     let said = serde_json::json!({"g": "guest1", "n": "Bob", "id": two, "positionMs": 1700, "at": conductor::db::now_ms(),
                                   "state": "playing", "diffMs": -35});
     assert_eq!(s.http.post(format!("{jbase}/jam/{tok}/here")).json(&said).send().await.unwrap().status(), 200);
     // (the host's wait ends for it: nothing new to do, but someone to show)
-    let r = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "5"), ("people", &before.to_string())]).await;
+    let r = s.ok("jamPoll", &[("token", &tok), ("ack", &done), ("wait", "5"), ("people", &before.to_string())]).await;
     assert!(r["jam"]["peopleRev"].as_i64().unwrap() > before);
     assert_eq!(r["jam"]["listen"], true);
     let bob = &r["jam"]["people"][0];
@@ -2668,6 +2786,12 @@ async fn spotify_sync() {
         .map(|x| x["title"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(order, ["Psycho Killer", "One"]);
+    // the copy that came is tagged as another version by whoever shared it: it's still the song that was asked for
+    sqlx::query("UPDATE track SET title = 'Psycho Killer (Live)' WHERE title = 'Psycho Killer'").execute(&s.st.db).await.unwrap();
+    s.st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (_, have, asked) = conductor::spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!((have, asked), (3, 0));
+    assert_eq!(s.ok("getPlaylist", &[("id", &liked)]).await["playlist"]["entry"][0]["title"], "Psycho Killer (Live)");
     // Spotify can't give a playlist's songs: it's left as it is, not emptied
     broken.store(true, std::sync::atomic::Ordering::SeqCst);
     conductor::spotify::sync_once(&s.st).await.unwrap();
@@ -4843,6 +4967,11 @@ async fn slskd_follows_the_vpns_forwarded_port() {
 /// A Navidrome database with just what the importer reads, and two users whose passwords a real Navidrome encrypted
 /// (test-only passwords): one with its default key, one with its own key.
 async fn navidrome_db(path: &Path) {
+    navidrome_db_with(path, "TEXT").await;
+}
+
+/// `times`: what its times are kept as (0.66 has INTEGER, whole milliseconds).
+async fn navidrome_db_with(path: &Path, times: &str) {
     let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(path).create_if_missing(true);
     let nd = sqlx::SqlitePool::connect_with(opts).await.unwrap();
     for sql in [
@@ -4861,7 +4990,11 @@ async fn navidrome_db(path: &Path) {
         "CREATE TABLE playqueue (user_id TEXT, current TEXT, changed_by TEXT, items TEXT, position INTEGER, updated_at TEXT)",
         "CREATE TABLE radio (id TEXT, name TEXT, stream_url TEXT, home_page_url TEXT)",
     ] {
-        sqlx::query(sql).execute(&nd).await.unwrap();
+        let sql = sql.replace("_at TEXT", &format!("_at {times}")).replace("_date TEXT", &format!("_date {times}"));
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&nd).await.unwrap();
+    }
+    if times == "INTEGER" {
+        sqlx::query("UPDATE user SET created_at = 1704067200000").execute(&nd).await.unwrap();
     }
     nd.close().await;
 }
@@ -4899,6 +5032,57 @@ async fn navidrome_passwords_come_over() {
         let other = if reset == "nd-default" { "test-pw-default-1" } else { "test-pw-custom-2" };
         assert_eq!(signs_in(&s, reset, other).await, (false, false), "a password that didn't open isn't guessed");
     }
+}
+
+/// Navidrome 0.66 keeps its times as whole milliseconds (text before it): both come over, as the same times.
+#[tokio::test]
+async fn navidrome_times_as_text_and_as_milliseconds() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut seen = vec![];
+    for new in [false, true] {
+        let s = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("navidrome.db");
+        navidrome_db_with(&path, if new { "INTEGER" } else { "TEXT" }).await;
+        let nd = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        let rel: String = sqlx::query_scalar("SELECT rel_path FROM track WHERE title = 'One'").fetch_one(&s.st.db).await.unwrap();
+        // 2024-03-01 10:00:00, and each a minute after the one before
+        let at = |n: i64| if new { format!("{}", (1_709_287_200 + n * 60) * 1000 + 918) } else { format!("'2024-03-01 10:{n:02}:00.918+00:00'") };
+        for sql in [
+            format!("INSERT INTO media_file VALUES ('nd-one', '{rel}', 1, 'Alpha', 'First Album', 'nd-al', {})", at(1)),
+            format!("INSERT INTO album VALUES ('nd-al', 'First Album', 'Alpha', 0, 1, {})", at(2)),
+            format!("INSERT INTO annotation VALUES ('nd-u1', 'nd-one', 'media_file', 3, {}, 4, 1, {})", at(3), at(4)),
+            "INSERT INTO annotation VALUES ('nd-u1', 'nd-al', 'album', 0, NULL, 0, 0, NULL)".into(),
+            "INSERT INTO scrobbles VALUES ('nd-one', 'nd-u1', 1709287380)".into(),
+            format!("INSERT INTO playlist VALUES ('nd-pl', 'PL', '', 0, 'nd-u1', '', '', {}, {})", at(5), at(6)),
+            "INSERT INTO playlist_tracks VALUES (1, 'nd-pl', 'nd-one')".into(),
+            format!("INSERT INTO playqueue VALUES ('nd-u1', 0, 't', 'nd-one', 5, {})", at(7)),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&nd).await.unwrap();
+        }
+        nd.close().await;
+        let rep = conductor::import_nd::run(&s.st.cfg, &s.st.db, &s.st.secrets, &s.st.libs, &path, None, None, false).await.unwrap();
+        assert_eq!((rep.users_imported, rep.annotations, rep.plays, rep.playlists, rep.play_queues), (2, 2, 1, 1, 1));
+        let mut times: Vec<Option<i64>> = vec![];
+        for sql in [
+            "SELECT created_at FROM user WHERE id = 'nd-u1'",
+            "SELECT created_at FROM track WHERE id = 'nd-one'",
+            "SELECT created_at FROM album WHERE id = 'nd-al'",
+            "SELECT last_played FROM annotation WHERE item_id = 'nd-one'",
+            "SELECT starred_at FROM annotation WHERE item_id = 'nd-one'",
+            "SELECT created_at FROM playlist WHERE id = 'nd-pl'",
+            "SELECT updated_at FROM playlist WHERE id = 'nd-pl'",
+            "SELECT changed_at FROM play_queue",
+        ] {
+            times.push(sqlx::query_scalar(sql).fetch_one(&s.st.db).await.unwrap());
+        }
+        seen.push(times);
+    }
+    let t = |n: i64| Some(1_709_287_200 + n * 60);
+    assert_eq!(seen[0], [Some(1_704_067_200), t(1), t(2), t(3), t(4), t(5), t(6), t(7)]);
+    assert_eq!(seen[1], seen[0]);
 }
 
 #[tokio::test]
@@ -5243,6 +5427,207 @@ async fn wrong_passwords_are_limited() {
 }
 
 #[tokio::test]
+async fn wrong_passwords_of_one_device_dont_lock_out_the_others() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    // everyone has one address here, as behind a proxy Conductor doesn't know; the devices differ
+    let ping = |pass: &str, device: &'static str| {
+        let salt = conductor::db::random_id();
+        let t = format!("{:x}", md5::compute(format!("{pass}{salt}")));
+        let rq = s.http.get(format!("{}/rest/ping?u={USER}&t={t}&s={salt}&c=test&f=json", s.base));
+        let rq = rq.header("x-forwarded-for", "203.0.113.7").header("user-agent", device);
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"].clone() }
+    };
+    let said = |r: Value| r["error"]["message"].as_str().unwrap_or("ok").to_string();
+    // a device that has signed in goes on, however often another one there is wrong; the other one is stopped, and
+    // stays stopped while the first goes on
+    assert_eq!(said(ping(PASS, "phone").await), "ok");
+    for _ in 0..auth::APP_TRIES {
+        assert_eq!(said(ping("a guess", "stranger").await), "Wrong username or password");
+        assert_eq!(said(ping(PASS, "phone").await), "ok");
+    }
+    assert!(said(ping(PASS, "stranger").await).contains("Too many"));
+    assert_eq!(said(ping(PASS, "phone").await), "ok");
+
+    // after a change, a device that still has the old password is refused but isn't counted as guessing: even one that
+    // can't be told from another doesn't lock it out
+    let new = "another pass";
+    s.ok_as(USER, PASS, "changePassword", &[("username", USER), ("password", new)]).await;
+    for _ in 0..2 * auth::APP_TRIES {
+        assert_eq!(said(ping(PASS, "phone").await), "Wrong username or password");
+    }
+    assert_eq!(said(ping(new, "phone").await), "ok");
+    for _ in 0..2 * auth::APP_TRIES {
+        assert_eq!(said(ping(PASS, "phone").await), "Wrong username or password");
+    }
+    assert_eq!(said(ping(new, "phone").await), "ok");
+}
+
+#[tokio::test]
+async fn your_own_password_changes_only_with_the_current_one() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    auth::create_user(&s.st.db, &s.st.secrets, "kim", "kim pass", false).await.unwrap();
+    // a token and its salt, as any address of sam's has them; not the password
+    let with_token = |method: &str, q: &str| {
+        let t = format!("{:x}", md5::compute("sam passsalt1"));
+        let rq = s.http.get(format!("{}/rest/{method}?u=sam&t={t}&s=salt1&c=test&f=json&username=sam&password=taken%20over{q}", s.base));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"].clone() }
+    };
+    let r = with_token("changePassword", "").await;
+    assert_eq!(r["error"]["code"], 10, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("Update the app"), "{r}");
+    // (a password beside a token isn't checked at sign-in, so it's checked here)
+    for q in ["&currentPassword=a%20guess", "&p=a%20guess", "&currentPassword=", "&currentPassword=enc:zz"] {
+        assert_ne!(with_token("changePassword", q).await["status"], "ok", "{q}");
+    }
+    s.ok_as("sam", "sam pass", "ping", &[]).await;
+    // with it: from an app that sends it, plain or as hex, or one that signs in with the password itself
+    assert_eq!(with_token("changePassword", "&currentPassword=enc:73616d2070617373").await["status"], "ok");
+    s.ok_as("sam", "taken over", "changePassword", &[("username", "SAM"), ("password", "sam pass")]).await;
+    assert_eq!(with_token("changePassword", "&currentPassword=sam%20pass").await["status"], "ok");
+    s.ok_as("sam", "taken over", "changePassword", &[("username", "sam"), ("password", "sam pass")]).await;
+
+    // guessing it this way is limited too
+    for _ in 0..auth::ADMIN_TRIES {
+        with_token("changePassword", "&currentPassword=a%20guess").await;
+    }
+    let r = with_token("changePassword", "&currentPassword=sam%20pass").await;
+    assert!(r["error"]["message"].as_str().unwrap().contains("Too many"), "{r}");
+
+    // an admin sets someone else's without it, as before, but not their own
+    s.ok("changePassword", &[("username", "kim"), ("password", "kim new pass")]).await;
+    s.ok("updateUser", &[("username", "kim"), ("password", "kim newer pass")]).await;
+    s.ok_as("kim", "kim newer pass", "ping", &[]).await;
+    for method in ["changePassword", "updateUser"] {
+        assert_eq!(s.call(method, &[("username", USER), ("password", "another pass")]).await["error"]["code"], 10, "{method}");
+        s.ok(method, &[("username", USER), ("password", PASS), ("currentPassword", PASS)]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_changed_password_ends_the_other_sign_ins() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", true).await.unwrap();
+    // the app's own sign-in (playlists), and Podium's
+    let app = |user: &'static str, pass: &'static str| {
+        let rq = s.http.post(format!("{}/auth/login", s.base)).json(&serde_json::json!({"username": user, "password": pass}));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string() }
+    };
+    let app_works = |token: String| {
+        let rq = s.http.get(format!("{}/api/playlist", s.base)).header("x-nd-authorization", format!("Bearer {token}"));
+        async move { rq.send().await.unwrap().status().as_u16() }
+    };
+    let podium = |path: &str| format!("{}/admin/api/{path}", s.base);
+    let sign_in = |user: &'static str, pass: &'static str| {
+        let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+        let rq = http.post(podium("login")).header("x-conductor", "1").json(&serde_json::json!({"username": user, "password": pass}));
+        async move {
+            assert_eq!(rq.send().await.unwrap().status(), 200);
+            http
+        }
+    };
+    let podium_works = |http: &reqwest::Client| {
+        let rq = http.get(podium("status"));
+        async move { rq.send().await.unwrap().status().as_u16() }
+    };
+    let (sams_app, my_app) = (app("sam", "sam pass").await, app(USER, PASS).await);
+    let (sams_podium, mine, mine_elsewhere) = (sign_in("sam", "sam pass").await, sign_in(USER, PASS).await, sign_in(USER, PASS).await);
+    assert_eq!((app_works(sams_app.clone()).await, podium_works(&sams_podium).await), (200, 200));
+
+    s.ok_as("sam", "sam pass", "changePassword", &[("username", "sam"), ("password", "sam pass 2")]).await;
+    assert_eq!((app_works(sams_app).await, podium_works(&sams_podium).await), (401, 401), "sam's sign-ins outlived the password");
+    assert_eq!((app_works(my_app.clone()).await, podium_works(&mine).await), (200, 200), "someone else's ended");
+
+    // changed in Podium: the page it's changed on stays signed in, the others don't
+    let r = mine.post(podium(&format!("users/{USER}/password"))).header("x-conductor", "1").json(&serde_json::json!({"password": "new pass"}));
+    assert_eq!(r.send().await.unwrap().status(), 200);
+    assert_eq!((podium_works(&mine).await, podium_works(&mine_elsewhere).await, app_works(my_app).await), (200, 401, 401));
+    // changed by another program (`conductor user passwd`)
+    auth::set_password(&s.st.db, &s.st.secrets, USER, "newer pass").await.unwrap();
+    assert_eq!(podium_works(&mine).await, 401);
+}
+
+#[tokio::test]
+async fn api_keys_can_be_listed_and_removed() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    let key = |label: &'static str| auth::create_api_key(&s.st.db, "sam", label);
+    let (phone, car, old) = (key("phone").await.unwrap(), key("car").await.unwrap(), key("old").await.unwrap());
+    let mine = auth::create_api_key(&s.st.db, USER, "mine").await.unwrap();
+    let works = |k: &str| {
+        let rq = s.http.get(format!("{}/rest/ping?apiKey={k}&f=json", s.base));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"]["status"] == "ok" }
+    };
+    assert!(works(&phone).await && works(&car).await && works(&old).await && works(&mine).await);
+
+    // your own: which is which, never the key itself
+    let r = s.ok_as("sam", "sam pass", "getApiKeys", &[]).await;
+    let keys = r["apiKeys"]["apiKey"].as_array().unwrap().clone();
+    assert_eq!(keys.iter().map(|k| k["label"].as_str().unwrap()).collect::<Vec<_>>(), ["phone", "car", "old"]);
+    assert!(keys.iter().all(|k| k["created"].is_string() && k["lastUsed"].is_string()), "{r}");
+    assert!(![&phone, &car, &old].iter().any(|k| r.to_string().contains(k.as_str())), "{r}");
+    let id = |label: &str| keys.iter().find(|k| k["label"] == label).unwrap()["id"].as_str().unwrap().to_string();
+    // someone else's: only an admin
+    assert_eq!(s.call_as("sam", "sam pass", "getApiKeys", &[("username", USER)]).await["error"]["code"], 50);
+    let my_id = s.ok("getApiKeys", &[]).await["apiKeys"]["apiKey"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.call_as("sam", "sam pass", "deleteApiKey", &[("username", USER), ("id", &my_id)]).await["error"]["code"], 50);
+    assert_eq!(s.call_as("sam", "sam pass", "deleteApiKey", &[("id", &my_id)]).await["error"]["code"], 70);
+    s.ok_as("sam", "sam pass", "deleteApiKey", &[("id", &id("phone"))]).await;
+    s.ok("deleteApiKey", &[("username", "sam"), ("id", &id("car"))]).await;
+    assert!(!works(&phone).await && !works(&car).await && works(&old).await && works(&mine).await);
+
+    // in Podium
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let api = |p: &str| format!("{}/admin/api/{p}", s.base);
+    http.post(api("login")).header("x-conductor", "1").json(&serde_json::json!({"username": USER, "password": PASS})).send().await.unwrap();
+    let list: Value = http.get(api("users/sam/apikeys")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((list.as_array().unwrap().len(), list[0]["label"].as_str()), (1, Some("old")));
+    let del = |h: bool| {
+        let rq = http.delete(api(&format!("users/sam/apikeys/{}", id("old"))));
+        if h { rq.header("x-conductor", "1") } else { rq }
+    };
+    assert_eq!(del(false).send().await.unwrap().status(), 403);
+    assert_eq!(del(true).send().await.unwrap().status(), 200);
+    assert_eq!(del(true).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(api("users/sam/apikeys")).send().await.unwrap().status(), 401);
+    assert!(!works(&old).await);
+}
+
+#[tokio::test]
+async fn signing_in_takes_a_small_body_only() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    for (path, ok) in [("/auth/login", 200), ("/admin/api/login", 200)] {
+        let login = |user: String| {
+            let rq = s.http.post(format!("{}{path}", s.base)).header("x-conductor", "1").json(&serde_json::json!({"username": user, "password": PASS}));
+            async move { rq.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(login("x".repeat(100_000)).await, 413, "{path}");
+        assert_eq!(login("x".repeat(1000)).await, 401, "{path}");
+        assert_eq!(login(USER.into()).await, ok, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn shares_work_without_an_account() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
@@ -5386,7 +5771,7 @@ async fn pictures_and_names_of_people() {
     }
     let s = Server::start().await;
     let exts = s.ok("getOpenSubsonicExtensions", &[]).await;
-    assert!(exts["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.account" && e["versions"] == serde_json::json!([1])));
+    assert!(exts["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.account" && e["versions"] == serde_json::json!([1, 2])));
     s.ok("createUser", &[("username", "sam"), ("password", "sam pass")]).await;
 
     // nobody has chosen a name or a picture yet
@@ -5970,6 +6355,7 @@ async fn limits_on_what_apps_send() {
     assert!(!ids.contains(&"device-0000") && ids.contains(&"device-0024"), "{ids:?}");
     // and the commands waiting for one device are kept to 512 KB, newest kept
     let big = format!(r#"{{"type":"queue","pad":"{}"}}"#, "y".repeat(60_000));
+    let mut last = Value::Null;
     for _ in 0..12 {
         let r: Value = s
             .http
@@ -5982,12 +6368,13 @@ async fn limits_on_what_apps_send() {
             .await
             .unwrap();
         assert_eq!(r["subsonic-response"]["status"], "ok", "{r}");
+        last = r["subsonic-response"]["deviceCommand"]["seq"].clone();
     }
     let r = s.ok("devicePoll", &[("id", "device-0024"), ("ack", "0"), ("since", "0"), ("wait", "0")]).await;
     let cmds = r["devicePoll"]["commands"].as_array().unwrap();
     let bytes: usize = cmds.iter().map(|c| c.to_string().len()).sum();
     assert!(bytes <= 512 * 1024 && cmds.len() < 12, "{} commands, {bytes} bytes", cmds.len());
-    assert_eq!(cmds.last().unwrap()["seq"], 12);
+    assert_eq!(cmds.last().unwrap()["seq"], last);
 
     // sign-in codes: 10 wrong ones an account, then even the right one waits
     let start: Value =
@@ -6672,7 +7059,7 @@ async fn every_call_has_a_recorded_shape() {
         ("createBookmark", vec![("id", one.as_str()), ("position", "1000")]),
         ("deleteBookmark", vec![("id", one.as_str())]),
         ("refreshPodcasts", vec![]),
-        ("changePassword", vec![("username", USER), ("password", PASS)]),
+        ("changePassword", vec![("username", USER), ("password", PASS), ("currentPassword", PASS)]),
         ("refreshMix", vec![("kind", "daylist")]),
         ("refreshConcerts", vec![]),
         ("getScrobbling", vec![]),

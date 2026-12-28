@@ -46,6 +46,9 @@ pub struct Config {
     pub jam_listen: String,
     /// The guest page's public address (e.g. https://music.example.com:8443). Without it, Jam can't start.
     pub jam_public_url: Option<String>,
+    /// Addresses (or networks, 172.30.0.0/24) of reverse proxies whose X-Forwarded-For is believed, besides one on
+    /// this computer. See `is_proxy`.
+    pub trusted_proxies: Vec<String>,
     /// Where podcast episodes saved on the server go (default: <data_dir>/podcasts). Not the music folder.
     pub podcast_dir: Option<PathBuf>,
     /// Also keep the newest N episodes of every show saved on the server (0: only the ones asked for).
@@ -279,6 +282,7 @@ impl Default for Config {
             level_conversions_clients: vec![],
             jam_listen: "127.0.0.1:4535".into(),
             jam_public_url: None,
+            trusted_proxies: vec![],
             podcast_dir: None,
             podcast_keep: 0,
             podcast_clean_days: 7,
@@ -396,9 +400,44 @@ pub fn default_data_dir() -> PathBuf {
 pub const SECRET_KEYS: &[&str] =
     &["slskd_api_key", "lidarr_api_key", "prowlarr_api_key", "qbittorrent_password", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "tidal_client_secret", "audiomuse_token", "vpn_check_key", "proxy"];
 
-/// The config file used when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the default).
-pub fn default_config_path() -> PathBuf {
+/// Where the config file is looked for when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the
+/// default).
+pub fn default_config_place() -> PathBuf {
     var_os("DATA_DIR").map(PathBuf::from).unwrap_or_else(default_data_dir).join("config.toml")
+}
+
+/// The config file used when none is given: the one in `default_config_place`, or the one it points to.
+pub fn default_config_path() -> PathBuf {
+    follow(default_config_place())
+}
+
+/// Is there a config file to use when none is given? (One it points to may be on a drive that isn't connected now:
+/// it's there all the same, and nothing starts anew without it.)
+pub fn has_default_config() -> bool {
+    default_config_place().is_file()
+}
+
+/// In a config.toml in the default place: the settings are in this file, in the data folder chosen in setup.
+pub const SETTINGS_FILE: &str = "settings_file";
+
+/// The settings file this one points to (`point_to`), else itself.
+pub fn follow(path: PathBuf) -> PathBuf {
+    let to = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        .and_then(|t| t.get(SETTINGS_FILE)?.as_str().map(PathBuf::from));
+    to.unwrap_or(path)
+}
+
+/// Leave word in `place` that the settings are in `settings`.
+pub fn point_to(place: &std::path::Path, settings: &std::path::Path) -> Result<()> {
+    if let Some(d) = place.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut t = toml::Table::new();
+    t.insert(SETTINGS_FILE.into(), std::path::absolute(settings)?.to_string_lossy().to_string().into());
+    let text = format!("# Conductor's settings are in the data folder chosen in `conductor setup`:\n{}", toml::to_string(&t)?);
+    write_atomic(place, text.as_bytes()).with_context(|| format!("writing {}", place.display()))
 }
 
 /// Write a file only its owner can read (secrets.toml, secret.key, the VPN's keys). It's made that way from the
@@ -673,8 +712,9 @@ impl Config {
         let path = path.or_else(|| var_os("CONFIG").map(PathBuf::from)).or_else(|| {
             // an older install's settings are in the old default folder: moved first, so they're found
             move_old_data_dir();
-            Some(default_config_path()).filter(|p| p.is_file())
+            Some(default_config_place()).filter(|p| p.is_file())
         });
+        let path = path.map(follow);
         let mut t: toml::Table = match &path {
             Some(p) => {
                 let mut t: toml::Table = toml::from_str(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)
@@ -871,7 +911,17 @@ impl Config {
         if !c.jam_listen.is_empty() && c.jam_listen.parse::<std::net::SocketAddr>().is_err() {
             bail!("jam_listen: {:?} isn't an address with a port, like 127.0.0.1:4535 (or empty: no Jam listener)", c.jam_listen);
         }
+        if let Some(x) = c.trusted_proxies.iter().find(|x| network(x).is_none()) {
+            bail!("trusted_proxies: {x:?} isn't an address or a network, like 172.30.0.1 or 172.30.0.0/24 (and never everyone: /0)");
+        }
         Ok(c)
+    }
+
+    /// Is `ip` a reverse proxy that is believed about who it asks for (X-Forwarded-For, X-Forwarded-Proto)? One on
+    /// this computer, or one in `trusted_proxies`. Anyone else could write what they like there.
+    pub fn is_proxy(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || self.trusted_proxies.iter().filter_map(|x| network(x)).any(|(net, bits)| in_network(ip, net, bits))
     }
 
     /// How many conversions may work at once: the setting, or half the cores (at least 2).
@@ -928,8 +978,45 @@ impl Config {
     }
 }
 
+/// "172.30.0.1" or "172.30.0.0/24" as an address and how many of its bits count. None: neither, or "/0" (everyone).
+fn network(s: &str) -> Option<(std::net::IpAddr, u32)> {
+    let (ip, bits) = s.trim().split_once('/').map_or((s.trim(), None), |(ip, b)| (ip, Some(b)));
+    let ip = ip.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    let most = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = bits.map_or(Some(most), |b| b.parse().ok())?;
+    (1..=most).contains(&bits).then_some((ip, bits))
+}
+
+fn in_network(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
+    use std::net::IpAddr::{V4, V6};
+    match (ip, net) {
+        (V4(a), V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros() >= bits,
+        (V6(a), V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros() >= bits,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxies_are_only_the_ones_named() {
+        let cfg = |l: &[&str]| super::Config { trusted_proxies: l.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let is = |c: &super::Config, ip: &str| c.is_proxy(ip.parse().unwrap());
+        let none = cfg(&[]);
+        assert!(is(&none, "127.0.0.1") && is(&none, "::1") && is(&none, "::ffff:127.0.0.1"));
+        assert!(!is(&none, "172.30.0.1") && !is(&none, "::ffff:172.30.0.1"));
+        let c = cfg(&["172.30.0.1", "10.1.2.0/24", "fd00:1::/64"]);
+        for yes in ["127.0.0.1", "172.30.0.1", "::ffff:172.30.0.1", "10.1.2.77", "fd00:1::9"] {
+            assert!(is(&c, yes), "{yes}");
+        }
+        for no in ["172.30.0.2", "10.1.3.1", "fd00:2::9", "192.0.2.1"] {
+            assert!(!is(&c, no), "{no}");
+        }
+        for bad in ["", "caddy", "0.0.0.0/0", "::/0", "10.0.0.0/33", "10.0.0.0/x", "172.30.0.1:80"] {
+            assert_eq!(super::network(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn a_huge_number_of_conversion_slots_still_starts() {
         // Semaphore::new panics past ~2^61 permits: that was the server not starting

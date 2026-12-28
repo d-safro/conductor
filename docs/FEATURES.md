@@ -6,8 +6,12 @@ The detailed list. The [README](../README.md) has the short version.
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
   Latin-1 is read as it was meant), and gives each song, album and artist an
-  id that stays the same across scans. One album per album artist + album name. Unchanged files are skipped, so a
-  rescan takes milliseconds.
+  id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
+  kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
+  hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
+  songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album
+  name; albums and artists are spelt as most of their songs spell them. Unchanged files are skipped, so a rescan
+  takes milliseconds.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
   with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone.
@@ -81,10 +85,15 @@ The detailed list. The [README](../README.md) has the short version.
   the whole library 500 songs at a time ~10 s in all (stable paging, nothing skipped or repeated).
 - **Login**: Subsonic token (`t` + `s`), password (`p`, also `enc:`), and OpenSubsonic API keys (`apiKey`).
   Passwords are stored encrypted with a key in `secret.key` beside the database, never in it. Wrong passwords are
-  limited per user per address (30 every 15 minutes from apps, 10 on the admin page); a right one resets the count.
+  limited per user per address (30 every 15 minutes from apps, 10 on the admin page), apart for each device that has
+  signed in before; a device with the password from before a change isn't counted. A changed password ends that
+  person's other sign-ins (Podium, the playlist calls of older Encores), not their API keys: those are listed and
+  removed one by one, in Podium, with `conductor apikeys NAME [remove ID|all]`, or by an app (`getApiKeys`,
+  `deleteApiKey`).
 - **Users** (`getUser`, `getUsers`, `createUser`, `updateUser`, `deleteUser`, `changePassword`, `getAvatar`): admins
-  manage users from any app or Podium; everyone can change their own password; the last admin can't be removed or
-  demoted. Two kinds of user, admins and everyone else; `getAvatar` draws a simple picture per user.
+  manage users from any app or Podium; everyone can change their own password, with the current one (`currentPassword`,
+  or `p` from apps that sign in with it); the last admin can't be removed or demoted. Two kinds of user, admins and
+  everyone else; `getAvatar` draws a simple picture per user.
 - **A library per account** (`encore.library`): an account shares the server's library (as every account did, and
   every account made before 1.11 still does) or has its own, which lists only the songs it added: by a heart, a
   rating of 4 or 5, a hearted album, a playlist of its own, a song it asked for, or `addToLibrary`. One set of files:
@@ -140,9 +149,10 @@ The detailed list. The [README](../README.md) has the short version.
 - **A song's details, fixed by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year
   and genre (`getSongTags`, `setSongTags`), one song or the album's details on all its songs. The change is written
   into the file's own tags (MP3, FLAC, M4A, Ogg, Opus, WAV…), so every app and a later scan see it; where the file
-  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. The
-  song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too. `undoSongTags`
-  brings back what the file said before the first change.
+  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. A file is
+  only changed once a copy with the new tags is found to have the same sound; if it wouldn't, the change is kept on
+  the server too. The song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too.
+  `undoSongTags` brings back what the file said before the first change.
 - **Suggested fixes** (`getTagSuggestions`), the likeliest first, each with how sure it is: what was asked for when
   the song was downloaded, Deezer (by the file's ISRC, else by name and length), MusicBrainz, Conductor's own rules
   ("Artist - Title" in the title, a track number in it, "(Official Video)" / "[320kbps]" / a site's name, letters
@@ -286,8 +296,9 @@ The detailed list. The [README](../README.md) has the short version.
   Spotify (account data, extended streaming history, Exportify CSVs, or the signed-in account), Apple Music / iTunes
   (Library.xml, Apple's privacy export), YouTube Music (Google Takeout; history as JSON), Last.fm (by user name;
   `lastfm_api_key`), ListenBrainz's export, Deezer (a public profile), and M3U / CSV playlists. The format is told
-  from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name; you see what
-  was found, the match rate and what would change before anything does; plays already there aren't added twice;
+  from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name (a live, acoustic
+  or remixed version only by the same version, else it's a song you don't have); you see what was found, the match
+  rate and what would change before anything does; plays already there aren't added twice;
   each import can be undone; songs you don't have can be asked for (off unless you give a number). Only music data is
   read: IP addresses, countries, devices and searches in the exports are never stored, and an upload is deleted
   once imported. `--to URL --as USER` sends an import to any Subsonic server instead (stars, playlists, past plays

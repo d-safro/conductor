@@ -40,6 +40,21 @@ pub fn now_ms() -> i64 {
     crate::db::now_ms()
 }
 
+/// How long a command given to an app is kept for it without a word that it was done: an app that didn't get the
+/// answer asks again well within it, and one that did says so by then (encore-core's devicesSafetyNet, 60 s).
+pub const GIVEN_MS: i64 = 75_000;
+
+/// Drops the commands up to `ack`.
+fn done_with(cmds: &mut Vec<Value>, ack: i64) {
+    cmds.retain(|x| x["seq"].as_i64().unwrap_or(0) > ack);
+}
+
+/// Where a device's or a Jam's command numbers start: at the time (ms), so they never start over below the ones an
+/// app that stayed open has already done (they're only in memory: a restart, or a day away, forgets them).
+pub fn first_seq() -> i64 {
+    now_ms()
+}
+
 pub struct Device {
     pub name: String,
     pub kind: String,
@@ -47,10 +62,26 @@ pub struct Device {
     pub state: Map<String, Value>,
     pub seen_ms: i64,
     pub cmds: Vec<Value>,
+    /// the last command's number (starts at `first_seq`)
     pub seq: i64,
+    /// the newest command given to the app, and when (ms)
+    pub given: (i64, i64),
 }
 
 impl Device {
+    /// The commands after `ack`, the last one the app says it has done. Those are done with: dropped, so an app that
+    /// starts afresh (and asks from 0) isn't given them again. It says so when it next asks, up to a minute after:
+    /// one given longer ago than that is taken as done too.
+    pub fn commands_after(&mut self, ack: i64, now: i64) -> Vec<Value> {
+        let (given, at) = self.given;
+        done_with(&mut self.cmds, if now - at >= GIVEN_MS { ack.max(given) } else { ack });
+        // (`at` is when the newest was first given: asked for again, it's no newer)
+        if let Some(n) = self.cmds.last().and_then(|x| x["seq"].as_i64()).filter(|n| *n > given) {
+            self.given = (n, now);
+        }
+        self.cmds.clone()
+    }
+
     pub fn public(&self, id: &str, now: i64) -> Value {
         json!({ "id": id, "name": self.name, "kind": self.kind, "client": self.client,
                 "online": now - self.seen_ms < ONLINE_SECS * 1000, "seen": self.seen_ms, "state": self.state })
@@ -142,6 +173,12 @@ impl Jam {
         if n > 300 {
             self.cmds.drain(..n - 300);
         }
+    }
+    /// What guests did after `ack`, the last of it the host's app says it has done (that is dropped: the app may start
+    /// afresh and ask from 0).
+    pub fn commands_after(&mut self, ack: i64) -> Vec<Value> {
+        done_with(&mut self.cmds, ack);
+        self.cmds.clone()
     }
     pub fn guest_count(&self, now: i64) -> usize {
         self.guests.values().filter(|g| now - g.seen_ms < JAM_GUEST_SECS * 1000).count()

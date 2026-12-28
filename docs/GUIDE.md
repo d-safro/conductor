@@ -44,10 +44,12 @@ it). Put `ffmpeg.exe` in the same folder. More in [deploy/README.md](../deploy/R
 **Docker** (Linux, x86-64 or ARM64):
 
 ```bash
-docker run -d --name conductor -p 4533:4533 \
+docker run -d --name conductor -p 4533:4533 -e TZ=Europe/London \
   -v conductor-data:/data -v /path/to/music:/music \
   ghcr.io/d-safro/conductor
 ```
+
+With `TZ` set to your own time zone: without it, the Daylist, the mixes and your stats go by UTC.
 
 Then open `http://<server>:4533/setup` from the server itself (or with the one-time link
 `docker exec conductor conductor setup link` shows) to make the first admin, or start it with `-e CONDUCTOR_ADMIN_USER=me -e CONDUCTOR_ADMIN_PASSWORD=…`. Any setting can
@@ -126,8 +128,10 @@ server's Tailscale address. Nothing is open to the internet.
 `--no-domain` takes Caddy or the tunnel out again. Start what it wrote with `docker compose up -d` in the folder.
 
 By hand: put Conductor behind a reverse proxy **on the same computer** (so the proxy's `X-Forwarded-For` is trusted
-for rate limits). A proxy on another computer isn't trusted: every app and guest then has the proxy's address, and
-they share one limit on wrong passwords. With Caddy:
+for rate limits). A proxy on another computer isn't trusted, nor is one in front of Conductor in Docker (it arrives
+as Docker's gateway): every app and guest then has the proxy's address, and they share one limit on wrong passwords.
+Name the proxy's address in `trusted_proxies` to change that (in Docker, the gateway that
+`docker network inspect <network>` shows). With Caddy:
 
 ```
 music.example.com {
@@ -203,7 +207,7 @@ they were; plays, ratings, stars, playlists (with smart rules and pictures), pla
 | What you see | What to do |
 |---|---|
 | Songs show but don't play, "drive not connected" | The music folder is missing or empty (a USB drive unplugged, a sentinel file gone). Conductor keeps everything and waits; plug it back in. |
-| "Too many wrong passwords" | 30 wrong tries from apps (10 on the admin page) in 15 minutes from one address. Wait a few minutes; a device with an old saved password is usually the cause. |
+| "Too many wrong passwords" | 30 wrong tries from apps (10 on the admin page) in 15 minutes from one address. Wait a few minutes. A device that has signed in before has its own count, and one with the password from before a change isn't counted (both until Conductor restarts). If devices elsewhere are refused too, Conductor is behind a proxy it doesn't know: see `trusted_proxies`. |
 | A web app (Feishin's web version…) can't connect | Use the server's full address with `http://` or `https://`; Conductor allows web apps on other addresses. |
 | Some formats don't play in an app, or no smaller files | Install ffmpeg (or set `ffmpeg` to its path). |
 | Downloads stay paused | The VPN check fails and the kill switch is on: Podium › Status shows why. `conductor setup vpn` checks it again. |

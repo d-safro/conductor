@@ -13,7 +13,7 @@
 //! hearts, plays and playlists. Only songs in `Songs/` (filed by Conductor), never Lidarr's album folders.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -385,21 +385,89 @@ pub(crate) fn safe(s: &str) -> String {
     if o.is_empty() { "_".into() } else { o }
 }
 
-/// The finished file in slskd's downloads folder. The name is the peer's: a ".." in it never leads outside.
-pub(crate) fn locate(downloads: &Path, remote: &str) -> Option<PathBuf> {
+/// The finished file in slskd's downloads folder (`size`: its bytes, 0 when not known). The name is the peer's: a
+/// ".." in it never leads outside.
+///
+/// slskd may have named it a little differently: "Song_638712345678901234.flac" when a "Song.flac" was there already,
+/// and `_` for what a Windows file name can't have.
+pub(crate) fn locate(downloads: &Path, remote: &str, size: u64) -> Option<PathBuf> {
+    locate_in(downloads, remote, size, &mut None)
+}
+
+/// `locate`, for many files of one folder: `all` keeps what's in it, looked through at most once.
+fn locate_in(downloads: &Path, remote: &str, size: u64, all: &mut Option<Vec<PathBuf>>) -> Option<PathBuf> {
     let parts: Vec<&str> = remote.split(['\\', '/']).collect();
     let name = parts.last().filter(|n| !matches!(**n, "" | "." | ".."))?;
-    if parts.len() > 1 && !matches!(parts[parts.len() - 2], "" | "." | "..") {
-        let p = downloads.join(parts[parts.len() - 2]).join(name);
-        if p.is_file() {
+    let folder = parts.len().checked_sub(2).map(|i| parts[i]).filter(|f| !matches!(*f, "" | "." | ".."));
+    let sized = |p: &Path| size == 0 || p.metadata().is_ok_and(|m| m.len() == size);
+    if let Some(f) = folder {
+        let p = downloads.join(f).join(name);
+        if p.is_file() && sized(&p) {
             return Some(p);
         }
     }
-    walkdir::WalkDir::new(downloads)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .find(|e| e.file_type().is_file() && e.file_name().to_string_lossy() == *name)
-        .map(|e| e.into_path())
+    let all = all.get_or_insert_with(|| {
+        walkdir::WalkDir::new(downloads).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path()).collect()
+    });
+    let last = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    all.iter()
+        .filter_map(|p| {
+            let here = last(p);
+            // (another name is taken for it only when it's the same size; the size is asked only of what may be it, as
+            // this may be a big folder on a network drive)
+            let exact = here == **name;
+            if !exact && !as_slskd_names(name, &here) && !renamed(name, &here) {
+                return None;
+            }
+            let sized = sized(p);
+            let same_folder = folder.is_some_and(|f| p.parent().is_some_and(|d| as_slskd_names(f, &last(d))));
+            ((exact || sized) && p.is_file()).then_some(((sized, same_folder, exact), p))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, p)| p.clone())
+}
+
+/// Is `here` this name as slskd writes it on Windows, `_` for each character a file name can't have there?
+fn as_slskd_names(name: &str, here: &str) -> bool {
+    name.chars().count() == here.chars().count()
+        && name.chars().zip(here.chars()).all(|(a, b)| a == b || (b == '_' && (r#":*?"<>|"#.contains(a) || a.is_control())))
+}
+
+/// Is `here` this name with slskd's number after it (the time, in 18 digits)?
+fn renamed(name: &str, here: &str) -> bool {
+    let split = |n: &str| match n.rsplit_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (n.to_string(), String::new()),
+    };
+    let ((stem, ext), (here, here_ext)) = (split(name), split(here));
+    ext == here_ext
+        && here.rsplit_once('_').is_some_and(|(s, n)| n.len() >= 15 && n.bytes().all(|b| b.is_ascii_digit()) && as_slskd_names(&stem, s))
+}
+
+/// A finished download not in slskd's folder this long after its end isn't there: seconds.
+const LOST_AFTER: i64 = 600;
+
+/// There's no folder to take downloads from, and as many songs as may be under way at once wait in it already: more
+/// would only fill slskd's disk, so Soulseek waits until there is one.
+fn no_folder(st: &AppState) -> bool {
+    let lost = st.soulseek_lost.lock().unwrap().len() as i64;
+    lost >= IN_FLIGHT && !st.cfg.slskd_downloads.as_deref().is_some_and(Path::is_dir)
+}
+
+/// What's wrong with slskd's downloads folder, when finished downloads can't be taken from it: for Podium and the log.
+pub fn folder_problem(st: &AppState) -> Option<String> {
+    let lost = st.soulseek_lost.lock().unwrap().len();
+    let lost = match lost {
+        0 => String::new(),
+        1 => "a song slskd has downloaded can't be found: ".into(),
+        n => format!("{n} songs slskd has downloaded can't be found: "),
+    };
+    match &st.cfg.slskd_downloads {
+        None => Some(format!("{lost}slskd_downloads isn't set (slskd's finished-downloads folder, as Conductor sees it), so downloads don't arrive")),
+        Some(d) if !d.is_dir() => Some(format!("{lost}slskd_downloads is {}, and that isn't a folder here, so downloads don't arrive", d.display())),
+        Some(d) if !lost.is_empty() => Some(format!("{lost}not in {} (slskd_downloads)", d.display())),
+        Some(_) => None,
+    }
 }
 
 /// Move finished songs into the music folder; retry failed ones elsewhere.
@@ -407,8 +475,14 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
     let transfers = sl.get("/transfers/downloads").await?;
     let queued: Vec<Req> = sqlx::query_as("SELECT * FROM request WHERE status = 'queued'").fetch_all(&st.db).await?;
     let upgrading: Vec<Upgrade> = sqlx::query_as(UPGRADE_SELECT).fetch_all(&st.db).await?;
+    // downloaded, but not in slskd's folder when it was looked for: filed as soon as it is
+    let lost: Vec<Req> = sqlx::query_as("SELECT * FROM request WHERE status = 'notfound' AND local_id IS NULL AND slsk_file IS NOT NULL")
+        .fetch_all(&st.db)
+        .await?;
+    let mut lost_now = HashSet::new();
     let mut known = HashSet::new();
     let mut moved = 0;
+    let mut folder = None;
     for u in transfers.as_array().into_iter().flatten() {
         let user = u["username"].as_str().unwrap_or("");
         for d in u["directories"].as_array().into_iter().flatten() {
@@ -419,16 +493,34 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
                     upgrade_transfer(st, sl, u, f).await?;
                     continue;
                 }
-                let Some(r) =
-                    queued.iter().find(|r| r.slsk_user.as_deref() == Some(user) && r.slsk_file.as_deref() == Some(file))
-                else {
+                let state = f["state"].as_str().unwrap_or("");
+                let is = |r: &&Req| r.slsk_user.as_deref() == Some(user) && r.slsk_file.as_deref() == Some(file);
+                let Some(r) = queued.iter().find(is).or_else(|| lost.iter().find(is).filter(|_| state.contains("Succeeded"))) else {
                     continue;
                 };
-                let state = f["state"].as_str().unwrap_or("");
                 let tid = f["id"].as_str().unwrap_or("");
                 let remove = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(tid));
                 if state.contains("Succeeded") {
-                    let Some(src) = st.cfg.slskd_downloads.as_deref().and_then(|d| locate(d, file)) else { continue };
+                    let size = f["size"].as_u64().unwrap_or(0);
+                    let Some(src) = st.cfg.slskd_downloads.as_deref().and_then(|d| locate_in(d, file, size, &mut folder)) else {
+                        if r.status == "queued" && is_lost(st, f, r.since) {
+                            // not looked for again by itself (from someone else it would end the same way), and it no
+                            // longer holds a place other songs wait for
+                            let mut tried = r.tried();
+                            tried.push(user.to_string());
+                            sqlx::query("UPDATE request SET status = 'notfound', found = 1, tried_json = ? WHERE key = ?")
+                                .bind(serde_json::to_string(&tried)?)
+                                .bind(&r.key)
+                                .execute(&st.db)
+                                .await?;
+                            warn!(song = %r.title, file, "slskd has downloaded it, but it isn't in {} (slskd_downloads)",
+                                st.cfg.slskd_downloads.as_deref().map_or("a folder: none is set".into(), |d| d.display().to_string()));
+                        }
+                        if r.status == "notfound" || is_lost(st, f, r.since) {
+                            lost_now.insert(r.key.clone());
+                        }
+                        continue;
+                    };
                     tag_into_album(st, &r.key, &src).await;
                     match file_it(st, r, &src).await {
                         Ok(rel) => {
@@ -463,6 +555,7 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
             }
         }
     }
+    *st.soulseek_lost.lock().unwrap() = lost_now;
     for u in &upgrading {
         if now() - u.up_since.unwrap_or(0) > 600
             && !known.contains(&(u.up_user.clone().unwrap_or_default(), u.up_file.clone().unwrap_or_default()))
@@ -485,6 +578,13 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
         }
     }
     Ok(moved)
+}
+
+/// Has this finished download (slskd's `f`, asked for at `since`) been over so long that its file isn't coming? (slskd
+/// moves it into its folder at the end; a big one to another disk takes a moment.)
+fn is_lost(st: &AppState, f: &Value, since: i64) -> bool {
+    let over = f["endedAt"].as_str().and_then(crate::db::parse_iso).unwrap_or(0).max(since);
+    now() - over > if st.cfg.slskd_fast_test { 1 } else { LOST_AFTER }
 }
 
 /// The library songs are filed into (the first one, unless `import_library` names another).
@@ -538,7 +638,6 @@ pub(crate) async fn tag_into_album(st: &AppState, key: &str, src: &Path) {
 
 pub(crate) fn write_album_tags(path: &Path, into: &super::albums::FiledInto) -> Result<()> {
     use lofty::{
-        config::WriteOptions,
         prelude::*,
         tag::{ItemKey, Tag},
     };
@@ -567,8 +666,7 @@ pub(crate) fn write_album_tags(path: &Path, into: &super::albums::FiledInto) -> 
     if let Some(g) = &into.genre {
         tag.set_genre(g.clone());
     }
-    tag.save_to_path(path, WriteOptions::default())?;
-    Ok(())
+    crate::tags::write::save(tag, path)
 }
 
 /// Move a file to `dst` (which isn't there). From another drive it's copied under a hidden name beside `dst` and
@@ -752,6 +850,11 @@ pub async fn worker(st: Arc<AppState>) {
     info!("downloads: songs asked for come from {}", order.iter().map(|s| s.name()).collect::<Vec<_>>().join(", then "));
     let sl = super::requests::slskd(&st);
     let lidarr = if sl.is_some() { super::lidarr::configured(&st) } else { None };
+    if sl.is_some()
+        && let Some(why) = folder_problem(&st)
+    {
+        warn!("Soulseek: {why}");
+    }
     if lidarr.is_some() {
         info!("Lidarr's wanted albums are fetched from Soulseek too");
     }
@@ -787,18 +890,28 @@ pub async fn worker(st: Arc<AppState>) {
                 break;
             }
             if let Some(sl) = sl.as_ref().filter(|_| nap < left) {
-                match check_transfers(&st, sl).await {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        if let Err(e) = adopt(&st).await {
-                            warn!("downloads: {e:#}");
-                        }
-                    }
-                    Err(e) => tracing::debug!("looking at the downloads under way: {e:#}"),
-                }
+                quick_look(&st, sl).await;
             }
         }
     }
+}
+
+/// File the downloads that are over, and take them into the library.
+async fn quick_look(st: &AppState, sl: &Slskd) {
+    match check_transfers(st, sl).await {
+        Ok(0) => {}
+        Ok(_) => {
+            if let Err(e) = adopt(st).await {
+                warn!("downloads: {e:#}");
+            }
+        }
+        Err(e) => tracing::debug!("looking at the downloads under way: {e:#}"),
+    }
+}
+
+/// Songs asked for since then (seconds) that wait to be looked for, the last one first.
+pub(crate) async fn asked_since(st: &AppState, since: i64) -> Result<Vec<Req>> {
+    Ok(sqlx::query_as("SELECT * FROM request WHERE status = 'retry' AND asked_at >= ? ORDER BY asked_at DESC LIMIT 50").bind(since).fetch_all(&st.db).await?)
 }
 
 /// How often a download that began a moment ago is looked at between the worker's rounds.
@@ -835,6 +948,7 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
     if soulseek.is_none() && direct.is_empty() {
         return Ok(());
     }
+    let began = now();
     let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
     // songs asked for most recently first (that's what someone is waiting for)
     let mut waiting: Vec<Req> =
@@ -852,10 +966,12 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
         .await?;
         waiting.extend(more);
     }
-    let mut soul_left = if soulseek.is_some() { (IN_FLIGHT - in_flight).max(0) } else { 0 };
+    let mut soul_left = if soulseek.is_some() && !no_folder(st) { (IN_FLIGHT - in_flight).max(0) } else { 0 };
     let mut direct_left = DIRECT_A_ROUND;
     let mut idle = in_flight == 0;
-    for r in waiting {
+    let mut seen: HashSet<String> = waiting.iter().map(|r| r.key.clone()).collect();
+    let mut waiting: VecDeque<Req> = waiting.into();
+    while let Some(r) = waiting.pop_front() {
         let soul = soulseek.filter(|_| soul_left > 0 && r.due_at(Source::Soulseek));
         let ask: Vec<Source> = if direct_left > 0 { direct.iter().copied().filter(|s| r.due_at(*s)).collect() } else { vec![] };
         if soul.is_none() && ask.is_empty() {
@@ -871,11 +987,25 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
             warn!(song = %r.title, "Soulseek search failed: {e:#}");
             break;
         }
+        // a round of many songs takes minutes: a song asked for meanwhile comes next (someone is waiting for it), and
+        // what has finished downloading is filed
+        for r in asked_since(st, began).await?.into_iter().rev() {
+            if seen.insert(r.key.clone()) {
+                waiting.push_front(r);
+            }
+        }
+        if let Some(sl) = soulseek
+            && fresh_downloads(st).await
+        {
+            quick_look(st, sl).await;
+        }
     }
     // nothing else to do: look for a better copy of one song
     if let Some(sl) = soulseek
         && idle
         && st.cfg.upgrades
+        && st.cfg.slskd_downloads.is_some()
+        && st.soulseek_lost.lock().unwrap().is_empty() // (a better copy would be lost the same way)
     {
         let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'upgrading'").fetch_one(&st.db).await?;
         if busy == 0
@@ -1070,7 +1200,13 @@ async fn upgrade_transfer(st: &AppState, sl: &Slskd, u: &Upgrade, f: &Value) -> 
     let remove = format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(f["id"].as_str().unwrap_or("")));
     if state.contains("Succeeded") {
         let file = u.up_file.clone().unwrap_or_default();
-        let Some(src) = st.cfg.slskd_downloads.as_deref().and_then(|d| locate(d, &file)) else { return Ok(()) };
+        let size = f["size"].as_u64().unwrap_or(0);
+        let Some(src) = st.cfg.slskd_downloads.as_deref().and_then(|d| locate(d, &file, size)) else {
+            if is_lost(st, f, u.up_since.unwrap_or(0)) {
+                upgrade_over(st, &u.req.key, "slskd has the better copy, but it isn't in slskd_downloads").await?;
+            }
+            return Ok(());
+        };
         tag_into_album(st, &u.req.key, &src).await;
         match swap_in(st, u, &src).await {
             Ok(rel) => {
@@ -1245,9 +1381,16 @@ mod tests {
         let downloads = tmp.path().join("downloads");
         std::fs::create_dir_all(downloads.join("Album")).unwrap();
         std::fs::write(tmp.path().join("Song.flac"), b"not a download").unwrap();
-        assert_eq!(locate(&downloads, r"Music\..\Song.flac"), None);
+        assert_eq!(locate(&downloads, r"Music\..\Song.flac", 0), None);
         std::fs::write(downloads.join("Album/Song.flac"), b"x").unwrap();
-        assert_eq!(locate(&downloads, r"Music\..\Song.flac"), Some(downloads.join("Album/Song.flac")));
-        assert_eq!(locate(&downloads, r"Music\Album\Song.flac"), Some(downloads.join("Album/Song.flac")));
+        assert_eq!(locate(&downloads, r"Music\..\Song.flac", 0), Some(downloads.join("Album/Song.flac")));
+        assert_eq!(locate(&downloads, r"Music\Album\Song.flac", 0), Some(downloads.join("Album/Song.flac")));
+        // slskd's own names: a number after it when the name was taken, "_" for what Windows can't have
+        std::fs::write(downloads.join("Album/Song_638712345678901234.flac"), b"the new one").unwrap();
+        assert_eq!(locate(&downloads, r"Music\Album\Song.flac", 11), Some(downloads.join("Album/Song_638712345678901234.flac")));
+        std::fs::write(downloads.join("Album/Who_.flac"), b"who").unwrap();
+        assert_eq!(locate(&downloads, r"Music\Album\Who?.flac", 3), Some(downloads.join("Album/Who_.flac")));
+        assert_eq!(locate(&downloads, r"Music\Album\Who?.flac", 4), None, "another file");
+        assert_eq!(locate(&downloads, r"Music\Album\Whom.flac", 3), None);
     }
 }

@@ -10,6 +10,7 @@
 pub mod clean;
 pub mod problems;
 pub mod suggest;
+pub(crate) mod write;
 
 use std::{collections::HashMap, path::Path};
 
@@ -19,7 +20,7 @@ use tracing::{info, warn};
 
 use crate::{
     api::AppState,
-    db::{Db, now},
+    db::{Db, now, random_id, stable_id},
     library::{self, Meta},
     live::Audience,
 };
@@ -132,6 +133,13 @@ pub async fn kept_here(db: &Db, library_id: i64) -> Result<HashMap<String, Patch
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().filter_map(|(rel, f)| Some((rel, serde_json::from_str(&f).ok()?))).collect())
+}
+
+/// The details kept in the database for one song, when its file couldn't be written.
+pub async fn kept_for(tx: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Patch>> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT fields_json FROM tag_edit WHERE track_id = ? AND in_file = 0").bind(id).fetch_optional(tx).await?;
+    Ok(row.and_then(|f| serde_json::from_str(&f).ok()))
 }
 
 /// Details put over what a file's tags said, the way they'd read had they been written into it.
@@ -253,7 +261,7 @@ fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
 
 /// Write these details into the file's tags (null takes a field out). Everything else in the tag stays.
 fn write_file(path: &Path, p: &Patch) -> Result<()> {
-    use lofty::{config::WriteOptions, file::TaggedFileExt as _, prelude::*};
+    use lofty::{file::TaggedFileExt as _, prelude::*};
     let mut tf = open(path)?;
     let tag = tf.primary_tag_mut().ok_or_else(|| anyhow!("this kind of file has no tags to write"))?;
     for (k, v) in p {
@@ -307,7 +315,7 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
             _ => {}
         }
     }
-    tag.save_to_path(path, WriteOptions::default()).with_context(|| format!("writing the tags of {}", path.display()))?;
+    write::save(tag, path).with_context(|| format!("writing the tags of {}", path.display()))?;
     Ok(())
 }
 
@@ -406,42 +414,79 @@ async fn settle(st: &AppState, ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// An album whose every song was moved to a new name keeps its id (and so its heart, rating and plays): the new
-/// name is tied to the old id, as ids carried over from another server are. Not when the new name is an album that
-/// was already there (then the songs have joined it).
-async fn keep_album_id(st: &AppState, old: &str, moved: &[String]) -> Result<()> {
-    let Some(first) = moved.first() else { return Ok(()) };
-    let new: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(first).fetch_optional(&st.db).await?;
-    let Some(new) = new.filter(|n| n != old) else { return Ok(()) };
+async fn album_of(db: &Db, song: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(song).fetch_optional(db).await?)
+}
+
+/// What an album's id is made from.
+async fn album_key_of(db: &Db, album: &str) -> Result<Option<String>> {
+    let row: Option<(String, String)> = sqlx::query_as("SELECT name, artist_name FROM album WHERE id = ?").bind(album).fetch_optional(db).await?;
+    Ok(row.map(|(name, artist)| library::album_key(&artist, &name)))
+}
+
+/// The id for a name that the album `renamed` had: an album that has it later is another one.
+fn freed_id(key: &str, renamed: &str) -> String {
+    stable_id("album", &format!("{key}\u{1f}{renamed}"))
+}
+
+/// A song went back to the name its album had before it was renamed (undone, or typed in): once the last of them has,
+/// it's the album it was, with its id.
+async fn album_is_back(st: &AppState, was_in: &str, song: &str) -> Result<()> {
+    let Some(new) = album_of(&st.db, song).await?.filter(|n| n != was_in) else { return Ok(()) };
+    if album_key_of(&st.db, &new).await?.is_none_or(|k| freed_id(&k, was_in) != new) {
+        return Ok(());
+    }
+    // (someone hearted or rated the songs that were back already: that album stays)
+    let (there, kept): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM track WHERE album_id = ?1 AND missing_since IS NULL),
+                (SELECT COUNT(*) FROM annotation WHERE item_kind = 'album' AND item_id = ?1)",
+    )
+    .bind(&new)
+    .fetch_one(&st.db)
+    .await?;
+    if kept > 0 { Ok(()) } else { keep_album_id(st, was_in, &new, there).await }
+}
+
+/// An album whose every song was moved to a new name (`moved` of them, to the album `new`) keeps its id (and so its
+/// heart, rating and plays): the new name is tied to the old id, as ids carried over from another server are, and
+/// the old name to an id of its own. Not when the new name is an album that was already there (then the songs have
+/// joined it).
+async fn keep_album_id(st: &AppState, old: &str, new: &str, moved: i64) -> Result<()> {
+    if new == old {
+        return Ok(());
+    }
     let (there, left): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM track WHERE album_id = ?1 AND missing_since IS NULL),
                 (SELECT COUNT(*) FROM track WHERE album_id = ?2 AND missing_since IS NULL)",
     )
-    .bind(&new)
+    .bind(new)
     .bind(old)
     .fetch_one(&st.db)
     .await?;
-    if there != moved.len() as i64 || left != 0 {
+    if there != moved || left != 0 {
         return Ok(());
     }
-    let row: Option<(String, String)> = sqlx::query_as("SELECT name, artist_name FROM album WHERE id = ?").bind(&new).fetch_optional(&st.db).await?;
-    let Some((name, artist)) = row else { return Ok(()) };
+    let Some(key) = album_key_of(&st.db, new).await? else { return Ok(()) };
+    let mut ties = vec![(key.clone(), old.to_string())];
+    if let Some(freed) = album_key_of(&st.db, old).await?.filter(|k| *k != key) {
+        let id = freed_id(&freed, old);
+        let used: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track WHERE album_id = ?").bind(&id).fetch_one(&st.db).await?;
+        ties.push((freed, if used == 0 { id } else { random_id() }));
+    }
     let mut tx = st.db.begin().await?;
-    sqlx::query("INSERT OR REPLACE INTO id_override (kind, key, id) VALUES ('album', ?, ?)")
-        .bind(library::album_key(&artist, &name))
-        .bind(old)
-        .execute(&mut *tx)
-        .await?;
+    for (key, id) in ties {
+        sqlx::query("INSERT OR REPLACE INTO id_override (kind, key, id) VALUES ('album', ?, ?)").bind(key).bind(id).execute(&mut *tx).await?;
+    }
     sqlx::query(
         "UPDATE album SET (name, sort_name, artist_id, artist_name, year, genre) =
             (SELECT name, sort_name, artist_id, artist_name, year, genre FROM album WHERE id = ?1) WHERE id = ?2",
     )
-    .bind(&new)
+    .bind(new)
     .bind(old)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE track SET album_id = ?1 WHERE album_id = ?2").bind(old).bind(&new).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM album WHERE id = ?").bind(&new).execute(&mut *tx).await?;
+    sqlx::query("UPDATE track SET album_id = ?1 WHERE album_id = ?2").bind(old).bind(new).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM album WHERE id = ?").bind(new).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -510,10 +555,13 @@ pub async fn set(st: &AppState, by: &str, id: &str, given: &Patch, whole_album: 
         // (only when this song moved too, and with every other song of the album)
         let all: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track WHERE album_id = ? AND missing_since IS NULL").bind(&s.album_id).fetch_one(&st.db).await?;
         if all == 0
-            && let Err(e) = keep_album_id(st, &s.album_id, &out.ids).await
+            && let Some(new) = album_of(&st.db, &s.id).await?
+            && let Err(e) = keep_album_id(st, &s.album_id, &new, out.ids.len() as i64).await
         {
             warn!(album = %s.album, "a renamed album didn't keep its id: {e:#}");
         }
+    } else if !whole_album && !out.ids.is_empty() {
+        album_is_back(st, &s.album_id, &s.id).await?;
     }
     settle(st, &out.ids).await?;
     if out.ids.is_empty() {
@@ -546,6 +594,7 @@ pub async fn undo(st: &AppState, by: &str, id: &str) -> Result<(), Refusal> {
     sqlx::query("DELETE FROM tag_edit WHERE track_id = ?").bind(id).execute(&st.db).await?;
     let root = root(st, s.library_id).ok_or(Refusal::NotFound)?;
     library::reread_file(&st.db, s.library_id, &root, &s.rel_path, None).await?;
+    album_is_back(st, &s.album_id, &s.id).await?;
     info!(song = %format!("{} - {}", s.artist, s.title), file = %s.rel_path, by = %by, "details changed back");
     settle(st, std::slice::from_ref(&s.id)).await?;
     Ok(())
