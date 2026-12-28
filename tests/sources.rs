@@ -487,3 +487,116 @@ async fn through_the_proxy_when_there_is_one() {
     let log = s.log("ytdlp.log");
     assert!(log.lines().count() == 3 && log.lines().all(|r| r.contains("--proxy http://127.0.0.1:9")), "{log}");
 }
+
+/// slskd, logged in, that has nothing: what it's searched for, in order, a search taking `ms`; and its downloads.
+#[derive(Default)]
+struct Soulseek {
+    ms: AtomicUsize,
+    searches: Mutex<Vec<String>>,
+    transfers: Mutex<Vec<Value>>,
+}
+
+impl Soulseek {
+    async fn start(self: &Arc<Self>) -> String {
+        use axum::{extract::Request, response::IntoResponse};
+        let me = self.clone();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |req: Request| {
+            let me = me.clone();
+            async move {
+                let (m, path) = (req.method().clone(), req.uri().path().to_string());
+                let body = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+                let v = match (m.as_str(), path.as_str()) {
+                    (_, "/api/v0/application") => json!({ "server": { "isLoggedIn": true } }),
+                    ("POST", "/api/v0/searches") => {
+                        let asked: Value = serde_json::from_slice(&body).unwrap();
+                        me.searches.lock().unwrap().push(asked["searchText"].as_str().unwrap().to_string());
+                        tokio::time::sleep(Duration::from_millis(me.ms.load(Ordering::SeqCst) as u64)).await;
+                        json!({})
+                    }
+                    ("GET", p) if p.ends_with("/responses") => json!([]),
+                    ("GET", p) if p.starts_with("/api/v0/searches/") => json!({ "isComplete": true }),
+                    ("GET", "/api/v0/transfers/downloads") => json!([{ "username": "peer", "directories": [{ "files": *me.transfers.lock().unwrap() }] }]),
+                    ("DELETE", p) if p.starts_with("/api/v0/transfers/") => {
+                        me.transfers.lock().unwrap().retain(|t| !p.ends_with(&format!("/{}", t["id"].as_str().unwrap())));
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                axum::Json(v).into_response()
+            }
+        });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    }
+
+    /// The songs looked for (the last word of each search), each once, in order.
+    fn order(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for q in self.searches.lock().unwrap().iter() {
+            let song = q.split(' ').next_back().unwrap().to_string();
+            if out.last() != Some(&song) {
+                out.push(song);
+            }
+        }
+        out
+    }
+}
+
+#[tokio::test]
+async fn a_song_asked_for_during_a_round_comes_next() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let slskd = Arc::new(Soulseek::default());
+    slskd.ms.store(300, Ordering::SeqCst);
+    let base = slskd.start().await;
+    let s = Server::start(|c, tools| {
+        c.slskd_url = Some(base.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_downloads = Some(tools.join("complete"));
+    })
+    .await;
+    // an album's worth of songs, asked for a moment ago; and one whose download is under way
+    let mut tx = s.st.db.begin().await.unwrap();
+    for n in 1..=6 {
+        sqlx::query("INSERT INTO request (key, title, artists_json, duration_ms, asked_at) VALUES (?, ?, '[\"Beta\"]', 2000, ?)")
+            .bind(format!("dz-t-{n}"))
+            .bind(format!("Song{n}x"))
+            .bind(db::now() - 60)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO request (key, title, artists_json, duration_ms, asked_at, status, slsk_user, slsk_file, since)
+         VALUES ('dz-t-50', 'Coming', '[\"Beta\"]', 2000, 5, 'queued', 'peer', 'Beta\\Second\\Coming.flac', ?)",
+    )
+    .bind(db::now())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    s.st.acquire_wake.notify_one();
+    for _ in 0..100 {
+        if !slskd.searches.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // the round is at its first song: another is asked for, and the download is over
+    tone(&s.tools.join("complete/Second/Coming.flac"), &[("title", "Coming"), ("artist", "Beta")]);
+    slskd.transfers.lock().unwrap().push(json!({ "id": "t50", "filename": r"Beta\Second\Coming.flac", "state": "Completed, Succeeded" }));
+    s.ask("dz-t-99", "Song99x", "Beta", "", None).await;
+    s.arrived("dz-t-50").await;
+    let looked = slskd.order().len();
+    assert!(looked < 6, "the finished download waited for the whole round ({looked} songs looked for)");
+    for _ in 0..200 {
+        if slskd.order().contains(&"Song99x".to_string()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(slskd.order().iter().position(|x| x == "Song99x"), Some(1), "{:?}", slskd.order());
+}

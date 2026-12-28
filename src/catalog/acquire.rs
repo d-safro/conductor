@@ -13,7 +13,7 @@
 //! hearts, plays and playlists. Only songs in `Songs/` (filed by Conductor), never Lidarr's album folders.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -787,18 +787,28 @@ pub async fn worker(st: Arc<AppState>) {
                 break;
             }
             if let Some(sl) = sl.as_ref().filter(|_| nap < left) {
-                match check_transfers(&st, sl).await {
-                    Ok(0) => {}
-                    Ok(_) => {
-                        if let Err(e) = adopt(&st).await {
-                            warn!("downloads: {e:#}");
-                        }
-                    }
-                    Err(e) => tracing::debug!("looking at the downloads under way: {e:#}"),
-                }
+                quick_look(&st, sl).await;
             }
         }
     }
+}
+
+/// File the downloads that are over, and take them into the library.
+async fn quick_look(st: &AppState, sl: &Slskd) {
+    match check_transfers(st, sl).await {
+        Ok(0) => {}
+        Ok(_) => {
+            if let Err(e) = adopt(st).await {
+                warn!("downloads: {e:#}");
+            }
+        }
+        Err(e) => tracing::debug!("looking at the downloads under way: {e:#}"),
+    }
+}
+
+/// Songs asked for since then (seconds) that wait to be looked for, the last one first.
+pub(crate) async fn asked_since(st: &AppState, since: i64) -> Result<Vec<Req>> {
+    Ok(sqlx::query_as("SELECT * FROM request WHERE status = 'retry' AND asked_at >= ? ORDER BY asked_at DESC LIMIT 50").bind(since).fetch_all(&st.db).await?)
 }
 
 /// How often a download that began a moment ago is looked at between the worker's rounds.
@@ -835,6 +845,7 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
     if soulseek.is_none() && direct.is_empty() {
         return Ok(());
     }
+    let began = now();
     let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
     // songs asked for most recently first (that's what someone is waiting for)
     let mut waiting: Vec<Req> =
@@ -855,7 +866,9 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
     let mut soul_left = if soulseek.is_some() { (IN_FLIGHT - in_flight).max(0) } else { 0 };
     let mut direct_left = DIRECT_A_ROUND;
     let mut idle = in_flight == 0;
-    for r in waiting {
+    let mut seen: HashSet<String> = waiting.iter().map(|r| r.key.clone()).collect();
+    let mut waiting: VecDeque<Req> = waiting.into();
+    while let Some(r) = waiting.pop_front() {
         let soul = soulseek.filter(|_| soul_left > 0 && r.due_at(Source::Soulseek));
         let ask: Vec<Source> = if direct_left > 0 { direct.iter().copied().filter(|s| r.due_at(*s)).collect() } else { vec![] };
         if soul.is_none() && ask.is_empty() {
@@ -870,6 +883,18 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
         if let Err(e) = get(st, soul, &ask, order, &r).await {
             warn!(song = %r.title, "Soulseek search failed: {e:#}");
             break;
+        }
+        // a round of many songs takes minutes: a song asked for meanwhile comes next (someone is waiting for it), and
+        // what has finished downloading is filed
+        for r in asked_since(st, began).await?.into_iter().rev() {
+            if seen.insert(r.key.clone()) {
+                waiting.push_front(r);
+            }
+        }
+        if let Some(sl) = soulseek
+            && fresh_downloads(st).await
+        {
+            quick_look(st, sl).await;
         }
     }
     // nothing else to do: look for a better copy of one song

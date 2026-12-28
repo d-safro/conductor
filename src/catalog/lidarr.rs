@@ -336,7 +336,8 @@ pub async fn tick(st: &AppState, sl: &Slskd, lid: &Lidarr, last_wanted: &mut i64
     if !st.cfg.slskd_fast_test && now() - *last_wanted < gap {
         return Ok(());
     }
-    *last_wanted = now();
+    let began = now();
+    *last_wanted = began;
     take_wanted(st, lid).await?;
     let waiting: Vec<Grab> = sqlx::query_as("SELECT * FROM lidarr_grab WHERE status = 'retry' ORDER BY last_search LIMIT ?")
         .bind(st.cfg.lidarr_albums_per_run.max(1))
@@ -345,6 +346,10 @@ pub async fn tick(st: &AppState, sl: &Slskd, lid: &Lidarr, last_wanted: &mut i64
     for g in waiting.into_iter().filter(|g| now() - g.last_search >= retry_wait(g)) {
         if crate::vpn::paused(st) {
             break; // the VPN went down during this round
+        }
+        if super::acquire::asked_since(st, began).await.is_ok_and(|l| !l.is_empty()) {
+            *last_wanted = 0; // a song someone waits for goes first, the other albums after it
+            break;
         }
         if let Err(e) = look_for(st, sl, lid, &g).await {
             warn!(album = %g.title, "Lidarr album search failed: {e:#}");
