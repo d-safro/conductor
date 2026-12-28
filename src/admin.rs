@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
@@ -49,7 +49,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/admin", get(page))
         .route("/admin/", get(page))
-        .route("/admin/api/login", post(login))
+        .route("/admin/api/login", post(login).layer(DefaultBodyLimit::max(auth::LOGIN_BODY)))
         .route("/admin/api/logout", post(logout))
         .route("/admin/api/settings", get(settings).post(set_setting))
         .route("/admin/api/status", get(status))
@@ -150,7 +150,7 @@ async fn login(
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(u)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("admin", &ip, &b.username);
+        st.login_fails.failed("admin", &ip, &b.username, auth::is_account(&st.db, &b.username).await);
         return err(StatusCode::UNAUTHORIZED, "Wrong username or password");
     };
     st.login_fails.clear("admin", &ip, &b.username);

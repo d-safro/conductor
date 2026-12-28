@@ -29,7 +29,8 @@ const TOKEN_HOURS: i64 = 48;
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/auth/login", post(login))
+        // (a name and a password: nobody is signed in yet, so not the pictures' 15 MB)
+        .route("/auth/login", post(login).layer(DefaultBodyLimit::max(auth::LOGIN_BODY)))
         .route("/api/playlist", get(list).post(create))
         .route("/api/playlist/{id}", get(read).put(update).delete(remove))
         .route("/api/playlist/{id}/image", post(set_image).delete(delete_image))
@@ -57,7 +58,7 @@ async fn login(
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(user)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("app", &ip, &b.username);
+        st.login_fails.failed("app", &ip, &b.username, auth::is_account(&st.db, &b.username).await);
         return err(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
     st.login_fails.clear("app", &ip, &b.username);

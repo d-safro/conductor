@@ -437,7 +437,8 @@ pub(crate) async fn app_login(st: &AppState, ip: &str, creds: Credentials<'_>) -
         }
         Err(e) => {
             if matches!(e, LoginError::Wrong | LoginError::InvalidKey) {
-                st.login_fails.failed("app", ip, &who);
+                let real = matches!(e, LoginError::Wrong) && auth::is_account(&st.db, &who).await;
+                st.login_fails.failed("app", ip, &who, real);
             }
             Err(Some(e))
         }

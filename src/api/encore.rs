@@ -335,7 +335,7 @@ pub async fn pair_approve(c: &Ctx) -> Result<Reply, ApiError> {
         expire_pairs(&mut g);
         let Some(p) = g.pairs.values_mut().find(|p| p.code == code && p.login.is_none()) else {
             drop(g);
-            c.st.login_fails.failed("pair", "", &c.user.id);
+            c.st.login_fails.failed("pair", "", &c.user.id, true);
             return Err(ApiError::new(70, "That code isn't right, or it has run out. Check the code on the computer."));
         };
         let mut l = Map::new();

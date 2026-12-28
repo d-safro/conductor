@@ -5036,6 +5036,24 @@ async fn wrong_passwords_are_limited() {
 }
 
 #[tokio::test]
+async fn signing_in_takes_a_small_body_only() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    for (path, ok) in [("/auth/login", 200), ("/admin/api/login", 200)] {
+        let login = |user: String| {
+            let rq = s.http.post(format!("{}{path}", s.base)).header("x-conductor", "1").json(&serde_json::json!({"username": user, "password": PASS}));
+            async move { rq.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(login("x".repeat(100_000)).await, 413, "{path}");
+        assert_eq!(login("x".repeat(1000)).await, 401, "{path}");
+        assert_eq!(login(USER.into()).await, ok, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn shares_work_without_an_account() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");

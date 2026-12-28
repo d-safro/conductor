@@ -113,46 +113,114 @@ pub async fn user_by_name(db: &Db, name: &str) -> Result<Option<User>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {USER_COLS} FROM user WHERE name = ?"))).bind(name).fetch_optional(db).await?)
 }
 
-/// The user, if this is their password (for sign-ins that send the password itself).
 /// Wrong passwords, counted per user per address. Past the limit, that user is refused from that address until
 /// the oldest wrong try is `THROTTLE_MS` old. A right password from there clears the count, so a device with an
 /// old saved password can't lock out the rest.
+///
+/// What it keeps has a ceiling, whatever is sent: names are kept as a hash, and each table has a size. A full
+/// table never lets go of a real account's block: more addresses are then counted together, per account.
 #[derive(Default)]
-pub struct Throttle(std::sync::Mutex<std::collections::HashMap<String, Vec<i64>>>);
+pub struct Throttle(std::sync::Mutex<Fails>);
 
 pub const THROTTLE_MS: i64 = 15 * 60_000;
 /// Wrong tries allowed per 15 minutes on the admin page, and from apps (which retry more on their own).
 pub const ADMIN_TRIES: usize = 10;
 pub const APP_TRIES: usize = 30;
+/// Entries each table keeps, and tries each entry does (no limit is higher than APP_TRIES).
+const THROTTLE_ENTRIES: usize = 10_000;
+const THROTTLE_KEPT: usize = APP_TRIES;
+
+/// The largest sign-in (a name and a password as JSON), in bytes.
+pub const LOGIN_BODY: usize = 16 << 10;
+
+type FailKey = [u8; 16];
+
+#[derive(Default)]
+struct Fails {
+    /// accounts that exist, per address
+    accounts: std::collections::HashMap<FailKey, Vec<i64>>,
+    /// once `accounts` is full: an account's tries from every address that isn't in it (one entry an account)
+    rest: std::collections::HashMap<FailKey, Vec<i64>>,
+    /// names nobody has, and API keys that aren't valid: counted too, so the answers don't tell which names exist,
+    /// but there's nothing to guess, so these can go when there are too many
+    others: std::collections::HashMap<FailKey, Vec<i64>>,
+    swept_ms: i64,
+}
+
+fn count_try(m: &mut std::collections::HashMap<FailKey, Vec<i64>>, key: FailKey, now: i64) {
+    let v = m.entry(key).or_default();
+    if v.len() >= THROTTLE_KEPT {
+        v.remove(0);
+    }
+    v.push(now);
+}
 
 impl Throttle {
-    fn key(scope: &str, ip: &str, user: &str) -> String {
-        format!("{scope}\n{ip}\n{}", user.to_lowercase())
+    fn key(scope: &str, ip: &str, user: &str) -> FailKey {
+        // one home (or one stranger) has a whole /64 of IPv6 addresses to choose from: they count as one
+        let ip = match ip.parse() {
+            Ok(std::net::IpAddr::V6(a)) if a.to_ipv4_mapped().is_none() => {
+                let s = a.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::", s[0], s[1], s[2], s[3])
+            }
+            _ => ip.to_string(),
+        };
+        let h = Sha256::digest(format!("{scope}\n{ip}\n{}", user.to_lowercase()).as_bytes());
+        h[..16].try_into().expect("16 bytes")
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Fails> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn blocked(&self, scope: &str, ip: &str, user: &str, max: usize) -> bool {
-        let now = db::now_ms();
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match g.get_mut(&Self::key(scope, ip, user)) {
-            Some(v) => {
-                v.retain(|t| now - t < THROTTLE_MS);
-                v.len() >= max
-            }
-            None => false,
-        }
+        let (now, key) = (db::now_ms(), Self::key(scope, ip, user));
+        let g = self.lock();
+        let v = g.accounts.get(&key).or_else(|| g.others.get(&key)).or_else(|| g.rest.get(&Self::key(scope, "*", user)));
+        v.is_some_and(|v| v.iter().filter(|t| now - **t < THROTTLE_MS).count() >= max)
     }
-    pub fn failed(&self, scope: &str, ip: &str, user: &str) {
-        let now = db::now_ms();
-        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        g.entry(Self::key(scope, ip, user)).or_default().push(now);
-        if g.len() > 10_000 {
-            g.retain(|_, v| v.last().is_some_and(|t| now - t < THROTTLE_MS));
+    /// `real`: there is such an account.
+    pub fn failed(&self, scope: &str, ip: &str, user: &str, real: bool) {
+        let (now, key) = (db::now_ms(), Self::key(scope, ip, user));
+        let mut g = self.lock();
+        let g = &mut *g;
+        let over = |v: &Vec<i64>| v.last().is_none_or(|t| now - t >= THROTTLE_MS);
+        if !real {
+            if g.others.len() >= THROTTLE_ENTRIES && !g.others.contains_key(&key) {
+                g.others.clear();
+            }
+            return count_try(&mut g.others, key, now);
         }
+        if g.accounts.len() >= THROTTLE_ENTRIES && !g.accounts.contains_key(&key) {
+            // (looked through once a second at most: it's a long list, and whoever fills it asks often)
+            if now - g.swept_ms >= 1000 {
+                g.swept_ms = now;
+                g.accounts.retain(|_, v| !over(v));
+                g.rest.retain(|_, v| !over(v));
+            }
+            if g.accounts.len() >= THROTTLE_ENTRIES {
+                return count_try(&mut g.rest, Self::key(scope, "*", user), now);
+            }
+        }
+        count_try(&mut g.accounts, key, now)
     }
     pub fn clear(&self, scope: &str, ip: &str, user: &str) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&Self::key(scope, ip, user));
+        let key = Self::key(scope, ip, user);
+        let mut g = self.lock();
+        g.accounts.remove(&key);
+        g.others.remove(&key);
+    }
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        let g = self.lock();
+        [&g.accounts, &g.rest, &g.others].iter().flat_map(|m| m.iter()).map(|(k, v)| k.len() + v.capacity() * 8 + 48).sum()
     }
 }
 
+/// Is there an account of that name? (for `Throttle::failed`; not known: yes)
+pub async fn is_account(db: &Db, name: &str) -> bool {
+    user_by_name(db, name).await.map_or(true, |u| u.is_some())
+}
+
+/// The user, if this is their password (for sign-ins that send the password itself).
 pub async fn verify_password(db: &Db, s: &Secrets, name: &str, password: &str) -> Result<Option<User>> {
     let Some(u) = user_by_name(db, name).await? else { return Ok(None) };
     let real = s.decrypt(&u.password_enc)?;
@@ -243,4 +311,45 @@ pub async fn login(db: &Db, secrets: &Secrets, c: Credentials<'_>) -> Result<Use
 
 pub(crate) fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_wrong_sign_ins_stays_small_and_pushes_out_no_block() {
+        let t = Throttle::default();
+        for _ in 0..APP_TRIES {
+            t.failed("app", "192.0.2.1", "owner", true);
+        }
+        assert!(t.blocked("app", "192.0.2.1", "owner", APP_TRIES));
+        // names nobody has, some of them huge
+        for i in 0..25_000 {
+            let long = if i % 100 == 0 { 100_000 } else { 0 };
+            t.failed("app", "192.0.2.1", &format!("{i}{}", "x".repeat(long)), false);
+        }
+        assert!(t.bytes() < 8 << 20, "{} bytes", t.bytes());
+        assert!(t.blocked("app", "192.0.2.1", "owner", APP_TRIES), "a real block was pushed out by made-up names");
+        // a real name, from ever more addresses
+        for i in 0..25_000u32 {
+            t.failed("app", &std::net::Ipv4Addr::from(0x0a00_0000 + i).to_string(), "owner", true);
+        }
+        assert!(t.bytes() < 8 << 20, "{} bytes", t.bytes());
+        assert!(t.blocked("app", "192.0.2.1", "owner", APP_TRIES), "a real block was pushed out by many addresses");
+        // past what is kept, new addresses are counted together: no unlimited tries that way
+        assert!(t.blocked("app", "198.51.100.1", "owner", APP_TRIES));
+        // the one it's not about isn't refused
+        assert!(!t.blocked("app", "198.51.100.1", "someone", APP_TRIES));
+    }
+
+    #[test]
+    fn one_ipv6_network_counts_as_one_address() {
+        let t = Throttle::default();
+        for i in 0..APP_TRIES {
+            t.failed("app", &format!("2001:db8:1:2::{i:x}"), "owner", true);
+        }
+        assert!(t.blocked("app", "2001:db8:1:2:aaaa::1", "owner", APP_TRIES));
+        assert!(!t.blocked("app", "2001:db8:1:3::1", "owner", APP_TRIES));
+    }
 }
