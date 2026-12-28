@@ -21,6 +21,36 @@ What changed in each release, newest first. The full notes for each are on the
     finds and downloads it from YouTube Music at once, so it starts with no wait, also when it's skipped to. Nothing
     is kept or asked for by it, and no Soulseek download or torrent is begun for it.
 
+### Security
+- **Changing your own password needs the current one** (`currentPassword` of `changePassword` and `updateUser`), and
+  a changed password ends your other sign-ins. An Encore from before this can't change your own password any more; it
+  says so. Update the app, or use Podium or `conductor user passwd`.
+- API keys can be listed and removed: in Podium, with `conductor apikeys NAME [remove ID|all]`, or by an app
+  (`getApiKeys`, `deleteApiKey`). They stay valid when the password changes.
+- A flood of failed sign-ins can't fill the server's memory any more.
+- One device with an old password no longer locks out your other devices at the same address. Behind a proxy,
+  `trusted_proxies` (new, empty) names the proxies whose word Conductor takes for a caller's address.
+
+### Fixed
+- **Correcting a song's details can't ruin its sound any more.** With some files (an Opus or Ogg song with a big cover,
+  for one) the save damaged the music. The file is now written beside the old one and checked before it takes its place.
+- **A song whose file was renamed or moved keeps its hearts, plays and places in playlists**, and music copied to another
+  folder no longer shows every song twice.
+- An artist's or album's corrected capitals show in the lists, and an album renamed back has its old name again.
+- Another version of a song (live, acoustic, a remix, Part 2) is no longer taken for the song itself when importing or
+  syncing. One an earlier Spotify sync mixed up is looked up again at the next sync.
+- A song you heart while others are being looked for on Soulseek is looked for next, and finished downloads are
+  filed at once.
+- Soulseek downloads that aren't in the folder set as `slskd_downloads` say so and no longer stop the others; files
+  slskd renamed are found.
+- Moving from Navidrome 0.66 works.
+- In Docker, `TZ` works: the Daylist, mixes and stats go by your time zone. A compose file from an earlier setup needs
+  a `TZ` line.
+- `conductor` finds the data folder you chose in setup by itself. If yours isn't found, run `conductor setup server`
+  once and give the same folder.
+- Opening Encore again no longer repeats remote commands it already did, and remote control and guests' songs work
+  again right after the server restarts.
+
 ## 1.14.0 (2026-12-19)
 
 ### Added
