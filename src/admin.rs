@@ -325,11 +325,12 @@ async fn pick_list(State(st): State<Shared>, h: HeaderMap) -> Response {
         };
         let (u, f) = if status == "upgrading" { (up_user, up_file) } else { (user, file) };
         let (state, percent) = live.get(&(u.clone().unwrap_or_default(), f.clone().unwrap_or_default())).cloned().unwrap_or(("waiting".into(), 0.0));
+        let note = if group == "pick" || status == "upgrading" { requests::note(&st, &key, &status, manual, tried > 0) } else { "" };
         out.push(json!({
             "key": key, "title": title, "artist": names.join(", "), "album": album, "ms": ms, "status": status,
             "group": group, "found": found, "searches": searches,
             "query": requests::pick_query(&title, &names),
-            "note": if group == "pick" || status == "upgrading" { requests::note(&status, manual, tried > 0) } else { "" },
+            "note": note,
             "user": u, "file": f.as_deref().map(requests::file_name),
             "rel": rel, "state": state, "percent": percent.round(),
         }));

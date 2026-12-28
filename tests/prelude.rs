@@ -290,6 +290,7 @@ async fn docker_file_uses_the_same_settings() {
     let music = p.music.to_str().unwrap();
     assert!(text.contains(&format!("\"{music}:{music}")), "the music at the same place: {text}");
     assert!(text.contains(&format!("CONDUCTOR_CONFIG: \"{}\"", p.config.display())), "{text}");
+    assert!(text.contains("      TZ: \"${TZ:-"), "the time zone: {text}");
     if prelude::gluetun::has_docker() {
         let ok = std::process::Command::new("docker").args(["compose", "-f"]).arg(&compose).args(["config", "-q"]).status().unwrap().success();
         assert!(ok, "docker compose accepts it");
@@ -815,4 +816,62 @@ async fn answers_that_run_out_end_setup_instead_of_asking_forever() {
         let r = prelude::run_with(Some(p.config.clone()), &[part], &mut ui, Some(vec![])).await;
         assert!(r.unwrap_err().to_string().contains("--yes"), "{part}: says what to do");
     }
+}
+
+/// Another data folder typed in setup: `conductor` and its commands use it afterwards without being told where it is.
+#[test]
+fn plain_conductor_uses_the_data_folder_chosen_in_setup() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (home, music, data) = (root.join("home"), root.join("music"), root.join("bigdisk/conductor"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::write(music.join("01.flac"), b"x").unwrap();
+    let run = |args: &[&str], typed: &[&str]| {
+        let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_conductor"));
+        c.args(args).env("HOME", &home).env("XDG_DATA_HOME", &home).env("ProgramData", &home).env("CONDUCTOR_PASSWORD", "changed-pw-1").current_dir(root);
+        let mut c = c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all((typed.join("\n") + "\n").as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr))
+    };
+    let place = home.join("conductor/config.toml");
+    // the music folder, no sentinel, no more folders, the data folder, the address (then nothing: every offer taken as is)
+    let folder = data.to_str().unwrap();
+    for part in ["music", "server"] {
+        let typed = if part == "music" { vec!["", "", ""] } else { vec![folder, "127.0.0.1:45951"] };
+        let (ok, out) = run(&["setup", part, "--music", music.to_str().unwrap()], &typed);
+        assert!(ok, "{out}");
+    }
+    assert!(read(&data.join("config.toml")).contains("[[libraries]]"), "all of the settings moved: {}", read(&data.join("config.toml")));
+    let (ok, out) = run(&["user", "add", "me", "--admin"], &[]);
+    assert!(ok && data.join("conductor.db").is_file() && !home.join("conductor/conductor.db").exists(), "{out}\n{}", read(&place));
+    let (ok, out) = run(&["user", "passwd", "me"], &[]);
+    assert!(ok, "{out}");
+    // setup again finds the settings too, and a part of it changes them where they are
+    let (ok, out) = run(&["setup", "music", "--yes"], &[]);
+    assert!(ok && out.contains(&format!("Your settings: {}", data.join("config.toml").display())), "{out}");
+    assert_eq!(conductor::config::follow(place.clone()), data.join("config.toml"));
+    // the folder isn't there (its drive is off): said so, and no empty server is begun
+    std::fs::rename(root.join("bigdisk"), root.join("off")).unwrap();
+    let (ok, out) = run(&["backup", root.join("b.zip").to_str().unwrap()], &[]);
+    assert!(!ok && out.contains(folder), "{out}");
+    assert!(!home.join("conductor/conductor.db").exists() && !data.exists());
+    std::fs::rename(root.join("off"), root.join("bigdisk")).unwrap();
+
+    // from before that was so: half the settings in the default place, the rest in the data folder. Setup again with
+    // the same folder keeps those, and leaves word
+    std::fs::write(&place, "scan_interval_min = 7\n").unwrap();
+    let (ok, out) = run(&["setup", "server"], &[folder, ""]);
+    assert!(ok, "{out}");
+    let all = read(&data.join("config.toml"));
+    assert!(all.contains("127.0.0.1:45951") && all.contains("[[libraries]]") && all.contains("scan_interval_min = 7"), "{all}");
+    assert_eq!(conductor::config::follow(place.clone()), data.join("config.toml"));
+
+    // a second server set up beside one in the default folder leaves that one's settings alone
+    std::fs::write(&place, "listen = \"127.0.0.1:45952\"\n").unwrap();
+    let (ok, out) = run(&["setup", "server", "--yes", "--data", root.join("second").to_str().unwrap()], &[]);
+    assert!(ok && out.contains("start this one with --config"), "{out}");
+    assert_eq!(read(&place), "listen = \"127.0.0.1:45952\"\n");
 }

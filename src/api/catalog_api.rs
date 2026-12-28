@@ -440,7 +440,7 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
                     }
                     continue;
                 }
-                match catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await {
+                match catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await {
                     None => {
                         catalog::ask_for_album(&c.st, &k, &c.user.id).await?;
                     }
@@ -509,7 +509,7 @@ async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
                 Some(l) => Some(l),
                 None => {
                     let t = c.st.catalog.dz.get(&format!("track/{}", dz_id(v, 't').unwrap_or("0")), &[]).await;
-                    catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await.map(|s| s.id)
+                    catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await.map(|s| s.id)
                 }
             };
             match mine {
@@ -575,7 +575,7 @@ async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
         let mut v = status_json(k, stat.get(k));
         if fetch && (v["status"] == "none" || v["status"] == "notfound") {
             let t = c.st.catalog.dz.get(&format!("track/{}", dz_id(k, 't').unwrap()), &[]).await;
-            let mine = catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), t["duration"].as_i64()).await;
+            let mine = catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await;
             if let Some(m) = mine {
                 v = json!({ "id": k, "status": "ready", "temporary": false, "songId": m.id }); // you have it after all
             } else if v["status"] == "none" && catalog::trials_today(&c.st).await >= c.st.cfg.trial_per_day {

@@ -4961,6 +4961,11 @@ async fn slskd_follows_the_vpns_forwarded_port() {
 /// A Navidrome database with just what the importer reads, and two users whose passwords a real Navidrome encrypted
 /// (test-only passwords): one with its default key, one with its own key.
 async fn navidrome_db(path: &Path) {
+    navidrome_db_with(path, "TEXT").await;
+}
+
+/// `times`: what its times are kept as (0.66 has INTEGER, whole milliseconds).
+async fn navidrome_db_with(path: &Path, times: &str) {
     let opts = sqlx::sqlite::SqliteConnectOptions::new().filename(path).create_if_missing(true);
     let nd = sqlx::SqlitePool::connect_with(opts).await.unwrap();
     for sql in [
@@ -4979,7 +4984,11 @@ async fn navidrome_db(path: &Path) {
         "CREATE TABLE playqueue (user_id TEXT, current TEXT, changed_by TEXT, items TEXT, position INTEGER, updated_at TEXT)",
         "CREATE TABLE radio (id TEXT, name TEXT, stream_url TEXT, home_page_url TEXT)",
     ] {
-        sqlx::query(sql).execute(&nd).await.unwrap();
+        let sql = sql.replace("_at TEXT", &format!("_at {times}")).replace("_date TEXT", &format!("_date {times}"));
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&nd).await.unwrap();
+    }
+    if times == "INTEGER" {
+        sqlx::query("UPDATE user SET created_at = 1704067200000").execute(&nd).await.unwrap();
     }
     nd.close().await;
 }
@@ -5017,6 +5026,57 @@ async fn navidrome_passwords_come_over() {
         let other = if reset == "nd-default" { "test-pw-default-1" } else { "test-pw-custom-2" };
         assert_eq!(signs_in(&s, reset, other).await, (false, false), "a password that didn't open isn't guessed");
     }
+}
+
+/// Navidrome 0.66 keeps its times as whole milliseconds (text before it): both come over, as the same times.
+#[tokio::test]
+async fn navidrome_times_as_text_and_as_milliseconds() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut seen = vec![];
+    for new in [false, true] {
+        let s = Server::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("navidrome.db");
+        navidrome_db_with(&path, if new { "INTEGER" } else { "TEXT" }).await;
+        let nd = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path)).await.unwrap();
+        let rel: String = sqlx::query_scalar("SELECT rel_path FROM track WHERE title = 'One'").fetch_one(&s.st.db).await.unwrap();
+        // 2024-03-01 10:00:00, and each a minute after the one before
+        let at = |n: i64| if new { format!("{}", (1_709_287_200 + n * 60) * 1000 + 918) } else { format!("'2024-03-01 10:{n:02}:00.918+00:00'") };
+        for sql in [
+            format!("INSERT INTO media_file VALUES ('nd-one', '{rel}', 1, 'Alpha', 'First Album', 'nd-al', {})", at(1)),
+            format!("INSERT INTO album VALUES ('nd-al', 'First Album', 'Alpha', 0, 1, {})", at(2)),
+            format!("INSERT INTO annotation VALUES ('nd-u1', 'nd-one', 'media_file', 3, {}, 4, 1, {})", at(3), at(4)),
+            "INSERT INTO annotation VALUES ('nd-u1', 'nd-al', 'album', 0, NULL, 0, 0, NULL)".into(),
+            "INSERT INTO scrobbles VALUES ('nd-one', 'nd-u1', 1709287380)".into(),
+            format!("INSERT INTO playlist VALUES ('nd-pl', 'PL', '', 0, 'nd-u1', '', '', {}, {})", at(5), at(6)),
+            "INSERT INTO playlist_tracks VALUES (1, 'nd-pl', 'nd-one')".into(),
+            format!("INSERT INTO playqueue VALUES ('nd-u1', 0, 't', 'nd-one', 5, {})", at(7)),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&nd).await.unwrap();
+        }
+        nd.close().await;
+        let rep = conductor::import_nd::run(&s.st.cfg, &s.st.db, &s.st.secrets, &s.st.libs, &path, None, None, false).await.unwrap();
+        assert_eq!((rep.users_imported, rep.annotations, rep.plays, rep.playlists, rep.play_queues), (2, 2, 1, 1, 1));
+        let mut times: Vec<Option<i64>> = vec![];
+        for sql in [
+            "SELECT created_at FROM user WHERE id = 'nd-u1'",
+            "SELECT created_at FROM track WHERE id = 'nd-one'",
+            "SELECT created_at FROM album WHERE id = 'nd-al'",
+            "SELECT last_played FROM annotation WHERE item_id = 'nd-one'",
+            "SELECT starred_at FROM annotation WHERE item_id = 'nd-one'",
+            "SELECT created_at FROM playlist WHERE id = 'nd-pl'",
+            "SELECT updated_at FROM playlist WHERE id = 'nd-pl'",
+            "SELECT changed_at FROM play_queue",
+        ] {
+            times.push(sqlx::query_scalar(sql).fetch_one(&s.st.db).await.unwrap());
+        }
+        seen.push(times);
+    }
+    let t = |n: i64| Some(1_709_287_200 + n * 60);
+    assert_eq!(seen[0], [Some(1_704_067_200), t(1), t(2), t(3), t(4), t(5), t(6), t(7)]);
+    assert_eq!(seen[1], seen[0]);
 }
 
 #[tokio::test]

@@ -146,6 +146,7 @@ struct Song {
     id: String,
     name: String,
     artists: Vec<String>,
+    album: String,
     isrc: Option<String>,
     ms: i64,
     /// When it was liked on Spotify (Liked Songs only): its heart here gets the same time, so the hearted list
@@ -161,6 +162,7 @@ fn song(t: &Value) -> Option<Song> {
         id: t["id"].as_str()?.to_string(),
         name: t["name"].as_str().unwrap_or("").to_string(),
         artists: t["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str().map(String::from)).collect(),
+        album: t["album"]["name"].as_str().unwrap_or("").to_string(),
         isrc: t["external_ids"]["isrc"].as_str().map(String::from),
         ms: t["duration_ms"].as_i64().unwrap_or(0),
         liked_at: None,
@@ -169,17 +171,22 @@ fn song(t: &Value) -> Option<Song> {
 
 /// Your copy of a Spotify song: the file it became before, else title + artist (+ length).
 async fn find_local(st: &AppState, s: &Song) -> Option<String> {
-    let known: Option<String> = sqlx::query_scalar("SELECT m.track_id FROM spotify_map m JOIN track t ON t.id = m.track_id WHERE m.spotify_id = ? AND t.missing_since IS NULL")
+    let known: Option<(String, String, String, i64)> = sqlx::query_as("SELECT m.track_id, t.title, t.album_name, t.duration_ms / 1000 FROM spotify_map m JOIN track t ON t.id = m.track_id WHERE m.spotify_id = ? AND t.missing_since IS NULL")
         .bind(&s.id)
         .fetch_optional(&st.db)
         .await
         .ok()
         .flatten();
-    if known.is_some() {
-        return known;
+    if let Some((id, title, album, secs)) = known {
+        // (an older Conductor may have kept another version here, the plain one for the live one: that's looked up again)
+        let other = catalog::text::tk(&title) == catalog::text::tk(&s.name)
+            && catalog::text::same_recording((&s.name, &s.album, s.ms / 1000), (&title, &album, secs)).is_none();
+        if !other {
+            return Some(id);
+        }
     }
     let artist = s.artists.first().cloned().unwrap_or_default();
-    let found = catalog::find(st, &s.name, &artist, Some(s.ms / 1000).filter(|x| *x > 0)).await?;
+    let found = catalog::find(st, &s.name, &artist, &s.album, Some(s.ms / 1000).filter(|x| *x > 0)).await?;
     let _ = sqlx::query("INSERT OR REPLACE INTO spotify_map (spotify_id, track_id) VALUES (?, ?)")
         .bind(&s.id)
         .bind(&found.id)
@@ -198,13 +205,8 @@ async fn deezer_key(st: &AppState, s: &Song) -> Option<String> {
         }
     }
     let q = format!(r#"artist:"{artist}" track:"{}""#, catalog::text::clean_title(&s.name));
-    let hit = st.catalog.dz.list("search/track", &[("q", &q), ("limit", "3")]).await;
-    hit.into_iter()
-        .find(|t| {
-            catalog::text::same_artist(&artist, t["artist"]["name"].as_str().unwrap_or(""))
-                && catalog::text::tk(t["title"].as_str().unwrap_or("")) == catalog::text::tk(&s.name)
-        })
-        .map(|t| format!("dz-t-{}", t["id"]))
+    let hit = st.catalog.dz.list("search/track", &[("q", &q), ("limit", "25")]).await;
+    catalog::same_song(&hit, &s.name, &artist, &s.album, s.ms / 1000).map(|t| format!("dz-t-{}", t["id"]))
 }
 
 async fn playlist(st: &AppState, owner: &str, name: &str) -> Result<String> {

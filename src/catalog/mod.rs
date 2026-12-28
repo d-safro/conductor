@@ -110,24 +110,55 @@ async fn refresh_index(st: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Your copy of this song, if you have one (any album).
-pub async fn find(st: &AppState, title: &str, artist: &str, duration: Option<i64>) -> Option<LibSong> {
+/// Your copy of this song, if you have one (any album; `album`, "" when not known, tells a live album's songs from
+/// the studio ones). Another recording of it (live, acoustic, a remix, another part) isn't one.
+pub async fn find(st: &AppState, title: &str, artist: &str, album: &str, duration: Option<i64>) -> Option<LibSong> {
     refresh_index(st).await.ok()?;
     let idx = st.catalog.lib.lock().unwrap();
-    let mut best = None;
+    let want = (title, album, duration.unwrap_or(0));
+    let mut best: Option<(u8, &LibSong)> = None;
     for s in idx.by_title.get(&tk(title))? {
         if [&s.artist, &s.album_artist].iter().any(|n| same_artist(artist, n)) {
-            if let Some(d) = duration
-                && d > 0
-                && (s.duration - d).abs() > 25
-            {
-                best = best.or(Some(s.clone())); // same name, other length (live / edit): only if nothing closer
-                continue;
+            let Some(named_so) = text::same_recording(want, (&s.title, &s.album, s.duration)) else { continue };
+            // same name, other length (another edit): only if nothing closer
+            let far = duration.is_some_and(|d| d > 0 && (s.duration - d).abs() > 25);
+            let rank = u8::from(far) * 2 + u8::from(!named_so);
+            if best.is_none_or(|(b, _)| rank < b) {
+                best = Some((rank, s));
             }
-            return Some(s.clone());
         }
     }
-    best
+    best.map(|(_, s)| s.clone())
+}
+
+/// Whether you have this song in any version.
+async fn has_any_version(st: &AppState, title: &str, artist: &str) -> bool {
+    if refresh_index(st).await.is_err() {
+        return false;
+    }
+    let idx = st.catalog.lib.lock().unwrap();
+    idx.by_title.get(&tk(title)).into_iter().flatten().any(|s| same_artist(artist, &s.artist) || same_artist(artist, &s.album_artist))
+}
+
+/// The one of Deezer's tracks that is this song: the same version of it, as `find` has it.
+pub fn same_song<'a>(tracks: &'a [Value], title: &str, artist: &str, album: &str, secs: i64) -> Option<&'a Value> {
+    let is = |t: &&Value, exact: bool| {
+        same_artist(artist, s(&t["artist"], "name"))
+            && tk(s(t, "title")) == tk(title)
+            && text::same_recording((title, album, secs), (s(t, "title"), s(&t["album"], "title"), n(t, "duration"))) == Some(exact)
+    };
+    tracks.iter().find(|t| is(t, true)).or_else(|| tracks.iter().find(|t| is(t, false)))
+}
+
+/// Your song on this album, (id, title), that is Deezer's track `title`: the same version of it, else one that isn't
+/// another of the album's `tracks` (your "Heaven" is its "Heaven (Live)" when it has no other).
+fn on_album(tracks: &[&str], local: &[(String, String)], used: &HashSet<String>, title: &str) -> Option<String> {
+    let of = |t: &str, mine: &str| tk(t) == tk(mine) && text::recording(t).same(&text::recording(mine));
+    let free = || local.iter().filter(|(id, mine)| !used.contains(id) && tk(mine) == tk(title));
+    free()
+        .find(|(_, mine)| of(title, mine))
+        .or_else(|| free().find(|(_, mine)| !tracks.iter().any(|t| of(t, mine))))
+        .map(|(id, _)| id.clone())
 }
 
 pub async fn has_album(st: &AppState, artist: &str, title: &str) -> bool {
@@ -274,7 +305,7 @@ pub async fn lookup(
         if seen.contains(&k)
             || (JUNK.is_match(&format!("{art} {}", s(&t, "title"))) && !junk_ok)
             || !mentions(q, &[&art, s(&t, "title"), s(&t["album"], "title")])
-            || find(st, s(&t, "title"), &art, Some(n(&t, "duration"))).await.is_some()
+            || find(st, s(&t, "title"), &art, s(&t["album"], "title"), Some(n(&t, "duration"))).await.is_some()
         {
             continue;
         }
@@ -521,11 +552,13 @@ pub async fn full_album(
 ) -> (Vec<(Value, Option<String>)>, Vec<String>) {
     let mut used: HashSet<String> = HashSet::new();
     let mut plan = vec![];
-    for t in album_tracks(st, dz_album).await {
-        let mut mine =
-            local.iter().find(|(id, title)| !used.contains(id) && tk(title) == tk(s(&t, "title"))).map(|(id, _)| id.clone());
+    let tracks = album_tracks(st, dz_album).await;
+    let titles: Vec<String> = tracks.iter().map(|t| s(t, "title").to_string()).collect();
+    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+    for t in tracks {
+        let mut mine = on_album(&titles, local, &used, s(&t, "title"));
         if mine.is_none() {
-            mine = find(st, s(&t, "title"), s(&t["artist"], "name"), Some(n(&t, "duration")))
+            mine = find(st, s(&t, "title"), s(&t["artist"], "name"), s(&t["album"], "title"), Some(n(&t, "duration")))
                 .await
                 .map(|x| x.id)
                 .filter(|id| !used.contains(id));
@@ -550,7 +583,7 @@ pub async fn not_in_library(st: &AppState, tracks: Vec<Value>, seen: &mut HashSe
         let k = not_in_library_key(&t);
         if n(&t, "id") == 0
             || seen.contains(&k)
-            || find(st, s(&t, "title"), s(&t["artist"], "name"), Some(n(&t, "duration"))).await.is_some()
+            || has_any_version(st, s(&t, "title"), s(&t["artist"], "name")).await // (another version isn't a discovery)
         {
             continue;
         }
@@ -912,4 +945,21 @@ pub async fn pending_for_playlist(st: &AppState, pid: &str) -> Vec<String> {
         .fetch_all(&st.db)
         .await
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_albums_own_versions() {
+        let local = [("live".to_string(), "Heaven (Live)".to_string()), ("p2".into(), "Suite, (Part 2)".into())];
+        let on = |tracks: &[&str], t| on_album(tracks, &local, &HashSet::new(), t);
+        let deluxe = ["Heaven", "Heaven - Live", "Suite, (Pt. I)", "Suite, (Pt. II)"];
+        assert_eq!(on(&deluxe, "Heaven"), None, "yours is the other one");
+        assert_eq!(on(&deluxe, "Heaven - Live").as_deref(), Some("live"));
+        assert_eq!(on(&deluxe, "Suite, (Pt. I)"), None);
+        assert_eq!(on(&deluxe, "Suite, (Pt. II)").as_deref(), Some("p2"));
+        assert_eq!(on(&["Heaven"], "Heaven").as_deref(), Some("live"), "the only one there is");
+    }
 }

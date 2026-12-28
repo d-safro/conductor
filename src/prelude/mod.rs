@@ -257,7 +257,7 @@ pub async fn run_with(config_path: Option<PathBuf>, args: &[&str], ui: &mut dyn 
     let f = Flags::parse(args)?;
     let explicit = config_path.is_some();
     let path = match config_path {
-        Some(p) => p,
+        Some(p) => config::follow(p),
         None => f.get("data").map(|d| PathBuf::from(d).join("config.toml")).unwrap_or_else(config::default_config_path),
     };
     let fresh = !path.is_file();
@@ -523,10 +523,7 @@ impl Wizard<'_> {
         let data = self.ask_or("data", "Data folder (the database; on the internal disk, not the music drive)", cur, &config::default_data_dir().to_string_lossy());
         self.d.set("data_dir", data.clone());
         if !explicit_config {
-            let p = PathBuf::from(&data).join("config.toml");
-            if p != self.d.path {
-                self.d.path = p;
-            }
+            self.settle(PathBuf::from(&data).join("config.toml"))?;
         }
         let listen = self.ask_or("listen", "Address and port for the apps", self.d.str("listen"), "0.0.0.0:4533");
         match listen.parse::<std::net::SocketAddr>() {
@@ -547,6 +544,35 @@ impl Wizard<'_> {
             let p = self.port(a.port() + 1);
             self.d.set("jam_listen", format!("127.0.0.1:{p}"));
             self.ui.say(&format!("  ! {a} (for Jam guests and share links) is taken: they get 127.0.0.1:{p}"));
+        }
+        Ok(())
+    }
+
+    /// The settings are kept in `p`, in the data folder. When that isn't where Conductor looks by itself, word is left
+    /// there: `conductor` alone, `conductor backup` and the rest started a second, empty server in the default folder.
+    fn settle(&mut self, p: PathBuf) -> Result<()> {
+        let place = config::default_config_place();
+        let was = std::mem::replace(&mut self.d.path, p.clone());
+        if p != was && p.is_file() {
+            // settings there from before: what isn't answered here stays as it is in them
+            let there = Draft::load(&p)?;
+            for (k, v) in there.cfg.into_iter().filter(|(k, _)| k != config::SETTINGS_FILE) {
+                self.d.cfg.entry(k).or_insert(v);
+            }
+            for (k, v) in there.secrets {
+                self.d.secrets.entry(k).or_insert(v);
+            }
+        }
+        self.d.save()?;
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        if p == place || real(&p) == real(&place) {
+            return Ok(());
+        }
+        // (settings of another Conductor in the default folder stay: this one was asked for with --data)
+        if place != was && place.is_file() && config::follow(place.clone()) == place {
+            self.ui.say(&format!("  Another Conductor's settings are in {}: start this one with --config {}", place.display(), p.display()));
+        } else if let Err(e) = config::point_to(&place, &p) {
+            self.ui.say(&format!("  ! {e:#}: start Conductor with --config {}", p.display()));
         }
         Ok(())
     }
@@ -656,7 +682,9 @@ impl Wizard<'_> {
         }
         let dl = self.ask_or("slskd-downloads", "slskd's finished-downloads folder, as this computer sees it", self.d.str("slskd_downloads"), "");
         if !dl.is_empty() && !Path::new(&dl).is_dir() {
-            self.ui.say(&format!("  ! {dl} isn't a folder here"));
+            self.ui.say(&format!("  ! {dl} isn't a folder here: until it is, songs slskd downloads don't arrive in the library"));
+        } else if dl.is_empty() {
+            self.ui.say("  ! without it, songs slskd downloads don't arrive in the library: set slskd_downloads, or run conductor setup downloads again");
         }
         self.d.set("slskd_url", url);
         if !key.is_empty() {

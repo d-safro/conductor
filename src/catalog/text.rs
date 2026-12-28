@@ -1,7 +1,7 @@
 //! Text matching for songs from outside the library, the same way music-lookup / spotify.py matched them:
 //! any alphabet (Cyrillic is transliterated), accents dropped, version words and "feat." ignored.
 
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -131,6 +131,150 @@ pub fn clean_title(name: &str) -> String {
     if c.is_empty() { name.to_string() } else { c }
 }
 
+/// Words that make a song another recording of it, whatever the language they're written in. (What isn't here is the
+/// same recording: "Remastered", "Radio Edit", "Single Version", "Mono", "feat. …", a subtitle.)
+static RECORDINGS: LazyLock<Vec<(&str, Regex)>> = LazyLock::new(|| {
+    [
+        ("live", r"\blive\b|\bin concert\b|концерт"),
+        ("acoustic", r"acoustic|unplugged|акусти"),
+        ("instrumental", r"\binstrumental|инструментал"),
+        ("karaoke", r"karaoke|караоке"),
+        ("demo", r"\bdemos?\b|\bдемо"),
+        ("alternate", r"\balt(ernat(e|ive))?\b|\bouttakes?\b|\btake \d"),
+        ("rehearsal", r"\brehearsal|репетиц"),
+        ("reprise", r"\breprise\b"),
+        ("extended", r"\bextended\b"),
+        ("acapella", r"\ba ?c+ap+el+a\b"),
+        ("orchestral", r"\borchestral\b|\bsymphonic\b"),
+        ("nightcore", r"\bnightcore\b"),
+        ("sped up", r"\bsped[ -]up\b"),
+        ("slowed", r"\bslowed\b"),
+        ("8 bit", r"\b8[ -]?bit\b"),
+        ("re-recorded", r"\bre-?record(ed|ing)\b|\btaylor.?s version\b"),
+    ]
+    .into_iter()
+    .map(|(w, r)| (w, Regex::new(r).unwrap()))
+    .collect()
+});
+static PART: LazyLock<Regex> = LazyLock::new(|| {
+    let n = r"(\d+|[ivx]+|one|two|three|four|five|six)";
+    Regex::new(&format!(r"(?:\b(?:parts?|pts?)|часть|части|\bч)\b\.?\s*{n}\b(?:\s*(?:-|–|&|,|and|to|и)\s*{n}\b)?")).unwrap()
+});
+static MIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(remix(es)?|rmx|mix)\b|ремикс").unwrap());
+/// Words beside "mix" that don't say whose it is.
+static MIX_PLAIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(remix(es)?|rmx|mix|ремикс|\d.*|the|original|album|single|radio|stereo|mono|main|new|edit|version|extended|anniversary|remaster(ed)?)$").unwrap()
+});
+
+/// Which recording a title names, from what `clean_title` leaves out: "Creep - Live at Leeds" is a live one,
+/// "Shine On You Crazy Diamond (Parts I-V)" parts 1-5, "Blue (Eiffel Remix)" Eiffel's remix.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Recording {
+    words: BTreeSet<&'static str>,
+    part: String,
+    /// whose remix ("" for a remix that doesn't say); None: not a remix
+    remix: Option<BTreeSet<String>>,
+}
+
+pub fn recording(title: &str) -> Recording {
+    let mut r = Recording::default();
+    if clean_title(title) == title {
+        return r; // (nothing left out, or nothing but brackets)
+    }
+    for m in TAIL_OR_PAREN.find_iter(title) {
+        let s = m.as_str().to_lowercase();
+        let s = FEAT.replace(&s, "");
+        r.words.extend(RECORDINGS.iter().filter(|(_, re)| re.is_match(&s)).map(|(w, _)| *w));
+        if let Some(c) = PART.captures(&s) {
+            r.part = [c.get(1), c.get(2)].into_iter().flatten().map(|n| number(n.as_str())).collect::<Vec<_>>().join("-");
+        }
+        if MIX.is_match(&s) {
+            let by: BTreeSet<String> =
+                NON_WORD.split(&s).filter(|w| !w.is_empty() && !MIX_PLAIN.is_match(w)).map(String::from).collect();
+            // ("2009 Mix", "Original Mix": the song itself; "Remix" alone is a remix by someone)
+            if !by.is_empty() || (s.contains("remix") && !s.contains(|c: char| c.is_ascii_digit())) || s.contains("ремикс") {
+                r.remix = Some(by);
+            }
+        }
+    }
+    r
+}
+
+fn number(n: &str) -> String {
+    let words = ["one", "two", "three", "four", "five", "six"];
+    if let Some(i) = words.iter().position(|w| *w == n) {
+        return (i + 1).to_string();
+    }
+    let digit = |c| match c {
+        'i' => 1,
+        'v' => 5,
+        'x' => 10,
+        _ => 0,
+    };
+    let d: Vec<i32> = n.chars().map(digit).collect();
+    if d.contains(&0) {
+        return n.trim_start_matches('0').to_string();
+    }
+    d.iter().enumerate().map(|(i, x)| if d.get(i + 1).is_some_and(|y| y > x) { -x } else { *x }).sum::<i32>().to_string()
+}
+
+impl Recording {
+    fn same_remix(&self, o: &Recording) -> bool {
+        match (&self.remix, &o.remix) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.is_subset(b) || b.is_subset(a),
+            _ => false,
+        }
+    }
+    pub fn same(&self, o: &Recording) -> bool {
+        self.words == o.words && self.part == o.part && self.same_remix(o)
+    }
+    /// For a key of a song without an id: "" for the plain song.
+    pub fn key(&self) -> String {
+        let mut k: Vec<String> = self.words.iter().map(|w| w.to_string()).collect();
+        if !self.part.is_empty() {
+            k.push(format!("part {}", self.part));
+        }
+        if let Some(by) = &self.remix {
+            k.push(format!("remix {}", by.iter().cloned().collect::<Vec<_>>().join(" ")));
+        }
+        k.join(",")
+    }
+}
+
+/// An album that is live by its name ("Live at Leeds", "Unplugged"): its songs often don't say it themselves.
+static LIVE_ALBUM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^live$|\blive (at|in|from|on)\b|[(\[][^)\]]*\blive\b|\s-\s.*\blive\b|\bin concert\b|\bunplugged\b|концерт").unwrap()
+});
+
+/// A song's title, album ("" when not known) and length in seconds (0 when not known).
+pub type Named<'a> = (&'a str, &'a str, i64);
+
+/// Two songs whose title keys (`tk`) are the same: is one the other's recording? Some(true): the titles say the same
+/// one. Some(false): the same one, written another way (a live album's songs are often called just by their names, one
+/// part of a song just by the song's). None: another recording.
+pub fn same_recording(want: Named, have: Named) -> Option<bool> {
+    let (mut a, mut b) = (recording(want.0), recording(have.0));
+    if a.same(&b) {
+        return Some(true);
+    }
+    let same_album = !alk(want.1).is_empty() && alk(want.1) == alk(have.1);
+    let lengths = (want.2 > 0 && have.2 > 0).then(|| (want.2 - have.2).abs() <= 8);
+    if a.words.contains("live") != b.words.contains("live") {
+        let plain = if a.words.contains("live") { have.1 } else { want.1 };
+        // (a deluxe edition may have both, the live one as a bonus)
+        let only_one = || edition_tier(want.1) < 2 && edition_tier(have.1) < 2;
+        if LIVE_ALBUM.is_match(plain) || (same_album && lengths.unwrap_or_else(only_one)) {
+            a.words.insert("live");
+            b.words.insert("live");
+        }
+    }
+    if a.part.is_empty() != b.part.is_empty() && same_album && lengths == Some(true) {
+        (a.part, b.part) = Default::default();
+    }
+    a.same(&b).then_some(false)
+}
+
 pub fn clean_album(name: &str) -> String {
     clean_title(name)
 }
@@ -243,6 +387,58 @@ pub fn ratio(a: &str, b: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn versions_are_their_own_recordings() {
+        let same = |a: &str, b: &str| same_recording((a, "", 0), (b, "", 0)) == Some(true);
+        for (a, b) in [
+            ("Creep", "Creep - Remastered 2009"),
+            ("Creep", "Creep (feat. Someone) [2008 Remaster]"),
+            ("Creep", "Creep (Radio Edit)"),
+            ("Creep", "Creep - Mono"),
+            ("Wild Horses", "Wild Horses (2009 Mix)"),
+            ("Strobe", "Strobe (Original Mix)"),
+            ("Movin' Out", "Movin' Out (Anthony's Song)"),
+            ("Creep - Acoustic", "Creep (Acoustic Version)"),
+            ("Creep - Live at Leeds, 1970", "Creep (Live)"),
+            ("Creep - Live / Remastered", "Creep [live]"),
+            ("Time (Part II)", "Time - Pt. 2"),
+            ("Time (Parts 6-9)", "Time (Pts. VI–IX)"),
+            ("Время (часть 2)", "Время (Part Two)"),
+            ("Blue (Eiffel Remix)", "Blue - Eiffel Remix Edit"),
+            ("Blue (Eiffel Remix)", "Blue (Remix)"),
+            ("Live Forever", "Live Forever - Remastered"),
+            ("Song (feat. The Live Band)", "Song"),
+            ("(Live)", "(Live)"),
+        ] {
+            assert!(same(a, b) && same(b, a), "{a} is {b}");
+        }
+        for (a, b) in [
+            ("Creep", "Creep - Acoustic"),
+            ("Creep", "Creep - Live"),
+            ("Creep (Live)", "Creep (Acoustic)"),
+            ("Creep", "Creep (Instrumental)"),
+            ("Creep", "Creep (Demo)"),
+            ("Creep", "Creep (Someone's Remix)"),
+            ("Blue (Eiffel Remix)", "Blue (Hannover Remix)"),
+            ("Blue", "Blue (Hardfloor Mix)"),
+            ("Time (Part 1)", "Time (Part 2)"),
+            ("Time (Parts I-V)", "Time (Parts VI-IX)"),
+            ("Кукушка", "Кукушка (концертная версия)"),
+            ("Love Story", "Love Story (Taylor's Version)"),
+        ] {
+            assert!(!same(a, b) && !same(b, a), "{a} isn't {b}");
+        }
+        // a live album's songs, called just by their names
+        let live = |a, b| same_recording(("Heaven - Live", a, 0), ("Heaven", b, 0));
+        assert_eq!(live("Stop Making Sense", "Stop Making Sense"), Some(false));
+        assert_eq!(live("", "Live at Leeds"), Some(false));
+        assert_eq!(live("Fear of Music (Deluxe)", "Fear of Music"), None);
+        assert_eq!(live("The Best of", "Fear of Music"), None);
+        assert_eq!(same_recording(("Heaven - Live", "Fear of Music", 280), ("Heaven", "Fear of Music", 240)), None);
+        assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 281)), Some(false));
+        assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 500)), None);
+    }
+
     #[test]
     fn like_music_lookup() {
         assert_eq!(norm("Beyoncé"), "beyonce");

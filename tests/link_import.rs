@@ -407,3 +407,51 @@ async fn linked_playlists_kept_up_to_date() {
     assert!(jobs::source(&s.st, &growing).await.unwrap().is_none());
     assert_eq!(link::Service::ALL.len(), 4);
 }
+
+/// Another version of a song isn't the song: both parts of one come in, and an acoustic version you don't have is
+/// missing (and that one is asked for), not the plain song you have.
+#[tokio::test]
+async fn another_version_of_a_song_isnt_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let base = stand_in(|path, _, _| {
+        let t = |id: i64, title: &str| json!({ "id": id, "title": title, "artist": { "name": "The Beta Band" }, "album": { "title": "Second" }, "duration": 2 });
+        match path {
+            "/embed/playlist/37i9dQZF1DXcBWIGoYBM5M" => Some(embed(json!({
+                "type": "playlist", "name": "Versions", "subtitle": "someone",
+                "trackList": [sp_row("Suite - Pts. 3 & 4", "Alpha", 1), sp_row("Suite - Pts. 1 & 2", "Alpha", 2), sp_row("Three - Acoustic", "The Beta Band", 3)],
+            }))),
+            "/search/track" => Some(Answer::Json(json!({ "data": [t(1, "Three"), t(2, "Three (Acoustic Version)")] }))),
+            "/track/1" => Some(Answer::Json(t(1, "Three"))),
+            "/track/2" => Some(Answer::Json(t(2, "Three (Acoustic Version)"))),
+            _ => None,
+        }
+    })
+    .await;
+    let s = state(|c| {
+        c.spotify_web_url = base.clone();
+        c.deezer_url = base.clone();
+        c.catalog = true;
+    })
+    .await;
+    let (one, two, three) = (s.track("One").await, s.track("Two").await, s.track("Three").await);
+    for (id, title) in [(&one, "Suite (Parts I-II)"), (&two, "Suite (Parts III-IV)")] {
+        sqlx::query("UPDATE track SET title = ? WHERE id = ?").bind(title).bind(id).execute(&s.st.db).await.unwrap();
+    }
+    // an older Spotify sync took the plain one for it
+    sqlx::query("INSERT INTO spotify_map (spotify_id, track_id) VALUES (?, ?)").bind("3".repeat(22)).bind(&three).execute(&s.st.db).await.unwrap();
+
+    let opts = Options { ask_missing: 10, ..Options::only("playlists") };
+    let r = s.bring("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", opts).await.unwrap();
+    assert_eq!(s.songs_of(&s.playlists().await[0].0).await, [two, one], "each part, and not the plain Three");
+    assert_eq!((r["missingTotal"].as_i64(), r["missing"][0]["title"].as_str()), (Some(1), Some("Three - Acoustic")), "{r}");
+    let asked: Vec<String> = sqlx::query_scalar("SELECT title FROM request").fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(asked, ["Three (Acoustic Version)"]);
+
+    // the same for whatever looks a song up in your library (Spotify sync, ⬇ songs, albums)
+    let find = async |title, album| conductor::catalog::find(&s.st, title, "The Beta Band", album, Some(2)).await.map(|x| x.id);
+    assert_eq!(find("Three - Live", "").await, None);
+    assert_eq!(find("Three - 2009 Remaster", "").await, Some(three.clone()));
+    assert_eq!(find("Three - Live", "Second").await, Some(three.clone()), "the same album and length: a live album's song by its name alone");
+}

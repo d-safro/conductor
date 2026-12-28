@@ -154,6 +154,8 @@ pub fn docker_yaml(d: &Draft) -> String {
     let (uid, gid) = ids();
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let z = super::stack::opts(false);
+    // (this computer's time zone, as the container can't know it: the Daylist, the mixes and the stats go by it)
+    let zone = time_zone(Path::new("/etc/localtime"), Path::new("/etc/timezone")).unwrap_or_default();
     let mut vols = format!("      - {}\n", q(&format!("{data}:{data}{z}")));
     for f in &folders {
         vols += &format!("      - {}\n", q(&format!("{f}:{f}{z}")));
@@ -170,6 +172,8 @@ services:
     network_mode: host
     user: \"{uid}:{gid}\"
     environment:
+      # your time zone, such as Europe/London
+      TZ: {tz}
       CONDUCTOR_CONFIG: {cfg}
       # the image's own defaults (/data, /music), cleared: config.toml says where things are
       CONDUCTOR_DATA_DIR: \"\"
@@ -178,7 +182,15 @@ services:
     volumes:
 {vols}",
         cfg = q(&d.path.to_string_lossy()),
+        tz = q(&format!("${{TZ:-{zone}}}")),
     )
+}
+
+/// This computer's time zone by name ("Europe/London"): the zone file `localtime` points to, else what `timezone` says.
+fn time_zone(localtime: &Path, timezone: &Path) -> Option<String> {
+    let linked = std::fs::read_link(localtime).ok().and_then(|p| Some(p.to_str()?.split_once("zoneinfo/")?.1.to_string()));
+    let named = || std::fs::read_to_string(timezone).ok().map(|s| s.trim().to_string());
+    linked.or_else(named).filter(|z| !z.is_empty() && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)))
 }
 
 pub fn docker(ui: &mut dyn Ui, d: &Draft) -> Result<()> {
@@ -203,6 +215,18 @@ fn ids() -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn the_time_zone_goes_into_the_container() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (link, name) = (tmp.path().join("localtime"), tmp.path().join("timezone"));
+        assert_eq!(time_zone(&link, &name), None);
+        std::fs::write(&name, "America/New_York\n").unwrap();
+        assert_eq!(time_zone(&link, &name).as_deref(), Some("America/New_York"));
+        std::os::unix::fs::symlink("../usr/share/zoneinfo/Asia/Tokyo", &link).unwrap();
+        assert_eq!(time_zone(&link, &name).as_deref(), Some("Asia/Tokyo"));
+    }
 
     #[test]
     fn system_unit_runs_as_who_owns_the_settings() {

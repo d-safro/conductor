@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::{find, match_album, n, s, statuses, text::tk};
+use super::{find, match_album, n, on_album, s, statuses, text};
 use crate::{api::AppState, db::now};
 
 /// A library album as Deezer has it: Deezer's album, its songs in order with your copy of each (None: you don't
@@ -36,18 +36,25 @@ pub async fn album_songs(
     let arrived = statuses(st, &keys).await;
     let mut used: HashSet<String> = HashSet::new();
     let mut songs = vec![];
+    let titles: Vec<String> = rows.iter().map(|r| s(&r.2, "title").to_string()).collect();
+    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
     for (pos, key, t, had) in rows {
         let free = |id: &String| !used.contains(id);
         // yours on this album first (a download filed into it is too); then the copy it pointed to, the download
         // asked for from here, or the same song anywhere in your library
-        let mut mine = local.iter().find(|(id, title)| free(id) && tk(title) == tk(s(&t, "title"))).map(|(id, _)| id.clone());
-        for id in [had.clone(), arrived.get(&key).and_then(|a| a.local_id.clone())].into_iter().flatten() {
+        let mut mine = on_album(&titles, local, &used, s(&t, "title"));
+        // (what was kept may be another version of it, from a Conductor that took the plain song for the live one)
+        let kept = match &had {
+            Some(id) if other_version(st, id, (s(&t, "title"), name, n(&t, "duration"))).await => None,
+            _ => had.clone(),
+        };
+        for id in [kept, arrived.get(&key).and_then(|a| a.local_id.clone())].into_iter().flatten() {
             if mine.is_none() && free(&id) && exists(st, &id).await {
                 mine = Some(id);
             }
         }
         if mine.is_none() {
-            mine = find(st, s(&t, "title"), s(&t["artist"], "name"), Some(n(&t, "duration"))).await.map(|x| x.id).filter(free);
+            mine = find(st, s(&t, "title"), s(&t["artist"], "name"), name, Some(n(&t, "duration"))).await.map(|x| x.id).filter(free);
         }
         if let Some(m) = &mine {
             used.insert(m.clone());
@@ -146,6 +153,16 @@ async fn exists(st: &AppState, id: &str) -> bool {
         .fetch_one(&st.db)
         .await
         .is_ok_and(|c| c > 0)
+}
+
+async fn other_version(st: &AppState, id: &str, want: text::Named<'_>) -> bool {
+    let have: Option<(String, String, i64)> = sqlx::query_as("SELECT title, album_name, duration_ms / 1000 FROM track WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    have.is_some_and(|(t, al, secs)| text::tk(&t) == text::tk(want.0) && text::same_recording(want, (&t, &al, secs)).is_none())
 }
 
 /// The album a downloaded song goes into: the library album it was last seen missing from, as it's tagged now.

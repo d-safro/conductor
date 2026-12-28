@@ -44,10 +44,12 @@ it). Put `ffmpeg.exe` in the same folder. More in [deploy/README.md](../deploy/R
 **Docker** (Linux, x86-64 or ARM64):
 
 ```bash
-docker run -d --name conductor -p 4533:4533 \
+docker run -d --name conductor -p 4533:4533 -e TZ=Europe/London \
   -v conductor-data:/data -v /path/to/music:/music \
   ghcr.io/d-safro/conductor
 ```
+
+With `TZ` set to your own time zone: without it, the Daylist, the mixes and your stats go by UTC.
 
 Then open `http://<server>:4533/setup` from the server itself (or with the one-time link
 `docker exec conductor conductor setup link` shows) to make the first admin, or start it with `-e CONDUCTOR_ADMIN_USER=me -e CONDUCTOR_ADMIN_PASSWORD=…`. Any setting can

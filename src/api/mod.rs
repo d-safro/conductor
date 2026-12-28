@@ -74,6 +74,8 @@ pub struct AppState {
     pub torrents: crate::catalog::torrent::Torrents,
     /// One Soulseek search at a time; inside, when the last one started (the next waits out the gap after it).
     pub search_pace: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// the requests slskd has downloaded whose file isn't in its folder (`slskd_downloads`)
+    pub soulseek_lost: std::sync::Mutex<std::collections::HashSet<String>>,
     /// the VPN downloads go through, as last checked (vpn.rs)
     pub vpn: std::sync::RwLock<crate::vpn::Status>,
     /// opens /setup from another computer while there's no admin (printed at start)
@@ -105,6 +107,7 @@ impl AppState {
             instant: Default::default(),
             torrents: Default::default(),
             search_pace: Default::default(),
+            soulseek_lost: Default::default(),
             db,
             secrets,
             cfg,
