@@ -396,9 +396,44 @@ pub fn default_data_dir() -> PathBuf {
 pub const SECRET_KEYS: &[&str] =
     &["slskd_api_key", "lidarr_api_key", "prowlarr_api_key", "qbittorrent_password", "listenbrainz_token", "lastfm_api_key", "lastfm_secret", "tidal_client_secret", "audiomuse_token", "vpn_check_key", "proxy"];
 
-/// The config file used when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the default).
-pub fn default_config_path() -> PathBuf {
+/// Where the config file is looked for when none is given: config.toml in the data folder (CONDUCTOR_DATA_DIR, else the
+/// default).
+pub fn default_config_place() -> PathBuf {
     var_os("DATA_DIR").map(PathBuf::from).unwrap_or_else(default_data_dir).join("config.toml")
+}
+
+/// The config file used when none is given: the one in `default_config_place`, or the one it points to.
+pub fn default_config_path() -> PathBuf {
+    follow(default_config_place())
+}
+
+/// Is there a config file to use when none is given? (One it points to may be on a drive that isn't connected now:
+/// it's there all the same, and nothing starts anew without it.)
+pub fn has_default_config() -> bool {
+    default_config_place().is_file()
+}
+
+/// In a config.toml in the default place: the settings are in this file, in the data folder chosen in setup.
+pub const SETTINGS_FILE: &str = "settings_file";
+
+/// The settings file this one points to (`point_to`), else itself.
+pub fn follow(path: PathBuf) -> PathBuf {
+    let to = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| toml::from_str::<toml::Table>(&t).ok())
+        .and_then(|t| t.get(SETTINGS_FILE)?.as_str().map(PathBuf::from));
+    to.unwrap_or(path)
+}
+
+/// Leave word in `place` that the settings are in `settings`.
+pub fn point_to(place: &std::path::Path, settings: &std::path::Path) -> Result<()> {
+    if let Some(d) = place.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut t = toml::Table::new();
+    t.insert(SETTINGS_FILE.into(), std::path::absolute(settings)?.to_string_lossy().to_string().into());
+    let text = format!("# Conductor's settings are in the data folder chosen in `conductor setup`:\n{}", toml::to_string(&t)?);
+    write_atomic(place, text.as_bytes()).with_context(|| format!("writing {}", place.display()))
 }
 
 /// Write a file only its owner can read (secrets.toml, secret.key, the VPN's keys). It's made that way from the
@@ -673,8 +708,9 @@ impl Config {
         let path = path.or_else(|| var_os("CONFIG").map(PathBuf::from)).or_else(|| {
             // an older install's settings are in the old default folder: moved first, so they're found
             move_old_data_dir();
-            Some(default_config_path()).filter(|p| p.is_file())
+            Some(default_config_place()).filter(|p| p.is_file())
         });
+        let path = path.map(follow);
         let mut t: toml::Table = match &path {
             Some(p) => {
                 let mut t: toml::Table = toml::from_str(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?)

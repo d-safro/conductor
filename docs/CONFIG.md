@@ -188,4 +188,5 @@ With the environment alone: `CONDUCTOR_MUSIC=/path/to/music` (one folder; `CONDU
 
 `data_dir` defaults to `~/.local/share/conductor` on Linux and `%ProgramData%\conductor` on Windows (the service),
 and `/data` in the Docker image. The settings file is `config.toml` in it unless `--config` or `CONDUCTOR_CONFIG`
-says otherwise.
+says otherwise. When `conductor setup` is given another data folder, the settings go there, and the `config.toml` in the
+default folder says where they are (`settings_file = "…/config.toml"`), so `conductor` alone finds them.

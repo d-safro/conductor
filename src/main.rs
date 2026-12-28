@@ -164,7 +164,7 @@ pub async fn run(args: Vec<String>, config_path: Option<PathBuf>, shutdown: Shut
         && config_path.is_none()
         && conductor::config::var_os("CONFIG").is_none()
         && conductor::config::var_os("MUSIC").is_none()
-        && !conductor::config::default_config_path().is_file()
+        && !conductor::config::has_default_config()
         && std::io::IsTerminal::is_terminal(&std::io::stdin());
     let config_path = if first_start { Some(conductor::prelude::cli(None, &[]).await?) } else { config_path };
     let cfg = Config::load(config_path)?;
