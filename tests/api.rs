@@ -5076,6 +5076,52 @@ async fn wrong_passwords_of_one_device_dont_lock_out_the_others() {
 }
 
 #[tokio::test]
+async fn your_own_password_changes_only_with_the_current_one() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    auth::create_user(&s.st.db, &s.st.secrets, "kim", "kim pass", false).await.unwrap();
+    // a token and its salt, as any address of sam's has them; not the password
+    let with_token = |method: &str, q: &str| {
+        let t = format!("{:x}", md5::compute("sam passsalt1"));
+        let rq = s.http.get(format!("{}/rest/{method}?u=sam&t={t}&s=salt1&c=test&f=json&username=sam&password=taken%20over{q}", s.base));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"].clone() }
+    };
+    let r = with_token("changePassword", "").await;
+    assert_eq!(r["error"]["code"], 10, "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("Update the app"), "{r}");
+    // (a password beside a token isn't checked at sign-in, so it's checked here)
+    for q in ["&currentPassword=a%20guess", "&p=a%20guess", "&currentPassword=", "&currentPassword=enc:zz"] {
+        assert_ne!(with_token("changePassword", q).await["status"], "ok", "{q}");
+    }
+    s.ok_as("sam", "sam pass", "ping", &[]).await;
+    // with it: from an app that sends it, plain or as hex, or one that signs in with the password itself
+    assert_eq!(with_token("changePassword", "&currentPassword=enc:73616d2070617373").await["status"], "ok");
+    s.ok_as("sam", "taken over", "changePassword", &[("username", "SAM"), ("password", "sam pass")]).await;
+    assert_eq!(with_token("changePassword", "&currentPassword=sam%20pass").await["status"], "ok");
+    s.ok_as("sam", "taken over", "changePassword", &[("username", "sam"), ("password", "sam pass")]).await;
+
+    // guessing it this way is limited too
+    for _ in 0..auth::ADMIN_TRIES {
+        with_token("changePassword", "&currentPassword=a%20guess").await;
+    }
+    let r = with_token("changePassword", "&currentPassword=sam%20pass").await;
+    assert!(r["error"]["message"].as_str().unwrap().contains("Too many"), "{r}");
+
+    // an admin sets someone else's without it, as before, but not their own
+    s.ok("changePassword", &[("username", "kim"), ("password", "kim new pass")]).await;
+    s.ok("updateUser", &[("username", "kim"), ("password", "kim newer pass")]).await;
+    s.ok_as("kim", "kim newer pass", "ping", &[]).await;
+    for method in ["changePassword", "updateUser"] {
+        assert_eq!(s.call(method, &[("username", USER), ("password", "another pass")]).await["error"]["code"], 10, "{method}");
+        s.ok(method, &[("username", USER), ("password", PASS), ("currentPassword", PASS)]).await;
+    }
+}
+
+#[tokio::test]
 async fn signing_in_takes_a_small_body_only() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
@@ -6523,7 +6569,7 @@ async fn every_call_has_a_recorded_shape() {
         ("createBookmark", vec![("id", one.as_str()), ("position", "1000")]),
         ("deleteBookmark", vec![("id", one.as_str())]),
         ("refreshPodcasts", vec![]),
-        ("changePassword", vec![("username", USER), ("password", PASS)]),
+        ("changePassword", vec![("username", USER), ("password", PASS), ("currentPassword", PASS)]),
         ("refreshMix", vec![("kind", "daylist")]),
         ("refreshConcerts", vec![]),
         ("getScrobbling", vec![]),

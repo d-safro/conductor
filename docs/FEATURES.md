@@ -81,10 +81,12 @@ The detailed list. The [README](../README.md) has the short version.
   the whole library 500 songs at a time ~10 s in all (stable paging, nothing skipped or repeated).
 - **Login**: Subsonic token (`t` + `s`), password (`p`, also `enc:`), and OpenSubsonic API keys (`apiKey`).
   Passwords are stored encrypted with a key in `secret.key` beside the database, never in it. Wrong passwords are
-  limited per user per address (30 every 15 minutes from apps, 10 on the admin page); a right one resets the count.
+  limited per user per address (30 every 15 minutes from apps, 10 on the admin page), apart for each device that has
+  signed in before; a device with the password from before a change isn't counted.
 - **Users** (`getUser`, `getUsers`, `createUser`, `updateUser`, `deleteUser`, `changePassword`, `getAvatar`): admins
-  manage users from any app or Podium; everyone can change their own password; the last admin can't be removed or
-  demoted. Two kinds of user, admins and everyone else; `getAvatar` draws a simple picture per user.
+  manage users from any app or Podium; everyone can change their own password, with the current one (`currentPassword`,
+  or `p` from apps that sign in with it); the last admin can't be removed or demoted. Two kinds of user, admins and
+  everyone else; `getAvatar` draws a simple picture per user.
 - **A library per account** (`encore.library`): an account shares the server's library (as every account did, and
   every account made before 1.11 still does) or has its own, which lists only the songs it added: by a heart, a
   rating of 4 or 5, a hearted album, a playlist of its own, a song it asked for, or `addToLibrary`. One set of files:
