@@ -66,8 +66,8 @@ async fn login(
     {
         let mut t = st.native_tokens.lock().await;
         let n = now();
-        t.retain(|_, (_, exp)| *exp > n);
-        t.insert(token.clone(), (user.id.clone(), n + TOKEN_HOURS * 3600));
+        t.retain(|_, s| s.expires > n);
+        t.insert(token.clone(), auth::Session { user_id: user.id.clone(), expires: n + TOKEN_HOURS * 3600, password_enc: user.password_enc.clone() });
     }
     Json(json!({ "id": user.id, "name": user.name, "username": user.name, "isAdmin": user.is_admin, "token": token }))
         .into_response()
@@ -76,15 +76,16 @@ async fn login(
 async fn user_of(st: &Shared, h: &HeaderMap) -> Option<User> {
     let v = h.get("x-nd-authorization").or_else(|| h.get("authorization"))?.to_str().ok()?;
     let tok = v.strip_prefix("Bearer ").unwrap_or(v).trim();
-    let uid = {
+    let (uid, enc) = {
         let t = st.native_tokens.lock().await;
-        t.get(tok).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())?
+        t.get(tok).filter(|s| s.expires > now()).map(|s| (s.user_id.clone(), s.password_enc.clone()))?
     };
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
+    let user: Option<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
         .bind(uid)
         .fetch_optional(&st.db)
         .await
-        .ok()?
+        .ok()?;
+    user.filter(|u| u.password_enc == enc)
 }
 
 macro_rules! need_user {

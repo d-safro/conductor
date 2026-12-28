@@ -9,6 +9,7 @@
 //!                                                         (--if-missing: a user that's there is left as it is)
 //!   conductor [--config FILE] user passwd NAME
 //!   conductor [--config FILE] apikey NAME [LABEL]          prints a new API key
+//!   conductor [--config FILE] apikeys NAME [remove ID|all]  lists a user's API keys, or removes one
 //!   conductor [--config FILE] backup [FILE]                 everything needed to come back, in one zip
 //!   conductor [--config FILE] restore FILE [--force]        put a backup back (Conductor stopped; see src/backup.rs)
 //!   conductor [--config FILE] import-navidrome NAVIDROME.DB [--artwork DIR] [--nd-key KEY] [--replace]   (a copy of the database)
@@ -49,6 +50,7 @@ conductor user add NAME [--admin] [--own-library] [--if-missing]   (password fro
                                                    --own-library: their own library, empty to begin with)
 conductor user passwd NAME
 conductor apikey NAME [LABEL]               print a new API key
+conductor apikeys NAME [remove ID|all]      list a user's API keys, or remove one (or all): it stops working at once
 conductor tidal login                       sign tiddl in to your TIDAL account, for downloads from TIDAL
 conductor backup [FILE]                     everything needed to come back, in one zip
 conductor restore FILE [--force]            put a backup back (Conductor stopped)
@@ -154,6 +156,8 @@ pub async fn run(args: Vec<String>, config_path: Option<PathBuf>, shutdown: Shut
             | ["backup", ..]
             | ["restore", _, ..]
             | ["apikey", _, ..]
+            | ["apikeys", _]
+            | ["apikeys", _, "remove", _]
             | ["import-navidrome", _, ..]
             | ["import-music-lookup", _, ..]
             | ["import", ..]
@@ -226,6 +230,29 @@ pub async fn run(args: Vec<String>, config_path: Option<PathBuf>, shutdown: Shut
         ["apikey", name, rest @ ..] => {
             let key = auth::create_api_key(&pool, name, rest.first().copied().unwrap_or("cli")).await?;
             println!("{key}");
+            Ok(())
+        }
+        ["apikeys", name, rest @ ..] => {
+            let u = auth::user_by_name(&pool, name).await?.with_context(|| format!("no user {name}"))?;
+            let keys = auth::api_keys(&pool, &u.id).await?;
+            if let ["remove", id] = rest {
+                let gone: Vec<_> = keys.iter().filter(|k| *id == "all" || k.id == *id).collect();
+                if gone.is_empty() && *id != "all" {
+                    bail!("{name} has no API key {id} (`conductor apikeys {name}` lists them)");
+                }
+                for k in &gone {
+                    auth::delete_api_key(&pool, &u.id, &k.id).await?;
+                    println!("removed {}  {}", k.id, k.label);
+                }
+                return Ok(());
+            }
+            if keys.is_empty() {
+                println!("no API keys");
+            }
+            for k in keys {
+                let used = k.last_used_at.map_or("never used".into(), |t| format!("last used {}", db::iso(t)));
+                println!("{}  {}  (made {}, {used})", k.id, k.label, db::iso(k.created_at));
+            }
             Ok(())
         }
         ["import-navidrome", db_path, rest @ ..] => {

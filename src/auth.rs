@@ -103,6 +103,14 @@ pub async fn create_first_admin(db: &Db, s: &Secrets, name: &str, password: &str
     Ok((r.rows_affected() > 0).then_some(id))
 }
 
+/// A sign-in kept in memory (the Navidrome stand-in's token, Podium's cookie). It ends when the password it was made
+/// with changes, whoever changes it (an app, Podium, `conductor user passwd`).
+pub struct Session {
+    pub user_id: String,
+    pub expires: i64,
+    pub password_enc: String,
+}
+
 pub async fn set_password(db: &Db, s: &Secrets, name: &str, password: &str) -> Result<bool> {
     let r =
         sqlx::query("UPDATE user SET password_enc = ? WHERE name = ?").bind(s.encrypt(password)).bind(name).execute(db).await?;
@@ -314,6 +322,47 @@ pub async fn create_api_key(db: &Db, user: &str, label: &str) -> Result<String> 
         .execute(db)
         .await?;
     Ok(key)
+}
+
+/// How much of a key's hash names it in lists: enough to tell a user's keys apart, and no use for signing in.
+const KEY_ID: usize = 12;
+
+/// An API key as its owner sees it: the key itself isn't kept.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ApiKey {
+    pub id: String,
+    pub label: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+impl ApiKey {
+    pub fn json(&self) -> serde_json::Value {
+        let mut v = serde_json::json!({ "id": self.id, "label": self.label, "created": db::iso(self.created_at) });
+        if let Some(t) = self.last_used_at {
+            v["lastUsed"] = db::iso(t).into();
+        }
+        v
+    }
+}
+
+pub async fn api_keys(db: &Db, user_id: &str) -> Result<Vec<ApiKey>> {
+    Ok(sqlx::query_as("SELECT substr(hash, 1, ?) AS id, label, created_at, last_used_at FROM api_key WHERE user_id = ? ORDER BY created_at, rowid")
+        .bind(KEY_ID as i64)
+        .bind(user_id)
+        .fetch_all(db)
+        .await?)
+}
+
+/// Removes one of a user's keys: apps that sign in with it can't any more. False: they have no such key.
+pub async fn delete_api_key(db: &Db, user_id: &str, id: &str) -> Result<bool> {
+    let r = sqlx::query("DELETE FROM api_key WHERE user_id = ? AND substr(hash, 1, ?) = ?")
+        .bind(user_id)
+        .bind(KEY_ID as i64)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(r.rows_affected() > 0)
 }
 
 pub fn sha256(s: &str) -> String {

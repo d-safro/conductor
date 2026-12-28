@@ -5122,6 +5122,103 @@ async fn your_own_password_changes_only_with_the_current_one() {
 }
 
 #[tokio::test]
+async fn a_changed_password_ends_the_other_sign_ins() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", true).await.unwrap();
+    // the app's own sign-in (playlists), and Podium's
+    let app = |user: &'static str, pass: &'static str| {
+        let rq = s.http.post(format!("{}/auth/login", s.base)).json(&serde_json::json!({"username": user, "password": pass}));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string() }
+    };
+    let app_works = |token: String| {
+        let rq = s.http.get(format!("{}/api/playlist", s.base)).header("x-nd-authorization", format!("Bearer {token}"));
+        async move { rq.send().await.unwrap().status().as_u16() }
+    };
+    let podium = |path: &str| format!("{}/admin/api/{path}", s.base);
+    let sign_in = |user: &'static str, pass: &'static str| {
+        let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+        let rq = http.post(podium("login")).header("x-conductor", "1").json(&serde_json::json!({"username": user, "password": pass}));
+        async move {
+            assert_eq!(rq.send().await.unwrap().status(), 200);
+            http
+        }
+    };
+    let podium_works = |http: &reqwest::Client| {
+        let rq = http.get(podium("status"));
+        async move { rq.send().await.unwrap().status().as_u16() }
+    };
+    let (sams_app, my_app) = (app("sam", "sam pass").await, app(USER, PASS).await);
+    let (sams_podium, mine, mine_elsewhere) = (sign_in("sam", "sam pass").await, sign_in(USER, PASS).await, sign_in(USER, PASS).await);
+    assert_eq!((app_works(sams_app.clone()).await, podium_works(&sams_podium).await), (200, 200));
+
+    s.ok_as("sam", "sam pass", "changePassword", &[("username", "sam"), ("password", "sam pass 2")]).await;
+    assert_eq!((app_works(sams_app).await, podium_works(&sams_podium).await), (401, 401), "sam's sign-ins outlived the password");
+    assert_eq!((app_works(my_app.clone()).await, podium_works(&mine).await), (200, 200), "someone else's ended");
+
+    // changed in Podium: the page it's changed on stays signed in, the others don't
+    let r = mine.post(podium(&format!("users/{USER}/password"))).header("x-conductor", "1").json(&serde_json::json!({"password": "new pass"}));
+    assert_eq!(r.send().await.unwrap().status(), 200);
+    assert_eq!((podium_works(&mine).await, podium_works(&mine_elsewhere).await, app_works(my_app).await), (200, 401, 401));
+    // changed by another program (`conductor user passwd`)
+    auth::set_password(&s.st.db, &s.st.secrets, USER, "newer pass").await.unwrap();
+    assert_eq!(podium_works(&mine).await, 401);
+}
+
+#[tokio::test]
+async fn api_keys_can_be_listed_and_removed() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    auth::create_user(&s.st.db, &s.st.secrets, "sam", "sam pass", false).await.unwrap();
+    let key = |label: &'static str| auth::create_api_key(&s.st.db, "sam", label);
+    let (phone, car, old) = (key("phone").await.unwrap(), key("car").await.unwrap(), key("old").await.unwrap());
+    let mine = auth::create_api_key(&s.st.db, USER, "mine").await.unwrap();
+    let works = |k: &str| {
+        let rq = s.http.get(format!("{}/rest/ping?apiKey={k}&f=json", s.base));
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"]["status"] == "ok" }
+    };
+    assert!(works(&phone).await && works(&car).await && works(&old).await && works(&mine).await);
+
+    // your own: which is which, never the key itself
+    let r = s.ok_as("sam", "sam pass", "getApiKeys", &[]).await;
+    let keys = r["apiKeys"]["apiKey"].as_array().unwrap().clone();
+    assert_eq!(keys.iter().map(|k| k["label"].as_str().unwrap()).collect::<Vec<_>>(), ["phone", "car", "old"]);
+    assert!(keys.iter().all(|k| k["created"].is_string() && k["lastUsed"].is_string()), "{r}");
+    assert!(![&phone, &car, &old].iter().any(|k| r.to_string().contains(k.as_str())), "{r}");
+    let id = |label: &str| keys.iter().find(|k| k["label"] == label).unwrap()["id"].as_str().unwrap().to_string();
+    // someone else's: only an admin
+    assert_eq!(s.call_as("sam", "sam pass", "getApiKeys", &[("username", USER)]).await["error"]["code"], 50);
+    let my_id = s.ok("getApiKeys", &[]).await["apiKeys"]["apiKey"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(s.call_as("sam", "sam pass", "deleteApiKey", &[("username", USER), ("id", &my_id)]).await["error"]["code"], 50);
+    assert_eq!(s.call_as("sam", "sam pass", "deleteApiKey", &[("id", &my_id)]).await["error"]["code"], 70);
+    s.ok_as("sam", "sam pass", "deleteApiKey", &[("id", &id("phone"))]).await;
+    s.ok("deleteApiKey", &[("username", "sam"), ("id", &id("car"))]).await;
+    assert!(!works(&phone).await && !works(&car).await && works(&old).await && works(&mine).await);
+
+    // in Podium
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let api = |p: &str| format!("{}/admin/api/{p}", s.base);
+    http.post(api("login")).header("x-conductor", "1").json(&serde_json::json!({"username": USER, "password": PASS})).send().await.unwrap();
+    let list: Value = http.get(api("users/sam/apikeys")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((list.as_array().unwrap().len(), list[0]["label"].as_str()), (1, Some("old")));
+    let del = |h: bool| {
+        let rq = http.delete(api(&format!("users/sam/apikeys/{}", id("old"))));
+        if h { rq.header("x-conductor", "1") } else { rq }
+    };
+    assert_eq!(del(false).send().await.unwrap().status(), 403);
+    assert_eq!(del(true).send().await.unwrap().status(), 200);
+    assert_eq!(del(true).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(api("users/sam/apikeys")).send().await.unwrap().status(), 401);
+    assert!(!works(&old).await);
+}
+
+#[tokio::test]
 async fn signing_in_takes_a_small_body_only() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
@@ -5283,7 +5380,7 @@ async fn pictures_and_names_of_people() {
     }
     let s = Server::start().await;
     let exts = s.ok("getOpenSubsonicExtensions", &[]).await;
-    assert!(exts["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.account" && e["versions"] == serde_json::json!([1])));
+    assert!(exts["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.account" && e["versions"] == serde_json::json!([1, 2])));
     s.ok("createUser", &[("username", "sam"), ("password", "sam pass")]).await;
 
     // nobody has chosen a name or a picture yet

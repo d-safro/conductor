@@ -82,7 +82,10 @@ The detailed list. The [README](../README.md) has the short version.
 - **Login**: Subsonic token (`t` + `s`), password (`p`, also `enc:`), and OpenSubsonic API keys (`apiKey`).
   Passwords are stored encrypted with a key in `secret.key` beside the database, never in it. Wrong passwords are
   limited per user per address (30 every 15 minutes from apps, 10 on the admin page), apart for each device that has
-  signed in before; a device with the password from before a change isn't counted.
+  signed in before; a device with the password from before a change isn't counted. A changed password ends that
+  person's other sign-ins (Podium, the playlist calls of older Encores), not their API keys: those are listed and
+  removed one by one, in Podium, with `conductor apikeys NAME [remove ID|all]`, or by an app (`getApiKeys`,
+  `deleteApiKey`).
 - **Users** (`getUser`, `getUsers`, `createUser`, `updateUser`, `deleteUser`, `changePassword`, `getAvatar`): admins
   manage users from any app or Podium; everyone can change their own password, with the current one (`currentPassword`,
   or `p` from apps that sign in with it); the last admin can't be removed or demoted. Two kinds of user, admins and

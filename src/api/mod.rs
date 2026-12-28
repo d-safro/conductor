@@ -58,8 +58,8 @@ pub struct AppState {
     pub scan: Arc<ScanStatus>,
     /// user id → what each player reported last (scrobble submission=false, reportPlayback)
     pub now_playing: Mutex<HashMap<(String, String), NowPlaying>>,
-    /// sign-in tokens for the Navidrome stand-in: token → (user id, expires)
-    pub native_tokens: Mutex<HashMap<String, (String, i64)>>,
+    /// sign-in tokens for the Navidrome stand-in, and Podium's (`admin:…`)
+    pub native_tokens: Mutex<HashMap<String, auth::Session>>,
     /// devices, sign-in codes, Jams
     pub live: crate::live::Live,
     /// wakes the podcast worker (something to download, a new show)
@@ -501,7 +501,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
             { "name": "encore.search", "versions": [1] },
             { "name": "encore.library", "versions": [1] },
             { "name": "encore.tags", "versions": [1] },
-            { "name": "encore.account", "versions": [1] },
+            { "name": "encore.account", "versions": [1, 2] },
         ] })),
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
@@ -577,6 +577,8 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
         "updateUser" => users::update_user(c).await,
         "deleteUser" => users::delete_user(c).await,
         "changePassword" => users::change_password(c).await,
+        "getApiKeys" => users::get_api_keys(c).await,
+        "deleteApiKey" => users::delete_api_key(c).await,
         "getAvatar" => users::get_avatar(c).await,
         "setAvatar" => users::set_avatar(c).await,
         "deleteAvatar" => users::delete_avatar(c).await,

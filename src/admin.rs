@@ -85,6 +85,8 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/personal/share", post(personal_share))
         .route("/admin/api/personal/delete", post(personal_delete))
         .route("/admin/api/users/{name}/apikey", post(new_api_key))
+        .route("/admin/api/users/{name}/apikeys", get(api_keys))
+        .route("/admin/api/users/{name}/apikeys/{id}", delete(delete_api_key))
 }
 
 fn err(code: StatusCode, msg: &str) -> Response {
@@ -104,9 +106,9 @@ async fn admin(st: &Shared, h: &HeaderMap, write: bool) -> Result<User, Response
         return Err(err(StatusCode::FORBIDDEN, "missing X-Conductor header"));
     }
     let tok = cookie_of(h).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))?;
-    let uid = {
+    let (uid, enc) = {
         let t = st.native_tokens.lock().await;
-        t.get(&format!("admin:{tok}")).filter(|(_, exp)| *exp > now()).map(|(u, _)| u.clone())
+        t.get(&format!("admin:{tok}")).filter(|s| s.expires > now()).map(|s| (s.user_id.clone(), s.password_enc.clone()))
     }
     .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "sign in"))?;
     let u: Option<User> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {} FROM user WHERE id = ?", crate::auth::USER_COLS)))
@@ -116,6 +118,7 @@ async fn admin(st: &Shared, h: &HeaderMap, write: bool) -> Result<User, Response
         .ok()
         .flatten();
     match u {
+        Some(u) if u.password_enc != enc => Err(err(StatusCode::UNAUTHORIZED, "sign in")), // changed since
         Some(u) if u.is_admin => Ok(u),
         _ => Err(err(StatusCode::FORBIDDEN, "admins only")),
     }
@@ -158,7 +161,8 @@ async fn login(
         return err(StatusCode::FORBIDDEN, "This page is for admins");
     }
     let tok = format!("{}{}", db::random_id(), db::random_id());
-    st.native_tokens.lock().await.insert(format!("admin:{tok}"), (u.id, now() + HOURS * 3600));
+    let session = auth::Session { user_id: u.id, expires: now() + HOURS * 3600, password_enc: u.password_enc };
+    st.native_tokens.lock().await.insert(format!("admin:{tok}"), session);
     // Secure when it came over HTTPS (a domain through Prelude's proxy): the browser then never sends it in the clear
     let secure = if https(&st.cfg, &h, peer) { "; Secure" } else { "" };
     let c = format!("{COOKIE}={tok}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={}{secure}", HOURS * 3600);
@@ -849,13 +853,44 @@ struct Password {
 }
 
 async fn set_password(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>, Json(b): Json<Password>) -> Response {
-    need_admin!(st, h, true);
+    let me = need_admin!(st, h, true);
     if b.password.len() < 6 {
         return err(StatusCode::BAD_REQUEST, "At least 6 characters");
     }
     match auth::set_password(&st.db, &st.secrets, &name, &b.password).await {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(true) => {
+            // your own: this page stays signed in, your other sign-ins end
+            if let (Ok(Some(u)), Some(tok)) = (auth::user_by_name(&st.db, &name).await, cookie_of(&h))
+                && u.id == me.id
+                && let Some(s) = st.native_tokens.lock().await.get_mut(&format!("admin:{tok}"))
+            {
+                s.password_enc = u.password_enc;
+            }
+            Json(json!({ "ok": true })).into_response()
+        }
         _ => err(StatusCode::NOT_FOUND, "No such user"),
+    }
+}
+
+async fn api_keys(State(st): State<Shared>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    need_admin!(st, h, false);
+    let Ok(Some(u)) = auth::user_by_name(&st.db, &name).await else { return err(StatusCode::NOT_FOUND, "No such user") };
+    match auth::api_keys(&st.db, &u.id).await {
+        Ok(k) => Json(k.iter().map(auth::ApiKey::json).collect::<Vec<_>>()).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "database"),
+    }
+}
+
+async fn delete_api_key(State(st): State<Shared>, h: HeaderMap, Path((name, id)): Path<(String, String)>) -> Response {
+    let me = need_admin!(st, h, true);
+    let Ok(Some(u)) = auth::user_by_name(&st.db, &name).await else { return err(StatusCode::NOT_FOUND, "No such user") };
+    match auth::delete_api_key(&st.db, &u.id, &id).await {
+        Ok(true) => {
+            tracing::info!(user = %u.name, by = %me.name, "API key removed");
+            Json(json!({ "ok": true })).into_response()
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, "No such API key"),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "database"),
     }
 }
 

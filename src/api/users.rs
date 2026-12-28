@@ -1,6 +1,6 @@
 //! Users over the Subsonic API: `getUser` `getUsers` `createUser` `updateUser` `deleteUser` `changePassword`
 //! `getAvatar`, and their own pictures and names (`encore.account`: `setAvatar` `deleteAvatar` `setProfile`, see
-//! `crate::profile`). Conductor has two kinds of user, admins and everyone else, so the roles follow from that:
+//! `crate::profile`) and API keys (`getApiKeys` `deleteApiKey`). Conductor has two kinds of user, admins and everyone else, so the roles follow from that:
 //! everyone may stream, download, make playlists and share; admins also manage users and podcasts. Changing other
 //! people is for admins; there's always at least one admin left. Someone's picture is chosen only by them: an admin
 //! may take it away, or change their name, but never put a picture on someone.
@@ -228,6 +228,23 @@ async fn whose(c: &Ctx, admins: bool, what: &str) -> Result<Person, ApiError> {
         return Err(ApiError::new(50, what));
     }
     person(c, name).await
+}
+
+/// The API keys someone's apps sign in with: which is which (never the key itself). Yourself; admins anyone.
+pub async fn get_api_keys(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can see someone else's API keys").await?;
+    let keys = auth::api_keys(&c.st.db, &u.id).await?;
+    ok(json!({ "apiKeys": { "apiKey": keys.iter().map(auth::ApiKey::json).collect::<Vec<_>>() } }))
+}
+
+/// `id`, of getApiKeys: that key stops working at once. Yourself; admins anyone.
+pub async fn delete_api_key(c: &Ctx) -> Result<Reply, ApiError> {
+    let u = whose(c, true, "Only admins can remove someone else's API keys").await?;
+    if !auth::delete_api_key(&c.st.db, &u.id, c.p.req("id")?).await? {
+        return Err(ApiError::not_found("API key"));
+    }
+    tracing::info!(user = %u.name, by = %c.user.name, "API key removed");
+    empty()
 }
 
 /// `POST`, the picture as the body (the login in the address). Only for yourself: admins can take someone's picture
