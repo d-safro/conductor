@@ -1870,6 +1870,51 @@ async fn a_song_played_before_plays_without_a_search() {
     assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
 }
 
+/// The next song in an app's queue, got ready ahead (`lookupSongs` with `ahead`): it's found and downloaded before
+/// anyone listens, and starts with no wait when its turn comes. One that YouTube Music doesn't have isn't said to
+/// have failed: nobody asked to hear it yet.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_song_is_ready_before_its_turn() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else { return };
+    std::fs::write(tools.join("go"), "").unwrap();
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900"), ("ahead", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "finding", "{r}");
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "it to be ready").await;
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(asked, 0, "getting it ready asks for nothing to keep");
+    // its turn: all of it at once, from what's here, and yt-dlp isn't run again
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    assert_eq!(log().lines().count(), 2, "{}", log());
+
+    // YouTube Music has only a live version of the next one: nothing is said (nobody asked to hear it yet)…
+    std::fs::write(tools.join("search.jsonl"), "{\"id\": \"LIVE0000001\", \"title\": \"Uh-Oh, Love Comes to Town (Live)\"}\n").unwrap();
+    s.ok("lookupSongs", &[("ahead", "dz-t-901")]).await;
+    let word = async |id: &str| s.ok("lookupSongs", &[("id", id)]).await["lookupSongs"]["song"][0].get("instant").cloned();
+    wait_for(async || word("dz-t-901").await.is_none(), "the look to end").await;
+    assert_eq!(log().lines().count(), 3, "{}", log());
+    // …until someone listens: then it's looked for again, and the app is told it can't be played at once
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-901"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg", "silence");
+    assert_eq!(word("dz-t-901").await, Some(serde_json::json!("failed")));
+    assert_eq!(log().lines().count(), 4, "{}", log());
+}
+
 /// Where a song can't be played at once, everything is as it was: silence for the app that waits, the preview for
 /// the others, and `lookupSongs` says so.
 #[cfg(unix)]

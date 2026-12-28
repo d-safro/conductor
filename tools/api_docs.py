@@ -66,7 +66,10 @@ EXTENSIONS = {
                        "getAlbum and getArtist answers with `dz-…` ids (accepted everywhere an id is); hearting or "
                        "adding one asks for it. Only with a downloader (or `catalog = true`). A library album's list from Deezer is looked up once and kept; a ⬇ song from it is filed into that album when it's downloaded (tagged with the album's name, artist, year, genre, disc and track).",
                        [("lookupSongs", "Where songs asked for are (status, and the song id once here); "
-                         "fetch=true asks for them."),
+                         "fetch=true asks for them. `ahead` (one or two ids: the songs that play next in the app's "
+                         "queue) gets them ready to play at once now, from YouTube Music, so they start with no wait "
+                         "when their turn comes; nothing is kept or asked for by it, and a song YouTube Music doesn't "
+                         "have gets no `instant` until someone listens to it (Conductor 1.15)."),
                         ("getDiscoveries", "Songs you might like that you don't have."),
                         ("getSongDiscoveries", "The same, around one song.")],
                        "- Playing one before it's here (`stream` with its `dz-t-…` id): your copy once it has arrived. "

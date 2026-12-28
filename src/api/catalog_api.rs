@@ -564,7 +564,8 @@ fn instant_words(c: &Ctx, out: &mut [Value]) {
 }
 
 /// Encore: how getting these ⬇ songs is going (none · searching · downloading · ready · notfound · limit);
-/// fetch=true first asks for each one on trial (you're playing it, queued it, or autoplay / radio picked it).
+/// fetch=true first asks for each one on trial (you're playing it, queued it, or autoplay / radio picked it);
+/// `ahead` gets songs about to play ready to play at once (instant.rs).
 async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
     let keys: Vec<String> = c.p.all("id").into_iter().filter(|k| dz_id(k, 't').is_some()).take(100).map(String::from).collect();
     let fetch = c.p.bool("fetch") == Some(true);
@@ -587,6 +588,15 @@ async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
             }
         }
         out.push(v);
+    }
+    // `ahead`: the songs the app plays next (its queue's next one): got ready to play at once now, from YouTube
+    // Music, so they start with no wait when their turn comes
+    for k in c.p.all("ahead").into_iter().filter(|k| dz_id(k, 't').is_some()).take(2) {
+        let here: Option<String> =
+            sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?").bind(k).fetch_optional(&c.st.db).await?.flatten();
+        if here.is_none() {
+            crate::catalog::instant::ahead(&c.st, k);
+        }
     }
     instant_words(c, &mut out);
     let pid = crate::catalog::trial::playlist_id(&c.st, &c.user.id, false).await?.unwrap_or_default();

@@ -10,9 +10,9 @@ Stagehand: songs you don't have, from Deezer, marked ⬇ / ⏳ / ✕. They appea
 
 ## `lookupSongs`
 
-Where songs asked for are (status, and the song id once here); fetch=true asks for them.
+Where songs asked for are (status, and the song id once here); fetch=true asks for them. `ahead` (one or two ids: the songs that play next in the app's queue) gets them ready to play at once now, from YouTube Music, so they start with no wait when their turn comes; nothing is kept or asked for by it, and a song YouTube Music doesn't have gets no `instant` until someone listens to it (Conductor 1.15).
 
-Parameters: `id`, `fetch`.
+Parameters: `id`, `fetch`, `ahead`.
 
 | Field | Type |
 |---|---|
