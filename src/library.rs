@@ -5,7 +5,7 @@
 //! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -22,6 +22,8 @@ use crate::{
     config::LibraryConfig,
     db::{self, Db},
 };
+
+mod moved;
 
 pub const AUDIO: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "alac", "wav", "aif", "aiff", "ape", "wv", "mpc", "wma",
@@ -65,6 +67,8 @@ pub struct ScanReport {
     pub libraries_offline: Vec<String>,
     pub added: usize,
     pub updated: usize,
+    /// songs found at another place than before
+    pub moved: usize,
     pub missing: usize,
     pub unchanged: usize,
     pub skipped_missing_guard: bool,
@@ -526,20 +530,40 @@ pub async fn hold_scans(status: &ScanStatus) -> Option<ScanHold<'_>> {
     None
 }
 
+/// A connected library, as its folder and the database have it.
+struct Walked<'a> {
+    lib_id: i64,
+    lib: &'a LibraryConfig,
+    files: Vec<FileStat>,
+    /// its songs by their place: (size, time, missing since)
+    known: HashMap<String, (i64, i64, Option<i64>)>,
+    /// how many of them were there before this scan
+    present_before: usize,
+    /// the places of those that aren't any more
+    gone: HashSet<String>,
+}
+
+impl Walked<'_> {
+    /// Most of the library seems to have vanished at once (a drive half there).
+    fn half_there(&self, gone: usize) -> bool {
+        self.present_before >= 20 && gone * 2 > self.present_before
+    }
+}
+
 async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
     let mut rep = ScanReport::default();
     status.count.store(0, Ordering::SeqCst);
-    let ids = Ids::load(db).await?;
+    let mut ids = Ids::load(db).await?;
+    // every folder is looked through first: a song gone from one may be in another
+    let mut walked = vec![];
     for (lib_id, lib) in libs {
         let online = is_online(lib);
         sqlx::query("UPDATE library SET online = ? WHERE id = ?").bind(online).bind(lib_id).execute(db).await?;
         if !online {
-            warn!(library = %lib.name, path = %lib.path.display(), "library not connected: not scanning, nothing marked missing");
-            rep.libraries_offline.push(lib.name.clone());
+            offline(&mut rep, lib);
             continue;
         }
         let root = lib.path.clone();
-        let threads = lib.scan_threads.unwrap_or(2);
         let files = tokio::task::spawn_blocking(move || walk(&root)).await?;
         let known: HashMap<String, (i64, i64, Option<i64>)> = sqlx::query_as::<_, (String, i64, i64, Option<i64>)>(
             "SELECT rel_path, size, mtime, missing_since FROM track WHERE library_id = ?",
@@ -551,6 +575,21 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         .map(|(r, s, m, x)| (r, (s, m, x)))
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
+        let seen: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        let gone = known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
+        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone });
+    }
+
+    // the places songs were followed from
+    let mut followed: HashSet<(i64, String)> = HashSet::new();
+    for at in 0..walked.len() {
+        let Walked { lib_id, lib, files, known, present_before, gone } = &walked[at];
+        if !is_online(lib) {
+            // (it went away while the others were read)
+            offline(&mut rep, lib);
+            continue;
+        }
+        let threads = lib.scan_threads.unwrap_or(2);
         let overrides = crate::tags::kept_here(db, *lib_id).await?;
 
         let changed: Vec<FileStat> = files
@@ -560,6 +599,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             .collect();
         rep.unchanged += files.len() - changed.len();
         let metas = tokio::task::spawn_blocking(move || read_all(changed, threads)).await?;
+        let mut moved = find_moved(db, &walked, at, &metas, &followed).await?;
 
         let now = db::now();
         let mut tx = db.begin().await?;
@@ -573,26 +613,33 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             if status.count.fetch_add(1, Ordering::Relaxed) % 50 == 49 {
                 status.changed.notify_waiters();
             }
+            let mut fixed_here = overrides.get(&f.rel).cloned();
+            if let Some(song) = moved.remove(&f.rel) {
+                moved::follow(&mut tx, &mut ids, &song, *lib_id, &f.rel).await?;
+                fixed_here = crate::tags::kept_for(&mut tx, &song.id).await?;
+                if song.gone_before && walked.iter().any(|w| w.lib_id == song.library_id && w.gone.contains(&song.rel_path)) {
+                    rep.missing = rep.missing.saturating_sub(1); // (counted when the folder it left was scanned)
+                }
+                followed.insert((song.library_id, song.rel_path));
+                rep.moved += 1;
+            } else if known.contains_key(&f.rel) {
+                rep.updated += 1
+            } else {
+                rep.added += 1
+            }
             let mut over = None;
-            if let Some(o) = overrides.get(&f.rel) {
+            if let Some(o) = &fixed_here {
                 // details fixed by hand that couldn't be written into the file: put over what the file says
                 let mut fixed = m.clone();
                 crate::tags::put_over(&mut fixed, o);
                 over = Some(fixed);
             }
-            if known.contains_key(&f.rel) {
-                rep.updated += 1
-            } else {
-                rep.added += 1
-            }
             store(&mut tx, &ids, *lib_id, f, over.as_ref().unwrap_or(m), now).await?;
         }
 
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
-        let seen: std::collections::HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let gone: Vec<&String> =
-            known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r).collect();
-        if present_before >= 20 && gone.len() * 2 > present_before {
+        let gone: Vec<&String> = gone.iter().filter(|r| !followed.contains(&(*lib_id, r.to_string()))).collect();
+        if walked[at].half_there(gone.len()) {
             warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (drive half-connected?)");
             rep.skipped_missing_guard = true;
         } else {
@@ -611,6 +658,64 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+fn offline(rep: &mut ScanReport, lib: &LibraryConfig) {
+    warn!(library = %lib.name, path = %lib.path.display(), "library not connected: not scanning, nothing marked missing");
+    rep.libraries_offline.push(lib.name.clone());
+}
+
+/// The files just read that are new to the library (`walked[at]`) but are songs it had at another place: the new
+/// place → the song. First the songs gone from this folder just now, then from another one, then any that went
+/// missing before. None from a folder that seems half connected: its songs may well be there.
+async fn find_moved(
+    db: &Db,
+    walked: &[Walked<'_>],
+    at: usize,
+    metas: &[(FileStat, Meta)],
+    followed: &HashSet<(i64, String)>,
+) -> Result<HashMap<String, moved::Song>> {
+    use moved::By::{Copy, Details, File, Place};
+    let here = &walked[at];
+    let new: Vec<moved::Song> =
+        metas.iter().filter(|(f, _)| !here.known.contains_key(&f.rel)).map(|(f, m)| moved::Song::new(here.lib_id, f, m)).collect();
+    let mut out = HashMap::new();
+    if new.is_empty() {
+        return Ok(out);
+    }
+    let there: HashSet<(i64, &str)> = walked.iter().flat_map(|w| w.files.iter().map(|f| (w.lib_id, f.rel.as_str()))).collect();
+    let songs = moved::candidates(db, walked.iter().any(|w| !w.gone.is_empty())).await?;
+    let (mut own, mut others, mut before) = (vec![], vec![], vec![]);
+    for s in &songs {
+        let Some(w) = walked.iter().find(|w| w.lib_id == s.library_id) else { continue };
+        if there.contains(&(s.library_id, s.rel_path.as_str())) {
+            continue;
+        }
+        if !w.gone.contains(&s.rel_path) || followed.contains(&(s.library_id, s.rel_path.clone())) {
+            if s.gone_before && !s.personal {
+                before.push(s);
+            }
+        } else if w.lib_id == here.lib_id {
+            own.push(s);
+        } else if !w.half_there(w.gone.len()) {
+            others.push(s);
+        }
+    }
+    let mut left: Vec<&moved::Song> = new.iter().collect();
+    let pools: [(Vec<&moved::Song>, &[moved::By]); 3] =
+        [(own, &[File, Copy, Details]), (others, &[File, Place, Copy]), (before, &[File, Place, Copy])];
+    for (i, (pool, how)) in pools.into_iter().enumerate() {
+        let found = moved::pairs(&pool, &left, how);
+        if i == 0 && here.half_there(pool.len() - found.len()) {
+            continue;
+        }
+        for (l, n) in &found {
+            info!(from = %pool[*l].rel_path, to = %left[*n].rel_path, "a song moved: the same song, with its hearts, plays and playlists");
+            out.insert(left[*n].rel_path.clone(), pool[*l].clone());
+        }
+        left.retain(|s| !out.contains_key(&s.rel_path));
+    }
+    Ok(out)
 }
 
 /// One song as its file and tags have it, written to the database (new, or over what was known), with its artists

@@ -135,6 +135,13 @@ pub async fn kept_here(db: &Db, library_id: i64) -> Result<HashMap<String, Patch
     Ok(rows.into_iter().filter_map(|(rel, f)| Some((rel, serde_json::from_str(&f).ok()?))).collect())
 }
 
+/// The details kept in the database for one song, when its file couldn't be written.
+pub async fn kept_for(tx: &mut sqlx::SqliteConnection, id: &str) -> Result<Option<Patch>> {
+    let row: Option<String> =
+        sqlx::query_scalar("SELECT fields_json FROM tag_edit WHERE track_id = ? AND in_file = 0").bind(id).fetch_optional(tx).await?;
+    Ok(row.and_then(|f| serde_json::from_str(&f).ok()))
+}
+
 /// Details put over what a file's tags said, the way they'd read had they been written into it.
 pub fn put_over(m: &mut Meta, p: &Patch) {
     let text = |k: &str| p.get(k).map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from));

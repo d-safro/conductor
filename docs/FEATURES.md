@@ -6,7 +6,9 @@ The detailed list. The [README](../README.md) has the short version.
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
   Latin-1 is read as it was meant), and gives each song, album and artist an
-  id that stays the same across scans. One album per album artist + album name. Unchanged files are skipped, so a
+  id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
+  kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
+  hearts, plays and playlists stay. One album per album artist + album name. Unchanged files are skipped, so a
   rescan takes milliseconds.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
