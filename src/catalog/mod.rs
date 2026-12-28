@@ -14,6 +14,8 @@ pub mod sources;
 pub mod text;
 pub mod torrent;
 pub mod trial;
+#[cfg(unix)]
+pub(crate) mod warm;
 
 use std::{
     collections::{HashMap, HashSet},

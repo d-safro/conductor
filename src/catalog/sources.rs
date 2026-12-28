@@ -334,6 +334,74 @@ pub mod youtube {
         cmd
     }
 
+    /// A yt-dlp run under way: started as a program of its own, or in the warm yt-dlp (warm.rs).
+    pub(crate) enum Proc {
+        Cold(tokio::process::Child),
+        #[cfg(unix)]
+        Warm(crate::catalog::warm::Run),
+    }
+
+    impl Proc {
+        pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            match self {
+                Proc::Cold(c) => c.wait().await,
+                #[cfg(unix)]
+                Proc::Warm(w) => w.wait().await,
+            }
+        }
+
+        pub async fn kill(&mut self) -> std::io::Result<()> {
+            match self {
+                Proc::Cold(c) => c.kill().await,
+                #[cfg(unix)]
+                Proc::Warm(w) => {
+                    w.kill();
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    type Reader = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
+
+    /// Start this yt-dlp command: in the warm yt-dlp when it's ready, else as a program of its own. Its output and
+    /// its errors to read.
+    async fn spawn(cfg: &Config, mut cmd: tokio::process::Command) -> Result<(Proc, Reader, Reader)> {
+        #[cfg(unix)]
+        if cfg.ytdlp_warm {
+            let args = cmd.as_std().get_args().map(|a| a.to_os_string()).collect();
+            if let Some((run, out, err)) = crate::catalog::warm::spawn(&cfg.ytdlp(), args).await {
+                return Ok((Proc::Warm(run), Box::new(out), Box::new(err)));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = cfg;
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // no console window
+        let mut child = cmd.spawn().context("yt-dlp couldn't be started (is it installed?)")?;
+        let (out, err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+        Ok((Proc::Cold(child), Box::new(out), Box::new(err)))
+    }
+
+    /// Run this yt-dlp command to its end (at most `secs`), keeping what it wrote, as `run` does.
+    async fn run_ytdlp(cfg: &Config, cmd: tokio::process::Command, secs: u64) -> Result<Ran> {
+        use tokio::io::AsyncReadExt;
+        let (mut proc, mut out, mut err) = spawn(cfg, cmd).await?;
+        let all = async {
+            let (mut o, mut e) = (vec![], vec![]);
+            let (a, b) = tokio::join!(out.read_to_end(&mut o), err.read_to_end(&mut e));
+            a?;
+            b?;
+            let status = proc.wait().await?;
+            anyhow::Ok(Ran { ok: status.success(), out: String::from_utf8_lossy(&o).into_owned(), err: String::from_utf8_lossy(&e).into_owned() })
+        };
+        match tokio::time::timeout(Duration::from_secs(secs), all).await {
+            Ok(ran) => ran.context("running yt-dlp"),
+            Err(_) => bail!("yt-dlp took longer than {secs} s"),
+        }
+    }
+
     /// A video id, as YouTube writes them (it goes into a file name and a URL).
     fn is_id(id: &str) -> bool {
         (6..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -373,7 +441,7 @@ pub mod youtube {
         let q = form_urlencoded::Serializer::new(String::new()).append_pair("q", &query(r)).finish();
         let mut cmd = ytdlp(&st.cfg);
         cmd.args(["--flat-playlist", "--dump-json", "--playlist-end", "10", "--"]).arg(format!("{SEARCH}?{q}#songs"));
-        let ran = run(cmd, "yt-dlp", 120).await?;
+        let ran = run_ytdlp(&st.cfg, cmd, 120).await?;
         let found = search_results(&ran.out);
         if found.is_empty() && !ran.ok {
             bail!("YouTube Music's search failed: {}", ran.problem());
@@ -455,7 +523,7 @@ pub mod youtube {
         /// what yt-dlp says about the video and the format it took
         pub info: Value,
         pub file: PathBuf,
-        pub child: tokio::process::Child,
+        pub child: Proc,
         /// what yt-dlp wrote to say what went wrong, once it has ended
         pub said: tokio::task::JoinHandle<String>,
     }
@@ -476,11 +544,7 @@ pub mod youtube {
             // someone has heard so far are the file's first bytes for good
             cmd.args(["-f", "bestaudio/best", "--no-part", "--fixup", "never", "--print", "before_dl:%()j", "-o", "song.%(ext)s", "-P"]);
             cmd.arg(home).arg("--").arg(&url);
-            cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-            #[cfg(windows)]
-            cmd.creation_flags(0x0800_0000); // no console window
-            let mut child = cmd.spawn().context("yt-dlp couldn't be started (is it installed?)")?;
-            let (out, mut err) = (child.stdout.take().expect("piped"), child.stderr.take().expect("piped"));
+            let (mut child, out, mut err) = spawn(&st.cfg, cmd).await?;
             let said = tokio::spawn(async move {
                 let mut text = String::new();
                 let _ = (&mut err).take(64 << 10).read_to_string(&mut text).await;
@@ -510,7 +574,7 @@ pub mod youtube {
                         let _ = tokio::fs::remove_file(f.path()).await;
                     }
                     // (one that never answered may be there next time: only a clear answer forgets it)
-                    if !matches!(other, Err(_)) {
+                    if other.is_ok() {
                         looks.didnt_do(st, r, &id).await;
                     }
                     continue;
@@ -546,7 +610,7 @@ pub mod youtube {
             let url = format!("{WATCH}?v={id}");
             let mut cmd = ytdlp(&st.cfg);
             cmd.args(["--dump-json", "-f", "bestaudio/best", "--"]).arg(&url);
-            let ran = run(cmd, "yt-dlp", 120).await?;
+            let ran = run_ytdlp(&st.cfg, cmd, 120).await?;
             let Some(info) = ran.out.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(|_| ran.ok) else {
                 failed = Some(ran.problem()); // not to be had (private, another country, a sign-in asked): the next one
                 looks.didnt_do(st, r, &id).await;
@@ -563,7 +627,7 @@ pub mod youtube {
             let mut home = std::ffi::OsString::from("home:");
             home.push(work);
             cmd.args(["-f", "bestaudio/best", "-x", "-o", "song.%(ext)s", "-P"]).arg(home).arg("--").arg(&url);
-            let ran = run(cmd, "yt-dlp", 900).await?;
+            let ran = run_ytdlp(&st.cfg, cmd, 900).await?;
             let Some(file) = audio_in(work) else {
                 bail!("YouTube Music's download failed: {}", ran.problem());
             };
