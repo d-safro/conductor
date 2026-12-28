@@ -32,8 +32,8 @@ What changed in each release, newest first. The full notes for each are on the
   `trusted_proxies` (new, empty) names the proxies whose word Conductor takes for a caller's address.
 
 ### Fixed
-- **Correcting a song's details can't ruin its sound any more.** With some files (an Opus or Ogg song with a big cover,
-  for one) the save damaged the music. The file is now written beside the old one and checked before it takes its place.
+- **Correcting a song's details can't ruin its sound any more.** Some M4A files lost their sound for good when a tag
+  was changed. The change now goes into a copy, whose sound is compared with the file's before it takes its place.
 - **A song whose file was renamed or moved keeps its hearts, plays and places in playlists**, and music copied to another
   folder no longer shows every song twice.
 - An artist's or album's corrected capitals show in the lists, and an album renamed back has its old name again.
