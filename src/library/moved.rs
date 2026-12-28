@@ -3,7 +3,7 @@
 //! hearts, plays, playlists and queues stay. Only when exactly one fits: two songs that are both there stay two, and
 //! nothing is guessed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
@@ -168,6 +168,18 @@ pub(super) async fn candidates(db: &Db, all: bool) -> Result<Vec<Song>> {
     .bind(all)
     .fetch_all(db)
     .await?)
+}
+
+/// The songs that aren't listed and still have something kept for them (hearts, plays, playlists).
+pub(super) async fn gone_with_something(db: &Db) -> Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM track WHERE missing_since IS NOT NULL
+            AND (id IN (SELECT item_id FROM annotation WHERE item_kind = 'track') OR id IN (SELECT track_id FROM play)
+                 OR id IN (SELECT track_id FROM playlist_entry))",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 /// The song is at another place from now on. A file that comes to where it was is a song of its own.

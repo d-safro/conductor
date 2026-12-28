@@ -676,7 +676,8 @@ async fn left_out(db: &Db, libs: &[(i64, LibraryConfig)]) -> Result<Vec<i64>> {
 
 /// Songs still listed from a folder that isn't in the settings any more can't be played: they go missing, and are
 /// back when the folder is. What's kept for one (its hearts, plays, playlists) goes to its copy in the folders there
-/// are, when there's exactly one. Only when every folder is connected, so none is let go while its copy may be there.
+/// are, when there's exactly one; also later, when that one was still being copied until now. Only when every folder
+/// is connected, so none is let go while its copy may be there.
 async fn let_go(db: &Db, walked: &[Walked<'_>], left_out: &[i64], rep: &mut ScanReport) -> Result<()> {
     let mut listed = false;
     for id in left_out {
@@ -685,15 +686,19 @@ async fn let_go(db: &Db, walked: &[Walked<'_>], left_out: &[i64], rep: &mut Scan
             .fetch_one(db)
             .await?;
     }
-    if !listed {
+    let kept = if !left_out.is_empty() && rep.added + rep.updated > 0 { moved::gone_with_something(db).await? } else { HashSet::new() };
+    if !listed && kept.is_empty() {
         return Ok(());
     }
     let songs = moved::candidates(db, true).await?;
-    let old: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && left_out.contains(&s.library_id)).collect();
+    let (gone, old): (Vec<&moved::Song>, Vec<&moved::Song>) =
+        songs.iter().filter(|s| left_out.contains(&s.library_id) && (!s.gone_before || kept.contains(&s.id))).partition(|s| s.gone_before);
     let there: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && walked.iter().any(|w| w.lib_id == s.library_id)).collect();
     let mut tx = db.begin().await?;
-    for (o, n) in moved::pairs(&old, &there, &[moved::By::File, moved::By::Place, moved::By::Copy]) {
-        moved::hand_over(&mut tx, &old[o].id, &there[n].id).await?;
+    for from in [&old, &gone] {
+        for (o, n) in moved::pairs(from, &there, &[moved::By::File, moved::By::Place, moved::By::Copy]) {
+            moved::hand_over(&mut tx, &from[o].id, &there[n].id).await?;
+        }
     }
     for id in left_out {
         let gone = sqlx::query("UPDATE track SET missing_since = ? WHERE library_id = ? AND missing_since IS NULL")
@@ -704,7 +709,9 @@ async fn let_go(db: &Db, walked: &[Walked<'_>], left_out: &[i64], rep: &mut Scan
         rep.missing += gone.rows_affected() as usize;
     }
     tx.commit().await?;
-    info!(songs = old.len(), "songs of a folder that isn't in the settings any more aren't listed now");
+    if listed {
+        info!(songs = old.len(), "songs of a folder that isn't in the settings any more aren't listed now");
+    }
     Ok(())
 }
 

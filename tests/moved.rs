@@ -405,3 +405,33 @@ async fn songs_listed_twice_since_a_move_are_put_right() {
     let queue: (String, String) = sqlx::query_as("SELECT track_ids, current FROM play_queue").fetch_one(&h.db).await.unwrap();
     assert_eq!(queue, (format!("[\"{one2}\",\"{two2}\"]"), one2));
 }
+
+#[tokio::test]
+async fn a_file_seen_while_it_was_still_being_copied_is_the_same_song_too() {
+    let h = Home::new().await;
+    if !song(&h.at("m/One.flac"), "One", 20) {
+        return;
+    }
+    song(&h.at("m/Two.flac"), "Two", 60);
+    h.scan(M).await;
+    let two = h.id("m/Two.flac").await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO user (id, name, password_enc, created_at) VALUES ('u', 'u', '', 1);
+         INSERT INTO annotation (user_id, item_kind, item_id, play_count, starred_at) VALUES ('u', 'track', '{two}', 5, 50);"
+    )))
+    .execute(&h.db)
+    .await
+    .unwrap();
+    // the settings point at the new folder already, and half of a song is there
+    std::fs::create_dir_all(h.at("big")).unwrap();
+    std::fs::copy(h.at("m/One.flac"), h.at("big/One.flac")).unwrap();
+    let whole = std::fs::read(h.at("m/Two.flac")).unwrap();
+    std::fs::write(h.at("big/Two.flac"), &whole[..whole.len() / 2]).unwrap();
+    h.scan(&[("Music", "big")]).await;
+    // the rest arrives
+    std::fs::write(h.at("big/Two.flac"), &whole).unwrap();
+    h.scan(&[("Music", "big")]).await;
+    let kept: Vec<(String, i64, Option<i64>)> =
+        sqlx::query_as("SELECT item_id, play_count, starred_at FROM annotation").fetch_all(&h.db).await.unwrap();
+    assert_eq!(kept, [(h.id("big/Two.flac").await, 5, Some(50))], "its heart and plays are on the song that's listed");
+}
