@@ -76,6 +76,7 @@ pub async fn device_hello(c: &Ctx) -> Result<Reply, ApiError> {
             seen_ms: 0,
             cmds: vec![],
             seq: 0,
+            given: (0, 0),
         });
         d.name = Some(clean(c.p.get("name"), 60)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Encore".into());
         let kind = c.p.get("kind").unwrap_or("phone");
@@ -172,7 +173,7 @@ pub async fn device_poll(c: &Ctx) -> Result<Reply, ApiError> {
                 let key = (owner.clone(), id.clone());
                 let Some(d) = g.devices.get_mut(&key) else { return Some(None) };
                 d.seen_ms = now_ms();
-                let new: Vec<Value> = d.cmds.iter().filter(|x| x["seq"].as_i64().unwrap_or(0) > ack).cloned().collect();
+                let new = d.commands_after(ack, d.seen_ms);
                 let changed = g.devices.iter().any(|((o, did), x)| *o == owner && *did != id && x.state_at() > since);
                 if new.is_empty() && !changed && !last {
                     return None;
@@ -788,7 +789,7 @@ pub async fn jam_poll(c: &Ctx) -> Result<Reply, ApiError> {
                 let Some(j) = g.jams.get_mut(&token).filter(|j| j.owner_id == owner) else { return Some(None) };
                 let now = now_ms();
                 j.seen_ms = now;
-                let new: Vec<Value> = j.cmds.iter().filter(|x| x["seq"].as_i64().unwrap_or(0) > ack).cloned().collect();
+                let new = j.commands_after(ack);
                 let people_news = people.is_some_and(|p| p != j.people_rev as i64);
                 if new.is_empty() && !people_news && !last {
                     return None;

@@ -641,6 +641,59 @@ async fn every_song_converts_to_ogg_and_opus_at_any_bitrate() {
 }
 
 #[tokio::test]
+async fn an_app_that_starts_afresh_isnt_given_commands_it_did() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    let (a, b) = ("desktop-aaaa1111", "phone-bbbb2222");
+    let poll = async |ack: i64| -> Vec<i64> {
+        let r = s.ok("devicePoll", &[("id", b), ("ack", &ack.to_string()), ("since", "0"), ("wait", "0")]).await;
+        r["devicePoll"]["commands"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect()
+    };
+    let send = async || s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"next"}"#)]).await["deviceCommand"]["seq"].as_i64().unwrap();
+    s.ok("deviceHello", &[("id", b)]).await;
+    let sent = [send().await, send().await, send().await];
+    // sent while the app was away: it gets them, and again if the answer didn't reach it
+    assert_eq!(poll(0).await, sent);
+    assert_eq!(poll(0).await, sent);
+    assert_eq!(poll(sent[1]).await, sent[2..]);
+    assert_eq!(poll(sent[2]).await, [0; 0]);
+    // the app ends without a goodbye and starts again: it asks from 0
+    s.ok("deviceHello", &[("id", b)]).await;
+    assert_eq!(poll(0).await, [0; 0], "commands it had done were given again");
+    // one it was given but hadn't said so (it says so up to a minute later), and then a new one
+    let old = send().await;
+    assert_eq!(poll(sent[2]).await, [old]);
+    if let Some(d) = s.st.live.lock().devices.values_mut().next() {
+        d.given.1 -= conductor::live::GIVEN_MS;
+    }
+    let new = send().await;
+    s.ok("deviceHello", &[("id", b)]).await;
+    assert_eq!(poll(0).await, [new], "a command given long ago was given again");
+
+    // a Jam's: what guests did, for a host who comes back to it
+    let tok = s.ok("jamStart", &[]).await["jam"]["token"].as_str().unwrap().to_string();
+    let guests_add = |n: usize| {
+        for _ in 0..n {
+            s.st.live.lock().jams.get_mut(&tok).unwrap().push(serde_json::json!({"type": "add", "id": "x"}));
+        }
+    };
+    let jam_poll = async |ack: i64| -> Vec<i64> {
+        let r = s.ok("jamPoll", &[("token", &tok), ("ack", &ack.to_string()), ("wait", "0")]).await;
+        r["jam"]["commands"].as_array().unwrap().iter().map(|c| c["seq"].as_i64().unwrap()).collect()
+    };
+    guests_add(3);
+    let got = jam_poll(0).await;
+    assert_eq!((got.len(), jam_poll(got[2]).await.len()), (3, 0));
+    assert_eq!(s.ok("jamStart", &[]).await["jam"]["token"], tok.as_str());
+    assert_eq!(jam_poll(0).await, [0; 0], "songs guests added were given again");
+    guests_add(1);
+    assert_eq!(jam_poll(0).await.len(), 1);
+}
+
+#[tokio::test]
 async fn encore_extensions() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
