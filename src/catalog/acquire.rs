@@ -447,6 +447,13 @@ fn renamed(name: &str, here: &str) -> bool {
 /// A finished download not in slskd's folder this long after its end isn't there: seconds.
 const LOST_AFTER: i64 = 600;
 
+/// There's no folder to take downloads from, and as many songs as may be under way at once wait in it already: more
+/// would only fill slskd's disk, so Soulseek waits until there is one.
+fn no_folder(st: &AppState) -> bool {
+    let lost = st.soulseek_lost.lock().unwrap().len() as i64;
+    lost >= IN_FLIGHT && !st.cfg.slskd_downloads.as_deref().is_some_and(Path::is_dir)
+}
+
 /// What's wrong with slskd's downloads folder, when finished downloads can't be taken from it: for Podium and the log.
 pub fn folder_problem(st: &AppState) -> Option<String> {
     let lost = st.soulseek_lost.lock().unwrap().len();
@@ -959,7 +966,7 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
         .await?;
         waiting.extend(more);
     }
-    let mut soul_left = if soulseek.is_some() { (IN_FLIGHT - in_flight).max(0) } else { 0 };
+    let mut soul_left = if soulseek.is_some() && !no_folder(st) { (IN_FLIGHT - in_flight).max(0) } else { 0 };
     let mut direct_left = DIRECT_A_ROUND;
     let mut idle = in_flight == 0;
     let mut seen: HashSet<String> = waiting.iter().map(|r| r.key.clone()).collect();

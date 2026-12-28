@@ -666,3 +666,38 @@ async fn a_finished_download_that_isnt_in_slskds_folder() {
     s.arrived("dz-t-1").await;
     assert!(s.music.join("Songs/Beta/Beta - Lost.flac").is_file());
 }
+
+/// With no folder to take downloads from, Soulseek stops at forty: more would only fill slskd's disk.
+#[tokio::test]
+async fn without_slskds_folder_downloads_stop_at_forty() {
+    let slskd = Arc::new(Soulseek::default());
+    let base = slskd.start().await;
+    let s = Server::start(|c, tools| {
+        c.slskd_url = Some(base.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_downloads = Some(tools.join("not-there"));
+    })
+    .await;
+    slskd.transfers.lock().unwrap().extend((1..=40).map(|n| {
+        json!({ "id": format!("t{n}"), "filename": format!(r"Beta\Second\Lost{n}.flac"), "state": "Completed, Succeeded", "percentComplete": 100.0, "size": 9 })
+    }));
+    for n in 1..=40 {
+        sqlx::query(
+            "INSERT INTO request (key, title, artists_json, duration_ms, asked_at, status, slsk_user, slsk_file, since)
+             VALUES (?, ?, '[\"Beta\"]', 2000, 5, 'queued', 'peer', ?, ?)",
+        )
+        .bind(format!("dz-t-{n}"))
+        .bind(format!("Lost{n}"))
+        .bind(format!(r"Beta\Second\Lost{n}.flac"))
+        .bind(db::now())
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    }
+    s.st.acquire_wake.notify_one();
+    s.until("dz-t-40", "status", "notfound").await;
+    s.ask("dz-t-99", "Song99x", "Beta", "", None).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!slskd.order().contains(&"Song99x".to_string()), "Soulseek waits for the folder");
+    assert!(sources::status(&s.st).await[0]["problem"].as_str().unwrap().contains("that isn't a folder here"));
+}
