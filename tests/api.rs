@@ -1787,6 +1787,9 @@ async fn a_song_you_dont_have_plays_at_once() {
     assert_eq!(runs.len(), 2, "{runs:?}");
     assert!(runs[0].contains("--flat-playlist") && runs[0].ends_with("https://music.youtube.com/search?q=Talking+Heads+Psycho+Killer#songs"), "{runs:?}");
     assert!(runs[1].contains("-f bestaudio/best --no-part --fixup never --print before_dl:%()j") && runs[1].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    // the video it was is remembered: playing it again goes straight to it
+    let video: String = sqlx::query_scalar("SELECT video FROM youtube_match WHERE key = 'dz-t-900'").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(video, "SONG0000001");
     // hearing it asks for nothing by itself: what's kept is what was asked for (a heart, a playlist, a trial)
     let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
     assert_eq!(asked, 0);
@@ -1815,6 +1818,190 @@ async fn a_song_you_dont_have_plays_at_once() {
     assert!(rest.bytes().await.unwrap()[..] == audio[5000..]);
     let mine = s.http.get(s.url("stream", &[("id", &local)])).send().await.unwrap();
     assert_eq!(mine.bytes().await.unwrap()[..], std::fs::read(&file).unwrap()[..]);
+}
+
+/// A song whose video was found before is played from that video at once, with no search; one that isn't to be had
+/// any more is forgotten, and the search finds the song again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_played_before_plays_without_a_search() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else { return };
+    std::fs::write(tools.join("go"), "").unwrap();
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let remembered = async |s: &Server| -> Option<String> {
+        sqlx::query_scalar("SELECT video FROM youtube_match WHERE key = 'dz-t-900'").fetch_optional(&s.st.db).await.unwrap()
+    };
+    let start = async || {
+        Server::start_with(|c| {
+            c.deezer_url = dz.clone();
+            c.youtube_music = true;
+            c.ytdlp = Some(tools.join("yt-dlp"));
+        })
+        .await
+    };
+    let held = [("id", "dz-t-900"), ("hold", "true"), ("instant", "true")];
+
+    // remembered: one run of yt-dlp, the one that plays it
+    let s = start().await;
+    sqlx::query("INSERT INTO youtube_match (key, video, at) VALUES ('dz-t-900', 'SONG0000001', 1)").execute(&s.st.db).await.unwrap();
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "the download to end").await;
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(runs[0].contains("--print before_dl:%()j") && runs[0].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
+
+    // remembered, but gone: forgotten, then found by the search as before
+    std::fs::remove_file(tools.join("ytdlp.log")).unwrap();
+    let s = start().await;
+    sqlx::query("INSERT INTO youtube_match (key, video, at) VALUES ('dz-t-900', 'GONE0000001', 1)").execute(&s.st.db).await.unwrap();
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert!(runs[0].ends_with("watch?v=GONE0000001") && runs[1].contains("--flat-playlist") && runs[2].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
+}
+
+/// The next song in an app's queue, got ready ahead (`lookupSongs` with `ahead`): it's found and downloaded before
+/// anyone listens, and starts with no wait when its turn comes. One that YouTube Music doesn't have isn't said to
+/// have failed: nobody asked to hear it yet.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_song_is_ready_before_its_turn() {
+    use conductor::catalog::instant;
+    if !have_ffmpeg() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else { return };
+    std::fs::write(tools.join("go"), "").unwrap();
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+
+    let r = s.ok("lookupSongs", &[("id", "dz-t-900"), ("ahead", "dz-t-900")]).await;
+    assert_eq!(r["lookupSongs"]["song"][0]["instant"], "finding", "{r}");
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-900").state(), instant::State::Done(..)), "it to be ready").await;
+    let asked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request").fetch_one(&s.st.db).await.unwrap();
+    assert_eq!(asked, 0, "getting it ready asks for nothing to keep");
+    // its turn: all of it at once, from what's here, and yt-dlp isn't run again
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-900"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    assert_eq!(log().lines().count(), 2, "{}", log());
+
+    // YouTube Music has only a live version of the next one: nothing is said (nobody asked to hear it yet)…
+    std::fs::write(tools.join("search.jsonl"), "{\"id\": \"LIVE0000001\", \"title\": \"Uh-Oh, Love Comes to Town (Live)\"}\n").unwrap();
+    s.ok("lookupSongs", &[("ahead", "dz-t-901")]).await;
+    let word = async |id: &str| s.ok("lookupSongs", &[("id", id)]).await["lookupSongs"]["song"][0].get("instant").cloned();
+    wait_for(async || word("dz-t-901").await.is_none(), "the look to end").await;
+    assert_eq!(log().lines().count(), 3, "{}", log());
+    // …until someone listens: then it's looked for again, and the app is told it can't be played at once
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-901"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg", "silence");
+    assert_eq!(word("dz-t-901").await, Some(serde_json::json!("failed")));
+    assert_eq!(log().lines().count(), 4, "{}", log());
+}
+
+/// A stand-in yt-dlp as Python: the script pip or uv makes, and a `yt_dlp` beside it that does what YTDLP does
+/// above. Each run's line in ytdlp.log starts with "warm" or "cold": run in the warm yt-dlp (catalog/warm.rs), or as
+/// a program of its own. Loading it is a line too ("loaded warm": the warm one has started).
+#[cfg(unix)]
+const YT_DLP_PY: &str = r#"import json, os, sys, time
+tools = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def mode():
+    return "warm" if hasattr(sys.modules.get("__main__"), "idle") else "cold"
+def log(line):
+    with open(os.path.join(tools, "ytdlp.log"), "a") as f:
+        f.write(line + "\n")
+log("loaded " + mode())
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    log(mode() + " " + " ".join(argv))
+    out = [a[5:] for p, a in zip(argv, argv[1:]) if p == "-P"]
+    vid = argv[-1].split("v=")[-1]
+    if "--flat-playlist" in argv:
+        sys.stdout.write(open(os.path.join(tools, "search.jsonl")).read())
+        sys.exit(0)
+    if "--print" in argv:
+        info = os.path.join(tools, f"info-{vid}.json")
+        if not os.path.exists(info):
+            sys.stderr.write(f"ERROR: [youtube] {vid}: Video unavailable\n")
+            sys.exit(1)
+        print(open(info).read())
+        sys.stdout.flush()
+        audio = open(os.path.join(tools, "audio.webm"), "rb").read()
+        with open(os.path.join(out[0], "song.webm"), "wb") as f:
+            f.write(audio[:4096])
+            f.flush()
+            while not os.path.exists(os.path.join(tools, "go")):
+                time.sleep(0.05)
+            f.write(audio[4096:])
+        sys.exit(0)
+    sys.stderr.write("ERROR: not understood\n")
+    sys.exit(2)
+"#;
+
+/// yt-dlp kept warm: once it's loaded, a song's search and its download are runs in it (not Python programs of
+/// their own), with the same output, the same file and the same song.
+#[cfg(unix)]
+#[tokio::test]
+async fn yt_dlp_kept_warm_plays_the_same_song() {
+    use conductor::catalog::instant;
+    use std::os::unix::fs::PermissionsExt;
+    if !have_ffmpeg() || !std::process::Command::new("python3").arg("-c").arg("pass").status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let Some((tools, audio)) = instant_tools(tmp.path()) else { return };
+    std::fs::create_dir_all(tools.join("yt_dlp")).unwrap();
+    std::fs::write(tools.join("yt_dlp/__init__.py"), YT_DLP_PY).unwrap();
+    std::fs::write(tools.join("yt-dlp"), "#!/usr/bin/env python3\nimport sys, yt_dlp\nsys.exit(yt_dlp.main())\n").unwrap();
+    std::fs::set_permissions(tools.join("yt-dlp"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(tools.join("go"), "").unwrap();
+    // two songs to find: Psycho Killer, then Uh-Oh, Love Comes to Town
+    let found = [serde_json::json!({ "id": "SONG0000001", "title": "Psycho Killer" }), serde_json::json!({ "id": "SONG0000002", "title": "Uh-Oh, Love Comes to Town" })];
+    std::fs::write(tools.join("search.jsonl"), found.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+    let info = serde_json::json!({ "title": "Uh-Oh, Love Comes to Town", "artists": ["Talking Heads"], "duration": 3, "ext": "webm", "filesize": audio.len() });
+    std::fs::write(tools.join("info-SONG0000002.json"), info.to_string()).unwrap();
+    let (dz, _) = fake_services(tmp.path().join("complete"), vec![]).await;
+    let log = || std::fs::read_to_string(tools.join("ytdlp.log")).unwrap_or_default();
+    let s = Server::start_with(|c| {
+        c.deezer_url = dz.clone();
+        c.youtube_music = true;
+        c.ytdlp = Some(tools.join("yt-dlp"));
+    })
+    .await;
+    let play = async |id: &str| {
+        let r = s.http.get(s.url("stream", &[("id", id), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+        assert_eq!(r.headers()["content-type"], "audio/webm", "{}", log());
+        assert!(r.bytes().await.unwrap()[..] == audio[..], "{}", log());
+    };
+
+    // the first song: the warm one isn't there yet, so it's run as before (and the warm one starts meanwhile)
+    play("dz-t-900").await;
+    wait_for(async || log().contains("loaded warm"), "the warm yt-dlp to start").await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // the second: both of its runs in the warm one
+    play("dz-t-901").await;
+    wait_for(async || matches!(instant::open(&s.st, "dz-t-901").state(), instant::State::Done(..)), "the download to end").await;
+    let runs: Vec<String> = log().lines().filter(|l| !l.starts_with("loaded")).map(String::from).collect();
+    assert_eq!(runs.len(), 4, "{runs:?}");
+    assert!(runs[0].starts_with("cold ") && runs[1].starts_with("cold "), "{runs:?}");
+    assert!(runs[2].starts_with("warm ") && runs[2].contains("--flat-playlist"), "{runs:?}");
+    assert!(runs[3].starts_with("warm ") && runs[3].contains("--print before_dl:%()j") && runs[3].ends_with("watch?v=SONG0000002"), "{runs:?}");
 }
 
 /// Where a song can't be played at once, everything is as it was: silence for the app that waits, the preview for

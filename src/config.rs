@@ -80,6 +80,10 @@ pub struct Config {
     /// More arguments for every yt-dlp run, e.g. ["--cookies", "/data/youtube-cookies.txt"] when YouTube asks to
     /// sign in.
     pub ytdlp_args: Vec<String>,
+    /// Keep yt-dlp loaded, so each of its runs starts at once instead of loading Python and yt-dlp again (most of a
+    /// second, twice for each song played at once). Only where yt-dlp is a Python script, on Linux and macOS;
+    /// elsewhere, or off, every run is a program of its own as before.
+    pub ytdlp_warm: bool,
     /// Hear a song you don't have at once: it plays from YouTube Music (through yt-dlp, so `youtube_music` must be
     /// on) while the copy to keep is still being downloaded from wherever `download_order` says. Without YouTube Music
     /// (or for a song it doesn't have), a Soulseek download is heard while it arrives, when `slskd_incomplete` is set,
@@ -291,6 +295,7 @@ impl Default for Config {
             youtube_music: false,
             ytdlp: None,
             ytdlp_args: vec![],
+            ytdlp_warm: true,
             instant_play: true,
             prowlarr_url: None,
             prowlarr_api_key: None,

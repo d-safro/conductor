@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -110,6 +110,9 @@ pub struct Session {
     used: AtomicI64,
     /// when an app that holds was sent silence because there was nothing of it to hear yet (0: never)
     late: AtomicI64,
+    /// got ready before anyone listens (`ahead`): from YouTube Music only, and nothing is said of it failing.
+    /// Off once someone does listen
+    ahead: AtomicBool,
 }
 
 impl Session {
@@ -200,6 +203,8 @@ pub async fn worth(st: &AppState, key: &str, asked: bool) -> bool {
 pub fn word(st: &AppState, key: &str) -> Option<&'static str> {
     let s = st.instant.sessions.lock().unwrap().get(key).cloned()?;
     Some(match s.state() {
+        // (got ready ahead and not to be had from YouTube Music: nobody has asked to hear it yet)
+        State::Failed(_) if s.ahead.load(Ordering::Relaxed) => return None,
         State::Failed(_) => "failed",
         state => {
             let late = s.late.load(Ordering::Relaxed);
@@ -217,18 +222,42 @@ pub fn word(st: &AppState, key: &str) -> Option<&'static str> {
 /// The song's session when it has a file to play from: a play that began from it goes on from it.
 pub fn playing(st: &AppState, key: &str) -> Option<Arc<Session>> {
     let s = st.instant.sessions.lock().unwrap().get(key).cloned()?;
-    s.media().map(|_| s)
+    let s = s.media().map(|_| s)?;
+    s.ahead.store(false, Ordering::Relaxed); // someone listens now
+    Some(s)
 }
 
-/// The song's session: the one under way, or a new one (also when YouTube Music didn't give it a while ago).
+/// The song's session: the one under way, or a new one (also when YouTube Music didn't give it a while ago, or
+/// when it was only got ready ahead: now someone listens, its Soulseek download or a torrent may give it).
 pub fn open(st: &Arc<AppState>, key: &str) -> Arc<Session> {
     let mut all = st.instant.sessions.lock().unwrap();
     if let Some(s) = all.get(key)
-        && !(matches!(*s.state.borrow(), State::Failed(_)) && now() - s.began >= RETRY_SECS)
+        && !(matches!(*s.state.borrow(), State::Failed(_)) && (s.ahead.load(Ordering::Relaxed) || now() - s.began >= RETRY_SECS))
     {
+        s.ahead.store(false, Ordering::Relaxed);
         s.touch();
         return s.clone();
     }
+    start(st, &mut all, key, false)
+}
+
+/// Get a song ready to play at once before anyone listens to it (the next one in an app's queue: `ahead` of
+/// `lookupSongs`), so it starts with no wait when its turn comes. From YouTube Music only: a Soulseek download or
+/// a torrent isn't begun for it. Nothing happens when YouTube Music can't be asked, or the song is under way.
+pub fn ahead(st: &Arc<AppState>, key: &str) {
+    if problem(st).is_some() {
+        return;
+    }
+    let mut all = st.instant.sessions.lock().unwrap();
+    match all.get(key) {
+        Some(s) if !(matches!(*s.state.borrow(), State::Failed(_)) && now() - s.began >= RETRY_SECS) => s.touch(),
+        _ => {
+            start(st, &mut all, key, true);
+        }
+    }
+}
+
+fn start(st: &Arc<AppState>, all: &mut HashMap<String, Arc<Session>>, key: &str, ahead: bool) -> Arc<Session> {
     let s = Arc::new(Session {
         key: key.to_string(),
         work: root(&st.cfg).join(&crate::db::random_id()[..16]),
@@ -236,6 +265,7 @@ pub fn open(st: &Arc<AppState>, key: &str) -> Arc<Session> {
         began: now(),
         used: AtomicI64::new(now()),
         late: AtomicI64::new(0),
+        ahead: AtomicBool::new(ahead),
     });
     if let Some(old) = all.insert(key.to_string(), s.clone()) {
         forget(vec![old.work.clone()]);
@@ -335,7 +365,9 @@ async fn fetch(st: &AppState, s: &Session, t0: std::time::Instant) -> Result<()>
             let slot = st.instant.slots.clone().acquire_owned().await;
             match from_youtube(st, s, t0).await {
                 // nothing of it was heard: its Soulseek download can still be, or a torrent
-                Err(e) if arriving(st) && s.media().is_none() => info!(key = %s.key, "{e:#}: played as it arrives from elsewhere"),
+                Err(e) if arriving(st) && s.media().is_none() && !s.ahead.load(Ordering::Relaxed) => {
+                    info!(key = %s.key, "{e:#}: played as it arrives from elsewhere")
+                }
                 other => return other,
             }
             drop(slot);
