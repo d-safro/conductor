@@ -317,6 +317,9 @@ pub mod youtube {
     const WATCH: &str = "https://music.youtube.com/watch";
     /// how many of the search's songs are looked at closely
     const LOOKS: usize = 3;
+    /// how often a search is asked that gives nothing at all: YouTube Music now and then says "No results" for a
+    /// song it gives a second later
+    const SEARCHES: usize = 3;
 
     fn ytdlp(cfg: &Config) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(cfg.ytdlp());
@@ -439,12 +442,20 @@ pub mod youtube {
     /// how many songs the search gave in all.
     async fn likely(st: &AppState, r: &Req) -> Result<(Vec<String>, usize)> {
         let q = form_urlencoded::Serializer::new(String::new()).append_pair("q", &query(r)).finish();
-        let mut cmd = ytdlp(&st.cfg);
-        cmd.args(["--flat-playlist", "--dump-json", "--playlist-end", "10", "--"]).arg(format!("{SEARCH}?{q}#songs"));
-        let ran = run_ytdlp(&st.cfg, cmd, 120).await?;
-        let found = search_results(&ran.out);
-        if found.is_empty() && !ran.ok {
-            bail!("YouTube Music's search failed: {}", ran.problem());
+        let mut found = vec![];
+        for _ in 0..SEARCHES {
+            let mut cmd = ytdlp(&st.cfg);
+            // (the search page itself isn't needed for its results: without it the answer is there a third sooner)
+            cmd.args(["--extractor-args", "youtubetab:skip=webpage", "--flat-playlist", "--dump-json", "--playlist-end", "10", "--"]);
+            cmd.arg(format!("{SEARCH}?{q}#songs"));
+            let ran = run_ytdlp(&st.cfg, cmd, 120).await?;
+            found = search_results(&ran.out);
+            if !found.is_empty() {
+                break;
+            }
+            if !ran.ok {
+                bail!("YouTube Music's search failed: {}", ran.problem());
+            }
         }
         let likely = found.iter().filter(|(_, t)| t.is_empty() || (same_title(&r.title, t) && !other_version(&r.title, t)));
         Ok((likely.take(LOOKS).map(|(id, _)| id.clone()).collect(), found.len()))
@@ -479,6 +490,15 @@ pub mod youtube {
         let _ = sqlx::query("DELETE FROM youtube_match WHERE key = ? AND video = ?").bind(key).bind(video).execute(&st.db).await;
     }
 
+    /// What yt-dlp said means the video itself isn't to be had (taken down, private, not in this country). Not when
+    /// YouTube turned Conductor away for now (its "not a bot" question, too many requests) or couldn't be reached.
+    pub(crate) fn gone(said: &str) -> bool {
+        let said = said.to_lowercase();
+        let any = |words: &[&str]| words.iter().any(|w| said.contains(w));
+        any(&["video unavailable", "private video", "video is private", "been removed", "no longer available", "not available", "available in your country", "been terminated"])
+            && !any(&["try again later", "rate-limited", "not a bot"])
+    }
+
     /// The videos to look at for this song, one at a time: the one remembered for it first (no search for it), then,
     /// only if that one doesn't do, the search's likely ones.
     struct Candidates {
@@ -503,7 +523,7 @@ pub mod youtube {
             Ok(self.next.pop_front())
         }
 
-        /// A look at this video said it isn't the song, or it isn't to be had: it's forgotten if it was remembered.
+        /// A look at this video said it isn't the song, or it's gone for good: it's forgotten if it was remembered.
         async fn didnt_do(&self, st: &AppState, r: &Req, id: &str) {
             if self.remembered.as_deref() == Some(id) {
                 unremember(st, &r.key, id).await;
@@ -567,15 +587,15 @@ pub mod youtube {
                     // not this song, not to be had (private, another country, a sign-in asked), or it never answered
                     let _ = child.kill().await;
                     let said = said.await.unwrap_or_default();
-                    if !matches!(other, Ok(Some(_))) {
+                    let another = matches!(other, Ok(Some(_)));
+                    if another || gone(&said) {
+                        looks.didnt_do(st, r, &id).await;
+                    }
+                    if !another {
                         failed = Some(Ran { ok: false, out: String::new(), err: said }.problem());
                     }
                     for f in walkdir::WalkDir::new(work).min_depth(1).into_iter().flatten().filter(|e| e.file_type().is_file()) {
                         let _ = tokio::fs::remove_file(f.path()).await;
-                    }
-                    // (one that never answered may be there next time: only a clear answer forgets it)
-                    if other.is_ok() {
-                        looks.didnt_do(st, r, &id).await;
                     }
                     continue;
                 }
@@ -613,7 +633,9 @@ pub mod youtube {
             let ran = run_ytdlp(&st.cfg, cmd, 120).await?;
             let Some(info) = ran.out.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok()).filter(|_| ran.ok) else {
                 failed = Some(ran.problem()); // not to be had (private, another country, a sign-in asked): the next one
-                looks.didnt_do(st, r, &id).await;
+                if gone(&ran.err) {
+                    looks.didnt_do(st, r, &id).await;
+                }
                 continue;
             };
             if !fits(r, &info) {
@@ -1022,6 +1044,26 @@ mod tests {
         assert!(!tidal::signed_in_at(tmp.path()), "signed out");
         std::fs::write(tmp.path().join("auth.json"), r#"{"token":"abc","refresh_token":"def","expires_at":1}"#).unwrap();
         assert!(tidal::signed_in_at(tmp.path()));
+    }
+
+    #[test]
+    fn a_video_thats_gone_and_one_youtube_wont_give_now() {
+        for said in [
+            "ERROR: [youtube] abcDEF12345: Video unavailable",
+            "ERROR: [youtube] abcDEF12345: Private video. Sign in if you've been granted access to this video",
+            "ERROR: [youtube] abcDEF12345: Video unavailable. This video is no longer available because the YouTube account associated with this video has been terminated.",
+            "ERROR: [youtube] abcDEF12345: The uploader has not made this video available in your country",
+        ] {
+            assert!(youtube::gone(said), "{said}");
+        }
+        for said in [
+            "ERROR: [youtube] abcDEF12345: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.",
+            "ERROR: [youtube] abcDEF12345: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour.",
+            "ERROR: [youtube] abcDEF12345: Unable to download API page: HTTP Error 503: Service Unavailable",
+            "",
+        ] {
+            assert!(!youtube::gone(said), "{said}");
+        }
     }
 
     #[test]

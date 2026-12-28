@@ -1681,8 +1681,9 @@ done
 id=${last##*v=}
 case " $* " in
   *" --version "*) echo "2026.12.12" ;;
-  *" --flat-playlist "*) cat "$dir/search.jsonl" 2>/dev/null ;;
+  *" --flat-playlist "*) if [ -f "$dir/none-once" ]; then rm "$dir/none-once"; else cat "$dir/search.jsonl" 2>/dev/null; fi ;;
   *" --print "*)
+    [ ! -f "$dir/bot-$id" ] || { echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. Use --cookies" >&2; exit 1; }
     [ -f "$dir/info-$id.json" ] || { echo "ERROR: [youtube] $id: Video unavailable" >&2; exit 1; }
     cat "$dir/info-$id.json"; echo
     head -c 4096 "$dir/audio.webm" > "$out/song.webm"
@@ -1867,6 +1868,25 @@ async fn a_song_played_before_plays_without_a_search() {
     let runs: Vec<String> = log().lines().map(String::from).collect();
     assert_eq!(runs.len(), 3, "{runs:?}");
     assert!(runs[0].ends_with("watch?v=GONE0000001") && runs[1].contains("--flat-playlist") && runs[2].ends_with("watch?v=SONG0000001"), "{runs:?}");
+    assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
+
+    // a search that gives nothing at all is asked again: YouTube Music says "No results" now and then
+    std::fs::remove_file(tools.join("ytdlp.log")).unwrap();
+    std::fs::write(tools.join("none-once"), "").unwrap();
+    let s = start().await;
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert!(r.bytes().await.unwrap()[..] == audio[..]);
+    let runs: Vec<String> = log().lines().map(String::from).collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    assert!(runs[0].contains("--flat-playlist") && runs[1].contains("--flat-playlist"), "{runs:?}");
+
+    // remembered, and YouTube turns Conductor away for now: that says nothing about the video, so it stays
+    std::fs::write(tools.join("bot-SONG0000001"), "").unwrap();
+    std::fs::write(tools.join("search.jsonl"), "{\"id\": \"LIVE0000001\", \"title\": \"Psycho Killer (Live)\"}\n").unwrap();
+    let s = start().await;
+    sqlx::query("INSERT INTO youtube_match (key, video, at) VALUES ('dz-t-900', 'SONG0000001', 1)").execute(&s.st.db).await.unwrap();
+    let r = s.http.get(s.url("stream", &held)).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mpeg", "silence");
     assert_eq!(remembered(&s).await.as_deref(), Some("SONG0000001"));
 }
 

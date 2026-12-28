@@ -11,6 +11,9 @@ What changed in each release, newest first. The full notes for each are on the
   - remembers which video a song is, once a look has said so (`youtube_match`): playing it again, or keeping it,
     goes straight to that video, with no search and no other results looked at first. A remembered video that's
     gone is forgotten, and the search finds the song as before.
+  - asks again when its search gives nothing at all: YouTube Music now and then says "No results" for a song it gives
+    a second later, and the song then waited for its download. The search is also about 0.3 s quicker (its page isn't
+    loaded, only its results).
   - keeps yt-dlp loaded (`ytdlp_warm`, on): each run is a copy of one Python that has yt-dlp loaded already, so it
     starts at once instead of most of a second later, twice for each song. Only where yt-dlp is a Python script
     (pip, pipx, uv as in the Docker image, or its one-file zip), on Linux and macOS; elsewhere it runs as before.
