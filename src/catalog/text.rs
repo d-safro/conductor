@@ -247,6 +247,9 @@ static LIVE_ALBUM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^live$|\blive (at|in|from|on)\b|[(\[][^)\]]*\blive\b|\s-\s.*\blive\b|\bin concert\b|\bunplugged\b|концерт").unwrap()
 });
 
+/// The same for an acoustic one ("Unplugged": Spotify has "Layla - Acoustic; Live at MTV Unplugged", files just "Layla").
+static ACOUSTIC_ALBUM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(acoustic|unplugged)\b|акусти").unwrap());
+
 /// A song's title, album ("" when not known) and length in seconds (0 when not known).
 pub type Named<'a> = (&'a str, &'a str, i64);
 
@@ -268,6 +271,12 @@ pub fn same_recording(want: Named, have: Named) -> Option<bool> {
             a.words.insert("live");
             b.words.insert("live");
         }
+    }
+    if a.words.contains("acoustic") != b.words.contains("acoustic")
+        && ACOUSTIC_ALBUM.is_match(if a.words.contains("acoustic") { have.1 } else { want.1 })
+    {
+        a.words.insert("acoustic");
+        b.words.insert("acoustic");
     }
     if a.part.is_empty() != b.part.is_empty() && same_album && lengths == Some(true) {
         (a.part, b.part) = Default::default();
@@ -435,6 +444,9 @@ mod tests {
         assert_eq!(live("Fear of Music (Deluxe)", "Fear of Music"), None);
         assert_eq!(live("The Best of", "Fear of Music"), None);
         assert_eq!(same_recording(("Heaven - Live", "Fear of Music", 280), ("Heaven", "Fear of Music", 240)), None);
+        let layla = "Layla - Acoustic; Live at MTV Unplugged, Bray Film Studios, Windsor";
+        assert_eq!(same_recording((layla, "Unplugged", 286), ("Layla", "Unplugged", 287)), Some(false));
+        assert_eq!(same_recording((layla, "Unplugged", 286), ("Layla", "Layla and Other Assorted Love Songs", 423)), None);
         assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 281)), Some(false));
         assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 500)), None);
     }
