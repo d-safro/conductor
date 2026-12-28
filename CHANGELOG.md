@@ -42,12 +42,13 @@ What changed in each release, newest first. The full notes for each are on the
 - A song you heart while others are being looked for on Soulseek is looked for next, and finished downloads are
   filed at once.
 - Soulseek downloads that aren't in the folder set as `slskd_downloads` say so and no longer stop the others; files
-  slskd renamed are found.
+  slskd renamed are found. With no such folder at all, Soulseek waits after forty songs instead of filling slskd's disk.
 - Moving from Navidrome 0.66 works.
 - In Docker, `TZ` works: the Daylist, mixes and stats go by your time zone. A compose file from an earlier setup needs
   a `TZ` line.
 - `conductor` finds the data folder you chose in setup by itself. If yours isn't found, run `conductor setup server`
   once and give the same folder.
+- Setup says so when a server in use is given another data folder: its accounts, playlists and plays stay in the old one.
 - Opening Encore again no longer repeats remote commands it already did, and remote control and guests' songs work
   again right after the server restarts.
 
