@@ -824,7 +824,7 @@ fn plain_conductor_uses_the_data_folder_chosen_in_setup() {
     use std::io::Write;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let (home, music, data) = (root.join("home"), root.join("music"), root.join("bigdisk/conductor"));
+    let (home, music, data) = (root.join("home"), root.join("music"), root.join("bigdisk").join("conductor"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&music).unwrap();
     std::fs::write(music.join("01.flac"), b"x").unwrap();
@@ -895,7 +895,7 @@ fn setup_leaves_word_of_the_right_data_folder() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).to_string()
     };
-    let place = root.join("home/conductor/config.toml");
+    let place = root.join("home").join("conductor").join("config.toml");
     let (first, second) = (root.join("first"), root.join("second"));
     setup("home", &["--data", first.to_str().unwrap()], None);
     assert_eq!(conductor::config::follow(place.clone()), first.join("config.toml"));
