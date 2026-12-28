@@ -6,8 +6,12 @@ The detailed list. The [README](../README.md) has the short version.
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
   Latin-1 is read as it was meant), and gives each song, album and artist an
-  id that stays the same across scans. One album per album artist + album name. Unchanged files are skipped, so a
-  rescan takes milliseconds.
+  id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
+  kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
+  hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
+  songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album
+  name; albums and artists are spelt as most of their songs spell them. Unchanged files are skipped, so a rescan
+  takes milliseconds.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
   with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone.
@@ -145,9 +149,10 @@ The detailed list. The [README](../README.md) has the short version.
 - **A song's details, fixed by hand** (`encore.tags`, admins): title, artist, album, album artist, track, disc, year
   and genre (`getSongTags`, `setSongTags`), one song or the album's details on all its songs. The change is written
   into the file's own tags (MP3, FLAC, M4A, Ogg, Opus, WAV…), so every app and a later scan see it; where the file
-  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. The
-  song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too. `undoSongTags`
-  brings back what the file said before the first change.
+  can't be written (a read-only server) it's kept on the server and laid over the file's tags at each scan. A file is
+  only changed once a copy with the new tags is found to have the same sound; if it wouldn't, the change is kept on
+  the server too. The song keeps its id, hearts, plays and playlists; an album renamed as a whole keeps its id too.
+  `undoSongTags` brings back what the file said before the first change.
 - **Suggested fixes** (`getTagSuggestions`), the likeliest first, each with how sure it is: what was asked for when
   the song was downloaded, Deezer (by the file's ISRC, else by name and length), MusicBrainz, Conductor's own rules
   ("Artist - Title" in the title, a track number in it, "(Official Video)" / "[320kbps]" / a site's name, letters

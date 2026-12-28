@@ -538,7 +538,6 @@ pub(crate) async fn tag_into_album(st: &AppState, key: &str, src: &Path) {
 
 pub(crate) fn write_album_tags(path: &Path, into: &super::albums::FiledInto) -> Result<()> {
     use lofty::{
-        config::WriteOptions,
         prelude::*,
         tag::{ItemKey, Tag},
     };
@@ -567,8 +566,7 @@ pub(crate) fn write_album_tags(path: &Path, into: &super::albums::FiledInto) -> 
     if let Some(g) = &into.genre {
         tag.set_genre(g.clone());
     }
-    tag.save_to_path(path, WriteOptions::default())?;
-    Ok(())
+    crate::tags::write::save(tag, path)
 }
 
 /// Move a file to `dst` (which isn't there). From another drive it's copied under a hidden name beside `dst` and

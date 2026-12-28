@@ -5,7 +5,7 @@
 //! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -22,6 +22,8 @@ use crate::{
     config::LibraryConfig,
     db::{self, Db},
 };
+
+mod moved;
 
 pub const AUDIO: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "alac", "wav", "aif", "aiff", "ape", "wv", "mpc", "wma",
@@ -65,6 +67,8 @@ pub struct ScanReport {
     pub libraries_offline: Vec<String>,
     pub added: usize,
     pub updated: usize,
+    /// songs found at another place than before
+    pub moved: usize,
     pub missing: usize,
     pub unchanged: usize,
     pub skipped_missing_guard: bool,
@@ -100,7 +104,8 @@ fn same_root(a: &str, b: &str) -> bool {
 ///   that library;
 /// - else a known library of the same name whose folder is gone (the drive got another letter, the music was
 ///   moved) is pointed at the new folder, so its songs keep their ids and stars, plays and playlists stay. One
-///   whose folder is still there is left alone: then the new folder is another library;
+///   whose folder is still there is left alone: then the new folder is another library (when the old one isn't in
+///   the settings any more, the songs that are in both are followed there by the next scan);
 /// - else it's a new library.
 pub async fn ensure_libraries(db: &Db, libs: &[LibraryConfig]) -> Result<Vec<(i64, LibraryConfig)>> {
     let rows: Vec<(i64, String, String)> =
@@ -526,20 +531,40 @@ pub async fn hold_scans(status: &ScanStatus) -> Option<ScanHold<'_>> {
     None
 }
 
+/// A connected library, as its folder and the database have it.
+struct Walked<'a> {
+    lib_id: i64,
+    lib: &'a LibraryConfig,
+    files: Vec<FileStat>,
+    /// its songs by their place: (size, time, missing since)
+    known: HashMap<String, (i64, i64, Option<i64>)>,
+    /// how many of them were there before this scan
+    present_before: usize,
+    /// the places of those that aren't any more
+    gone: HashSet<String>,
+}
+
+impl Walked<'_> {
+    /// Most of the library seems to have vanished at once (a drive half there).
+    fn half_there(&self, gone: usize) -> bool {
+        self.present_before >= 20 && gone * 2 > self.present_before
+    }
+}
+
 async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
     let mut rep = ScanReport::default();
     status.count.store(0, Ordering::SeqCst);
-    let ids = Ids::load(db).await?;
+    let mut ids = Ids::load(db).await?;
+    // every folder is looked through first: a song gone from one may be in another
+    let mut walked = vec![];
     for (lib_id, lib) in libs {
         let online = is_online(lib);
         sqlx::query("UPDATE library SET online = ? WHERE id = ?").bind(online).bind(lib_id).execute(db).await?;
         if !online {
-            warn!(library = %lib.name, path = %lib.path.display(), "library not connected: not scanning, nothing marked missing");
-            rep.libraries_offline.push(lib.name.clone());
+            offline(&mut rep, lib);
             continue;
         }
         let root = lib.path.clone();
-        let threads = lib.scan_threads.unwrap_or(2);
         let files = tokio::task::spawn_blocking(move || walk(&root)).await?;
         let known: HashMap<String, (i64, i64, Option<i64>)> = sqlx::query_as::<_, (String, i64, i64, Option<i64>)>(
             "SELECT rel_path, size, mtime, missing_since FROM track WHERE library_id = ?",
@@ -551,6 +576,22 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         .map(|(r, s, m, x)| (r, (s, m, x)))
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
+        let seen: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        let gone = known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
+        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone });
+    }
+    let left_out = left_out(db, libs).await?;
+
+    // the places songs were followed from
+    let mut followed: HashSet<(i64, String)> = HashSet::new();
+    for at in 0..walked.len() {
+        let Walked { lib_id, lib, files, known, present_before, gone } = &walked[at];
+        if !is_online(lib) {
+            // (it went away while the others were read)
+            offline(&mut rep, lib);
+            continue;
+        }
+        let threads = lib.scan_threads.unwrap_or(2);
         let overrides = crate::tags::kept_here(db, *lib_id).await?;
 
         let changed: Vec<FileStat> = files
@@ -560,6 +601,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             .collect();
         rep.unchanged += files.len() - changed.len();
         let metas = tokio::task::spawn_blocking(move || read_all(changed, threads)).await?;
+        let mut moved = find_moved(db, &walked, at, &metas, &followed, &left_out).await?;
 
         let now = db::now();
         let mut tx = db.begin().await?;
@@ -573,26 +615,33 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             if status.count.fetch_add(1, Ordering::Relaxed) % 50 == 49 {
                 status.changed.notify_waiters();
             }
+            let mut fixed_here = overrides.get(&f.rel).cloned();
+            if let Some(song) = moved.remove(&f.rel) {
+                moved::follow(&mut tx, &mut ids, &song, *lib_id, &f.rel).await?;
+                fixed_here = crate::tags::kept_for(&mut tx, &song.id).await?;
+                if song.gone_before && walked.iter().any(|w| w.lib_id == song.library_id && w.gone.contains(&song.rel_path)) {
+                    rep.missing = rep.missing.saturating_sub(1); // (counted when the folder it left was scanned)
+                }
+                followed.insert((song.library_id, song.rel_path));
+                rep.moved += 1;
+            } else if known.contains_key(&f.rel) {
+                rep.updated += 1
+            } else {
+                rep.added += 1
+            }
             let mut over = None;
-            if let Some(o) = overrides.get(&f.rel) {
+            if let Some(o) = &fixed_here {
                 // details fixed by hand that couldn't be written into the file: put over what the file says
                 let mut fixed = m.clone();
                 crate::tags::put_over(&mut fixed, o);
                 over = Some(fixed);
             }
-            if known.contains_key(&f.rel) {
-                rep.updated += 1
-            } else {
-                rep.added += 1
-            }
             store(&mut tx, &ids, *lib_id, f, over.as_ref().unwrap_or(m), now).await?;
         }
 
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
-        let seen: std::collections::HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let gone: Vec<&String> =
-            known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r).collect();
-        if present_before >= 20 && gone.len() * 2 > present_before {
+        let gone: Vec<&String> = gone.iter().filter(|r| !followed.contains(&(*lib_id, r.to_string()))).collect();
+        if walked[at].half_there(gone.len()) {
             warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (drive half-connected?)");
             rep.skipped_missing_guard = true;
         } else {
@@ -609,8 +658,117 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         sqlx::query("UPDATE library SET last_scan_at = ? WHERE id = ?").bind(now).bind(lib_id).execute(&mut *tx).await?;
         tx.commit().await?;
     }
+    if rep.libraries_offline.is_empty() {
+        let_go(db, &walked, &left_out, &mut rep).await?;
+    }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+/// The libraries that aren't in the settings any more. (None when the settings have no music folder at all.)
+async fn left_out(db: &Db, libs: &[(i64, LibraryConfig)]) -> Result<Vec<i64>> {
+    if libs.is_empty() {
+        return Ok(vec![]);
+    }
+    let all: Vec<i64> = sqlx::query_scalar("SELECT id FROM library").fetch_all(db).await?;
+    Ok(all.into_iter().filter(|id| !libs.iter().any(|l| l.0 == *id)).collect())
+}
+
+/// Songs still listed from a folder that isn't in the settings any more can't be played: they go missing, and are
+/// back when the folder is. What's kept for one (its hearts, plays, playlists) goes to its copy in the folders there
+/// are, when there's exactly one. Only when every folder is connected, so none is let go while its copy may be there.
+async fn let_go(db: &Db, walked: &[Walked<'_>], left_out: &[i64], rep: &mut ScanReport) -> Result<()> {
+    let mut listed = false;
+    for id in left_out {
+        listed |= sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM track WHERE library_id = ? AND missing_since IS NULL)")
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    }
+    if !listed {
+        return Ok(());
+    }
+    let songs = moved::candidates(db, true).await?;
+    let old: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && left_out.contains(&s.library_id)).collect();
+    let there: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && walked.iter().any(|w| w.lib_id == s.library_id)).collect();
+    let mut tx = db.begin().await?;
+    for (o, n) in moved::pairs(&old, &there, &[moved::By::File, moved::By::Place, moved::By::Copy]) {
+        moved::hand_over(&mut tx, &old[o].id, &there[n].id).await?;
+    }
+    for id in left_out {
+        let gone = sqlx::query("UPDATE track SET missing_since = ? WHERE library_id = ? AND missing_since IS NULL")
+            .bind(db::now())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        rep.missing += gone.rows_affected() as usize;
+    }
+    tx.commit().await?;
+    info!(songs = old.len(), "songs of a folder that isn't in the settings any more aren't listed now");
+    Ok(())
+}
+
+fn offline(rep: &mut ScanReport, lib: &LibraryConfig) {
+    warn!(library = %lib.name, path = %lib.path.display(), "library not connected: not scanning, nothing marked missing");
+    rep.libraries_offline.push(lib.name.clone());
+}
+
+/// The files just read that are new to the library (`walked[at]`) but are songs it had at another place: the new
+/// place → the song. First the songs gone from this folder just now, then from another one, then those of folders that
+/// aren't in the settings any more (`left_out`), then any that went missing before. None from a folder that seems half connected: its songs may well be there.
+async fn find_moved(
+    db: &Db,
+    walked: &[Walked<'_>],
+    at: usize,
+    metas: &[(FileStat, Meta)],
+    followed: &HashSet<(i64, String)>,
+    left_out: &[i64],
+) -> Result<HashMap<String, moved::Song>> {
+    use moved::By::{Copy, Details, File, Place};
+    let here = &walked[at];
+    let new: Vec<moved::Song> =
+        metas.iter().filter(|(f, _)| !here.known.contains_key(&f.rel)).map(|(f, m)| moved::Song::new(here.lib_id, f, m)).collect();
+    let mut out = HashMap::new();
+    if new.is_empty() {
+        return Ok(out);
+    }
+    let there: HashSet<(i64, &str)> = walked.iter().flat_map(|w| w.files.iter().map(|f| (w.lib_id, f.rel.as_str()))).collect();
+    let songs = moved::candidates(db, !left_out.is_empty() || walked.iter().any(|w| !w.gone.is_empty())).await?;
+    let (mut own, mut others, mut dropped, mut before) = (vec![], vec![], vec![], vec![]);
+    for s in &songs {
+        if left_out.contains(&s.library_id) {
+            dropped.push(s);
+        }
+        let Some(w) = walked.iter().find(|w| w.lib_id == s.library_id) else { continue };
+        if there.contains(&(s.library_id, s.rel_path.as_str())) {
+            continue;
+        }
+        if !w.gone.contains(&s.rel_path) || followed.contains(&(s.library_id, s.rel_path.clone())) {
+            if s.gone_before && !s.personal {
+                before.push(s);
+            }
+        } else if w.lib_id == here.lib_id {
+            own.push(s);
+        } else if !w.half_there(w.gone.len()) {
+            others.push(s);
+        }
+    }
+    let mut left: Vec<&moved::Song> = new.iter().collect();
+    let copies: &[moved::By] = &[File, Place, Copy];
+    let pools: [(Vec<&moved::Song>, &[moved::By]); 4] =
+        [(own, &[File, Copy, Details]), (others, copies), (dropped, copies), (before, copies)];
+    for (i, (pool, how)) in pools.into_iter().enumerate() {
+        let found = moved::pairs(&pool, &left, how);
+        if i == 0 && here.half_there(pool.len() - found.len()) {
+            continue;
+        }
+        for (l, n) in &found {
+            info!(from = %pool[*l].rel_path, to = %left[*n].rel_path, "a song moved: the same song, with its hearts, plays and playlists");
+            out.insert(left[*n].rel_path.clone(), pool[*l].clone());
+        }
+        left.retain(|s| !out.contains_key(&s.rel_path));
+    }
+    Ok(out)
 }
 
 /// One song as its file and tags have it, written to the database (new, or over what was known), with its artists
@@ -621,8 +779,8 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     sqlx::query(
         "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
             duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
-            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, missing_since)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, missing_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
          ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
             content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
             bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
@@ -631,7 +789,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
             year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
             has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
             rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-            rg_album_peak=excluded.rg_album_peak, missing_since=NULL",
+            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL",
     )
     .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
     .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
@@ -639,6 +797,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     .bind(ids.album(&m.album_group, &m.album_raw)).bind(&m.album).bind(m.disc).bind(m.number).bind(m.year)
     .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
     .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
+    .bind(m.album_group.trim())
     .execute(&mut *tx)
     .await?;
     for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
@@ -694,8 +853,86 @@ pub async fn reread_file(db: &Db, lib_id: i64, root: &Path, rel: &str, over: Opt
     Ok(Some(ids.track(lib_id, rel)))
 }
 
-/// Album and artist totals from the songs that are present.
+/// An album or artist (its id), what it's called, what some of its songs call it, and how many do.
+type Said = (String, String, String, i64);
+
+/// Those whose songs mostly call them something else than they're called now, with that name.
+fn called_otherwise(said: Vec<Said>) -> Vec<(String, String)> {
+    let mut by: HashMap<String, (String, HashMap<String, i64>)> = HashMap::new();
+    for (id, now, name, n) in said {
+        *by.entry(id).or_insert_with(|| (now, HashMap::new())).1.entry(name).or_default() += n;
+    }
+    by.into_iter()
+        .filter_map(|(id, (now, names))| {
+            // (as many for one as for the other: it stays what it is)
+            let (name, _) = names.into_iter().max_by(|a, b| (a.1, a.0 == now, &b.0).cmp(&(b.1, b.0 == now, &a.0)))?;
+            (name != now).then_some((id, name))
+        })
+        .collect()
+}
+
+/// Albums and artists are called what most of their songs that are there call them. (Their ids leave out capitals
+/// and the kind of quotes, and an album that's renamed keeps its id, so one can be there under a name its songs no
+/// longer have.)
+async fn refresh_names(db: &Db) -> Result<()> {
+    let ids = Ids::load(db).await?;
+    let said: Vec<Said> = sqlx::query_as(
+        "SELECT al.id, al.name, t.album_name, COUNT(*) FROM track t JOIN album al ON al.id = t.album_id
+          WHERE t.missing_since IS NULL GROUP BY al.id, t.album_name",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE album SET name = ?, sort_name = ? WHERE id = ?").bind(&name).bind(sort_key(&name)).bind(&id).execute(db).await?;
+    }
+    // (a song whose file wasn't read since its album artist is kept: what its album says, or its own artist's name
+    // when that's who the album is by)
+    let said: Vec<Said> = sqlx::query_as(
+        "SELECT al.id, al.artist_name,
+                COALESCE(t.album_artist, CASE WHEN t.artist_id = al.artist_id AND al.artist_name = ar.name THEN t.artist_name ELSE al.artist_name END) AS said,
+                COUNT(*)
+           FROM track t JOIN album al ON al.id = t.album_id LEFT JOIN artist ar ON ar.id = al.artist_id
+          WHERE t.missing_since IS NULL GROUP BY al.id, said",
+    )
+    .fetch_all(db)
+    .await?;
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE album SET artist_name = ? WHERE id = ?").bind(&name).bind(&id).execute(db).await?;
+        // who that is: the name, or the first of several joined
+        for one in [name.as_str(), name.split(ARTIST_JOINER).next().unwrap_or(&name).trim()] {
+            let artist = ids.artist(one);
+            let set = sqlx::query("UPDATE album SET artist_id = ?1 WHERE id = ?2 AND EXISTS (SELECT 1 FROM artist WHERE id = ?1)")
+                .bind(&artist)
+                .bind(&id)
+                .execute(db)
+                .await?;
+            if set.rows_affected() > 0 {
+                break;
+            }
+        }
+    }
+    let mut said: Vec<Said> = sqlx::query_as(
+        "SELECT ar.id, ar.name, t.artist_name, COUNT(*) FROM track t JOIN artist ar ON ar.id = t.artist_id
+          WHERE t.missing_since IS NULL GROUP BY ar.id, t.artist_name
+         UNION ALL
+         SELECT ar.id, ar.name, COALESCE(t.album_artist, al.artist_name) AS said, COUNT(*)
+           FROM track t JOIN album al ON al.id = t.album_id JOIN artist ar ON ar.id = al.artist_id
+          WHERE t.missing_since IS NULL GROUP BY ar.id, said",
+    )
+    .fetch_all(db)
+    .await?;
+    // (not several artists joined into one name)
+    said.retain(|(_, now, name, _)| now == name || artist_key(now) == artist_key(name));
+    for (id, name) in called_otherwise(said) {
+        sqlx::query("UPDATE artist SET name = ?, sort_name = ? WHERE id = ?").bind(&name).bind(sort_key(&name)).bind(&id).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Album and artist names and totals from the songs that are present.
 pub async fn refresh_counts(db: &Db) -> Result<()> {
+    // (before the transaction: one that reads first can't write once anyone else has)
+    refresh_names(db).await?;
     let mut tx = db.begin().await?;
     sqlx::query(
         "UPDATE album SET
