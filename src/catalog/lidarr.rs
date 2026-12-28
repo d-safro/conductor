@@ -266,7 +266,7 @@ async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
             let dst = downloads.join(&dir_name);
             tokio::fs::create_dir_all(&dst).await?;
             for f in &files {
-                if let Some(src) = locate(&downloads, f).filter(|p| !p.starts_with(&dst)) {
+                if let Some(src) = locate(&downloads, f, 0).filter(|p| !p.starts_with(&dst)) {
                     let name = src.file_name().map(|n| n.to_os_string()).unwrap_or_default();
                     if tokio::fs::rename(&src, dst.join(&name)).await.is_err() {
                         tokio::fs::copy(&src, dst.join(&name)).await?;
@@ -332,6 +332,9 @@ pub fn configured(st: &AppState) -> Option<Lidarr> {
 /// One round: follow downloads and imports; every `lidarr_interval_min`, take new wanted albums and search for some.
 pub async fn tick(st: &AppState, sl: &Slskd, lid: &Lidarr, last_wanted: &mut i64) -> Result<()> {
     follow(st, sl, lid).await?;
+    if st.cfg.slskd_downloads.is_none() {
+        return Ok(()); // an album would be downloaded, and never handed to Lidarr
+    }
     let gap = (st.cfg.lidarr_interval_min.max(1) * 60) as i64;
     if !st.cfg.slskd_fast_test && now() - *last_wanted < gap {
         return Ok(());

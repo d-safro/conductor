@@ -656,7 +656,9 @@ impl Wizard<'_> {
         }
         let dl = self.ask_or("slskd-downloads", "slskd's finished-downloads folder, as this computer sees it", self.d.str("slskd_downloads"), "");
         if !dl.is_empty() && !Path::new(&dl).is_dir() {
-            self.ui.say(&format!("  ! {dl} isn't a folder here"));
+            self.ui.say(&format!("  ! {dl} isn't a folder here: until it is, songs slskd downloads don't arrive in the library"));
+        } else if dl.is_empty() {
+            self.ui.say("  ! without it, songs slskd downloads don't arrive in the library: set slskd_downloads, or run conductor setup downloads again");
         }
         self.d.set("slskd_url", url);
         if !key.is_empty() {

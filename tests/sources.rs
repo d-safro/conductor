@@ -600,3 +600,69 @@ async fn a_song_asked_for_during_a_round_comes_next() {
     }
     assert_eq!(slskd.order().iter().position(|x| x == "Song99x"), Some(1), "{:?}", slskd.order());
 }
+
+#[tokio::test]
+async fn a_finished_download_that_isnt_in_slskds_folder() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // slskd has downloaded forty songs, to a folder Conductor doesn't look in; and one it had to name otherwise
+    let slskd = Arc::new(Soulseek::default());
+    let done = |id: &str, title: &str, size: u64| json!({ "id": id, "filename": format!(r"Beta\Second\{title}.flac"), "state": "Completed, Succeeded", "percentComplete": 100.0, "size": size });
+    let base = slskd.start().await;
+    let s = Server::start(|c, tools| {
+        c.slskd_url = Some(base.clone());
+        c.slskd_api_key = Some("k".into());
+        c.slskd_downloads = Some(tools.join("mapped"));
+        tone(&tools.join("complete/Second/Lost.flac"), &[("title", "Lost"), ("artist", "Beta")]);
+        tone(&tools.join("mapped/Second/Twice_638712345678901234.flac"), &[("title", "Twice"), ("artist", "Beta")]);
+        std::fs::write(tools.join("mapped/Second/Twice.flac"), "an old one").unwrap();
+    })
+    .await;
+    let size = s.tools.join("mapped/Second/Twice_638712345678901234.flac").metadata().unwrap().len();
+    {
+        let mut t = slskd.transfers.lock().unwrap();
+        t.push(done("t0", "Twice", size));
+        t.extend((1..=40).map(|n| done(&format!("t{n}"), if n == 1 { "Lost".to_string() } else { format!("Lost{n}") }.as_str(), 0)));
+    }
+    let queued = async |key: String, title: String| {
+        sqlx::query(
+            "INSERT INTO request (key, title, artists_json, duration_ms, asked_at, status, slsk_user, slsk_file, since)
+             VALUES (?, ?, '[\"Beta\"]', 2000, 5, 'queued', 'peer', ?, ?)",
+        )
+        .bind(key)
+        .bind(&title)
+        .bind(format!(r"Beta\Second\{title}.flac"))
+        .bind(db::now())
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    };
+    for n in 1..=40 {
+        queued(format!("dz-t-{n}"), if n == 1 { "Lost".into() } else { format!("Lost{n}") }).await;
+    }
+    queued("dz-t-100".into(), "Twice".into()).await;
+    s.st.acquire_wake.notify_one();
+    // the one slskd renamed arrives; the others don't hold up the songs asked for after them, and say what's wrong
+    s.arrived("dz-t-100").await;
+    s.ask("dz-t-99", "Song99x", "Beta", "", None).await;
+    s.until("dz-t-1", "status", "notfound").await;
+    for _ in 0..100 {
+        if slskd.order().contains(&"Song99x".to_string()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(slskd.order().contains(&"Song99x".to_string()), "Soulseek is still searched");
+    let r = s.listed("dz-t-1").await;
+    assert!(r["note"].as_str().unwrap().contains("slskd_downloads"), "{r}");
+    let status = sources::status(&s.st).await;
+    assert_eq!(status[0]["ready"], false, "{status}");
+    assert!(status[0]["problem"].as_str().unwrap().contains("40 songs slskd has downloaded can't be found"), "{status}");
+
+    // once its files are where Conductor looks, they're filed as they would have been
+    std::fs::rename(s.tools.join("complete/Second/Lost.flac"), s.tools.join("mapped/Second/Lost.flac")).unwrap();
+    s.st.acquire_wake.notify_one();
+    s.arrived("dz-t-1").await;
+    assert!(s.music.join("Songs/Beta/Beta - Lost.flac").is_file());
+}

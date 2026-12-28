@@ -76,8 +76,10 @@ pub fn pick_query(title: &str, artists: &[String]) -> String {
 }
 
 /// A line for an admin about where a request stands, or "".
-pub fn note(status: &str, manual: bool, tried: bool) -> &'static str {
-    if TO_PICK.contains(&status) && manual && tried {
+pub fn note(st: &AppState, key: &str, status: &str, manual: bool, tried: bool) -> &'static str {
+    if status == "notfound" && st.soulseek_lost.lock().unwrap().contains(key) {
+        "slskd has downloaded it, but it isn't in the folder set as slskd_downloads"
+    } else if TO_PICK.contains(&status) && manual && tried {
         "the last file you picked didn't arrive; pick another"
     } else if status == "upgrading" {
         "swapping in a better copy"
@@ -557,7 +559,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             "album": r.album, "duration": r.duration_ms / 1000, "state": state, "progress": progress, "transfer": transfer,
             "reasons": reasons, "users": users, "trial": r.trial, "kept": !r.trial || r.keep, "folder": place,
             "asked": iso(r.asked_at), "searches": r.searches, "found": r.found, "manual": r.manual,
-            "upgrading": r.status == "upgrading", "note": note(&r.status, r.manual, r.tried),
+            "upgrading": r.status == "upgrading", "note": note(st, &r.key, &r.status, r.manual, r.tried),
             "query": pick_query(&r.title, &artists), "actions": actions, "canMatch": can_match,
             // where its file is from (or is coming from): soulseek · youtube · tidal; "" while it's looked for
             "source": match (&r.source, &u) {

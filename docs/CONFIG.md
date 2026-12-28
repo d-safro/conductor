@@ -54,7 +54,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | `deezer_url` | "https://api.deezer.com" | Deezer's API address, for the ⬇ catalog, related artists and covers (only changed for a stand-in). |
 | `slskd_url` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
 | `slskd_api_key` | (not set) | slskd (Soulseek) for downloading songs asked for: its address and API key. |
-| `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). |
+| `slskd_downloads` | (not set) | slskd's finished-downloads folder, as Conductor sees it (path mapping when they run on different systems). Needed for Soulseek: without it, or with another folder, songs are downloaded but don't arrive (Podium's status says so). |
 | `slskd_incomplete` | (not set) | slskd's incomplete-downloads folder, as Conductor sees it. With it, a Soulseek download is heard while it arrives (`instant_play`): reading it is enough. |
 | `youtube_music` | false | YouTube Music as a place to get songs asked for, through yt-dlp (which must be installed, with ffmpeg). Lossy (Opus or AAC), and quick. Fetched over Conductor's own connection, or through `proxy` when one is set. |
 | `ytdlp` | (not set) | yt-dlp, for YouTube Music; found on PATH when not set. |
