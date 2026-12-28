@@ -906,6 +906,16 @@ fn setup_leaves_word_of_the_right_data_folder() {
     setup("home", &["--data", place.parent().unwrap().to_str().unwrap()], None);
     assert_eq!(conductor::config::follow(place.clone()), place, "{}", read(&place));
 
+    // another folder for a server in use: its accounts aren't moved, and that's said
+    std::fs::write(place.with_file_name("conductor.db"), "").unwrap();
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_conductor"));
+    c.args(["setup", "server"]).env("HOME", root.join("home")).env("XDG_DATA_HOME", root.join("home")).env("ProgramData", root.join("home"));
+    let mut c = c.env_remove("CONDUCTOR_DATA_DIR").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    std::io::Write::write_all(&mut c.stdin.take().unwrap(), format!("{}\n\n", root.join("third").display()).as_bytes()).unwrap();
+    let out = String::from_utf8_lossy(&c.wait_with_output().unwrap().stdout).to_string();
+    assert!(out.contains(&format!("they stay in {}", place.parent().unwrap().display())), "{out}");
+    assert_eq!(conductor::config::follow(place.clone()), root.join("third/config.toml"));
+
     // in the container the settings stay in its data folder: a home folder there goes with the container
     let data = root.join("data");
     setup("container", &[], Some(&data));

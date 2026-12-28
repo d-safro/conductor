@@ -566,6 +566,12 @@ impl Wizard<'_> {
             }
         }
         self.d.save()?;
+        // a server in use, given another folder: what it holds isn't moved, and must not look lost
+        if let Some(old) = was.parent().filter(|o| p != was && o.join("conductor.db").is_file())
+            && !p.with_file_name("conductor.db").is_file()
+        {
+            self.ui.say(&format!("  ! your accounts, playlists and plays aren't moved, they stay in {0}: to go on with them, run conductor setup server again and choose {0}", old.display()));
+        }
         let real = |p: &Path| std::fs::canonicalize(p).ok();
         if p == place || real(&p) == real(&place) {
             return Ok(());
