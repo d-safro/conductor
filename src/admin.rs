@@ -38,9 +38,9 @@ async fn page() -> Response {
 }
 
 /// Whether this request came over HTTPS: its own, or (from a proxy on this computer, as Prelude's Caddy, a Cloudflare
-/// Tunnel or Tailscale serve are) what the proxy says it was.
-fn https(h: &HeaderMap, peer: std::net::SocketAddr) -> bool {
-    peer.ip().is_loopback()
+/// Tunnel or Tailscale serve are, or one in `trusted_proxies`) what the proxy says it was.
+fn https(cfg: &crate::config::Config, h: &HeaderMap, peer: std::net::SocketAddr) -> bool {
+    cfg.is_proxy(peer.ip())
         && (h.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).is_some_and(|p| p.eq_ignore_ascii_case("https"))
             || h.get("forwarded").and_then(|v| v.to_str().ok()).is_some_and(|f| f.to_ascii_lowercase().contains("proto=https")))
 }
@@ -145,22 +145,22 @@ async fn login(
     if h.get("x-conductor").and_then(|v| v.to_str().ok()) != Some("1") {
         return err(StatusCode::FORBIDDEN, "missing X-Conductor header");
     }
-    let ip = crate::jam::client_ip(&h, peer);
-    if st.login_fails.blocked("admin", &ip, &b.username, auth::ADMIN_TRIES) {
+    let from = crate::jam::asker(&st.cfg, &h, peer);
+    if st.login_fails.blocked("admin", &from, &b.username, auth::ADMIN_TRIES) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(u)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("admin", &ip, &b.username, auth::is_account(&st.db, &b.username).await);
+        st.login_fails.wrong(&st.db, &st.secrets, "admin", &from, &b.username, |p| auth::constant_eq(p, &b.password)).await;
         return err(StatusCode::UNAUTHORIZED, "Wrong username or password");
     };
-    st.login_fails.clear("admin", &ip, &b.username);
+    st.login_fails.passed("admin", &from, &u);
     if !u.is_admin {
         return err(StatusCode::FORBIDDEN, "This page is for admins");
     }
     let tok = format!("{}{}", db::random_id(), db::random_id());
     st.native_tokens.lock().await.insert(format!("admin:{tok}"), (u.id, now() + HOURS * 3600));
     // Secure when it came over HTTPS (a domain through Prelude's proxy): the browser then never sends it in the clear
-    let secure = if https(&h, peer) { "; Secure" } else { "" };
+    let secure = if https(&st.cfg, &h, peer) { "; Secure" } else { "" };
     let c = format!("{COOKIE}={tok}; Path=/admin; HttpOnly; SameSite=Strict; Max-Age={}{secure}", HOURS * 3600);
     let mut r = Json(json!({ "ok": true, "name": u.name })).into_response();
     r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&c).unwrap());

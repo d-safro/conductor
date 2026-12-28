@@ -327,7 +327,7 @@ pub async fn pair_approve(c: &Ctx) -> Result<Reply, ApiError> {
     }
     // Wrong codes are counted per account, and a right one doesn't clear the count (anyone can ask for a code and
     // approve it), so codes can't be guessed in bulk.
-    if c.st.login_fails.blocked("pair", "", &c.user.id, PAIR_TRIES) {
+    if c.st.login_fails.blocked("pair", &Default::default(), &c.user.id, PAIR_TRIES) {
         return Err(ApiError::new(10, "Too many wrong codes. Try again in a few minutes."));
     }
     let name = {
@@ -335,7 +335,7 @@ pub async fn pair_approve(c: &Ctx) -> Result<Reply, ApiError> {
         expire_pairs(&mut g);
         let Some(p) = g.pairs.values_mut().find(|p| p.code == code && p.login.is_none()) else {
             drop(g);
-            c.st.login_fails.failed("pair", "", &c.user.id, true);
+            c.st.login_fails.failed("pair", &Default::default(), &c.user.id, true);
             return Err(ApiError::new(70, "That code isn't right, or it has run out. Check the code on the computer."));
         };
         let mut l = Map::new();

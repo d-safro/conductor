@@ -5036,6 +5036,46 @@ async fn wrong_passwords_are_limited() {
 }
 
 #[tokio::test]
+async fn wrong_passwords_of_one_device_dont_lock_out_the_others() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    // everyone has one address here, as behind a proxy Conductor doesn't know; the devices differ
+    let ping = |pass: &str, device: &'static str| {
+        let salt = conductor::db::random_id();
+        let t = format!("{:x}", md5::compute(format!("{pass}{salt}")));
+        let rq = s.http.get(format!("{}/rest/ping?u={USER}&t={t}&s={salt}&c=test&f=json", s.base));
+        let rq = rq.header("x-forwarded-for", "203.0.113.7").header("user-agent", device);
+        async move { rq.send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"].clone() }
+    };
+    let said = |r: Value| r["error"]["message"].as_str().unwrap_or("ok").to_string();
+    // a device that has signed in goes on, however often another one there is wrong; the other one is stopped, and
+    // stays stopped while the first goes on
+    assert_eq!(said(ping(PASS, "phone").await), "ok");
+    for _ in 0..auth::APP_TRIES {
+        assert_eq!(said(ping("a guess", "stranger").await), "Wrong username or password");
+        assert_eq!(said(ping(PASS, "phone").await), "ok");
+    }
+    assert!(said(ping(PASS, "stranger").await).contains("Too many"));
+    assert_eq!(said(ping(PASS, "phone").await), "ok");
+
+    // after a change, a device that still has the old password is refused but isn't counted as guessing: even one that
+    // can't be told from another doesn't lock it out
+    let new = "another pass";
+    s.ok_as(USER, PASS, "changePassword", &[("username", USER), ("password", new)]).await;
+    for _ in 0..2 * auth::APP_TRIES {
+        assert_eq!(said(ping(PASS, "phone").await), "Wrong username or password");
+    }
+    assert_eq!(said(ping(new, "phone").await), "ok");
+    for _ in 0..2 * auth::APP_TRIES {
+        assert_eq!(said(ping(PASS, "phone").await), "Wrong username or password");
+    }
+    assert_eq!(said(ping(new, "phone").await), "ok");
+}
+
+#[tokio::test]
 async fn signing_in_takes_a_small_body_only() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");

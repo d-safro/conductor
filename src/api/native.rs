@@ -53,15 +53,15 @@ async fn login(
     h: HeaderMap,
     Json(b): Json<LoginBody>,
 ) -> Response {
-    let ip = crate::jam::client_ip(&h, peer);
-    if st.login_fails.blocked("app", &ip, &b.username, auth::APP_TRIES) {
+    let from = crate::jam::asker(&st.cfg, &h, peer);
+    if st.login_fails.blocked("app", &from, &b.username, auth::APP_TRIES) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Too many wrong passwords. Try again in a few minutes.");
     }
     let Ok(Some(user)) = auth::verify_password(&st.db, &st.secrets, &b.username, &b.password).await else {
-        st.login_fails.failed("app", &ip, &b.username, auth::is_account(&st.db, &b.username).await);
+        st.login_fails.wrong(&st.db, &st.secrets, "app", &from, &b.username, |p| auth::constant_eq(p, &b.password)).await;
         return err(StatusCode::UNAUTHORIZED, "Invalid username or password");
     };
-    st.login_fails.clear("app", &ip, &b.username);
+    st.login_fails.passed("app", &from, &user);
     let token = format!("{}{}", db::random_id(), db::random_id());
     {
         let mut t = st.native_tokens.lock().await;

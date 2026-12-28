@@ -293,7 +293,7 @@ async fn search(
     let Some((_, owner)) = live(&st.db, &token).await else {
         return ended();
     };
-    if limited(&token, &crate::jam::client_ip(&h, peer), 40) {
+    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
@@ -352,7 +352,7 @@ async fn action(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some((pid, owner)) = live(&st.db, &token).await else { return ended() };
-    if limited(&token, &crate::jam::client_ip(&h, peer), 30) {
+    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 30) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 4096 {

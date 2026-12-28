@@ -330,7 +330,7 @@ const MAX_FORM: usize = 8 << 20;
 async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Request) -> Response {
     let method = method.strip_suffix(".view").unwrap_or(&method).to_string();
     let headers = req.headers().clone();
-    let ip = request_ip(&req);
+    let from = request_from(&st, &req);
     let mut pairs: Vec<(String, String)> =
         req.uri().query().map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect()).unwrap_or_default();
     let is_form = headers
@@ -375,14 +375,14 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
     };
     if method == "pairStart" || method == "pairPoll" {
         let r = if method == "pairStart" {
-            encore::pair_start(&st, p.get("name"), &ip).await
+            encore::pair_start(&st, p.get("name"), &from.ip).await
         } else {
             encore::pair_poll(&st, p.get("token").unwrap_or(""), p.int("wait").unwrap_or(20).clamp(0, 25) as u64).await
         };
         return render(fmt, r.map(|v| Reply::Ok(json!({ "pair": v }))));
     }
     let creds = Credentials { u: p.get("u"), p: p.get("p"), t: p.get("t"), s: p.get("s"), api_key: p.get("apiKey") };
-    let user = match app_login(&st, &ip, creds).await {
+    let user = match app_login(&st, &from, creds).await {
         Ok(u) => u,
         Err(None) => return render(fmt, Err(ApiError::new(40, "Too many wrong passwords. Try again in a few minutes."))),
         Err(Some(e)) => {
@@ -415,41 +415,44 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
 
 /// An app's login, with the limit on wrong passwords (`auth::Throttle`). Err(None): too many wrong ones lately.
 ///
-/// Passwords are counted per user per address. API keys are counted per key per address (by a hash of it): a
-/// right key never fails, so it always gets in, and one app with a revoked key can't lock out the other apps
-/// behind the same address.
+/// Passwords are counted per user per address, and apart for each device that has signed in before. API keys are
+/// counted per key per address (by a hash of it): a right key never fails, so it always gets in, and one app with a
+/// revoked key can't lock out the other apps behind the same address.
 ///
-/// The address is the connection's. X-Forwarded-For is believed only when the connection comes from this
-/// computer (a proxy on it), since anyone can send that header. So behind a proxy on another computer every app
-/// has the proxy's address and shares its limit.
-pub(crate) async fn app_login(st: &AppState, ip: &str, creds: Credentials<'_>) -> Result<User, Option<LoginError>> {
+/// The address is the connection's. X-Forwarded-For is believed only when the connection comes from this computer
+/// (a proxy on it) or from one of `trusted_proxies`, since anyone can send that header. So behind any other proxy
+/// every app has the proxy's address and shares its limit.
+pub(crate) async fn app_login(st: &AppState, from: &auth::Asker, creds: Credentials<'_>) -> Result<User, Option<LoginError>> {
     let who = match creds.api_key {
         Some(k) => format!("\napikey {}", &auth::sha256(k)[..16]),
         None => creds.u.unwrap_or("").to_string(),
     };
-    if st.login_fails.blocked("app", ip, &who, auth::APP_TRIES) {
+    if st.login_fails.blocked("app", from, &who, auth::APP_TRIES) {
         return Err(None);
     }
     match auth::login(&st.db, &st.secrets, creds).await {
         Ok(u) => {
-            st.login_fails.clear("app", ip, &who);
+            if creds.api_key.is_none() {
+                st.login_fails.passed("app", from, &u);
+            }
             Ok(u)
         }
         Err(e) => {
-            if matches!(e, LoginError::Wrong | LoginError::InvalidKey) {
-                let real = matches!(e, LoginError::Wrong) && auth::is_account(&st.db, &who).await;
-                st.login_fails.failed("app", ip, &who, real);
+            match e {
+                LoginError::Wrong => st.login_fails.wrong(&st.db, &st.secrets, "app", from, &who, |p| creds.fits(p) == Some(true)).await,
+                LoginError::InvalidKey => st.login_fails.failed("app", from, &who, false),
+                _ => {}
             }
             Err(Some(e))
         }
     }
 }
 
-/// The address a request came from (`jam::client_ip`), "" when unknown.
-pub(crate) fn request_ip(req: &Request) -> String {
+/// Who a request came from (`jam::asker`), nobody in particular when unknown.
+pub(crate) fn request_from(st: &AppState, req: &Request) -> auth::Asker {
     req.extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| crate::jam::client_ip(req.headers(), ci.0))
+        .map(|ci| crate::jam::asker(&st.cfg, req.headers(), ci.0))
         .unwrap_or_default()
 }
 

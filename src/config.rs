@@ -46,6 +46,9 @@ pub struct Config {
     pub jam_listen: String,
     /// The guest page's public address (e.g. https://music.example.com:8443). Without it, Jam can't start.
     pub jam_public_url: Option<String>,
+    /// Addresses (or networks, 172.30.0.0/24) of reverse proxies whose X-Forwarded-For is believed, besides one on
+    /// this computer. See `is_proxy`.
+    pub trusted_proxies: Vec<String>,
     /// Where podcast episodes saved on the server go (default: <data_dir>/podcasts). Not the music folder.
     pub podcast_dir: Option<PathBuf>,
     /// Also keep the newest N episodes of every show saved on the server (0: only the ones asked for).
@@ -275,6 +278,7 @@ impl Default for Config {
             level_conversions_clients: vec![],
             jam_listen: "127.0.0.1:4535".into(),
             jam_public_url: None,
+            trusted_proxies: vec![],
             podcast_dir: None,
             podcast_keep: 0,
             podcast_clean_days: 7,
@@ -866,7 +870,17 @@ impl Config {
         if !c.jam_listen.is_empty() && c.jam_listen.parse::<std::net::SocketAddr>().is_err() {
             bail!("jam_listen: {:?} isn't an address with a port, like 127.0.0.1:4535 (or empty: no Jam listener)", c.jam_listen);
         }
+        if let Some(x) = c.trusted_proxies.iter().find(|x| network(x).is_none()) {
+            bail!("trusted_proxies: {x:?} isn't an address or a network, like 172.30.0.1 or 172.30.0.0/24 (and never everyone: /0)");
+        }
         Ok(c)
+    }
+
+    /// Is `ip` a reverse proxy that is believed about who it asks for (X-Forwarded-For, X-Forwarded-Proto)? One on
+    /// this computer, or one in `trusted_proxies`. Anyone else could write what they like there.
+    pub fn is_proxy(&self, ip: std::net::IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || self.trusted_proxies.iter().filter_map(|x| network(x)).any(|(net, bits)| in_network(ip, net, bits))
     }
 
     /// How many conversions may work at once: the setting, or half the cores (at least 2).
@@ -923,8 +937,45 @@ impl Config {
     }
 }
 
+/// "172.30.0.1" or "172.30.0.0/24" as an address and how many of its bits count. None: neither, or "/0" (everyone).
+fn network(s: &str) -> Option<(std::net::IpAddr, u32)> {
+    let (ip, bits) = s.trim().split_once('/').map_or((s.trim(), None), |(ip, b)| (ip, Some(b)));
+    let ip = ip.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    let most = if ip.is_ipv4() { 32 } else { 128 };
+    let bits = bits.map_or(Some(most), |b| b.parse().ok())?;
+    (1..=most).contains(&bits).then_some((ip, bits))
+}
+
+fn in_network(ip: std::net::IpAddr, net: std::net::IpAddr, bits: u32) -> bool {
+    use std::net::IpAddr::{V4, V6};
+    match (ip, net) {
+        (V4(a), V4(b)) => (u32::from(a) ^ u32::from(b)).leading_zeros() >= bits,
+        (V6(a), V6(b)) => (u128::from(a) ^ u128::from(b)).leading_zeros() >= bits,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxies_are_only_the_ones_named() {
+        let cfg = |l: &[&str]| super::Config { trusted_proxies: l.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        let is = |c: &super::Config, ip: &str| c.is_proxy(ip.parse().unwrap());
+        let none = cfg(&[]);
+        assert!(is(&none, "127.0.0.1") && is(&none, "::1") && is(&none, "::ffff:127.0.0.1"));
+        assert!(!is(&none, "172.30.0.1") && !is(&none, "::ffff:172.30.0.1"));
+        let c = cfg(&["172.30.0.1", "10.1.2.0/24", "fd00:1::/64"]);
+        for yes in ["127.0.0.1", "172.30.0.1", "::ffff:172.30.0.1", "10.1.2.77", "fd00:1::9"] {
+            assert!(is(&c, yes), "{yes}");
+        }
+        for no in ["172.30.0.2", "10.1.3.1", "fd00:2::9", "192.0.2.1"] {
+            assert!(!is(&c, no), "{no}");
+        }
+        for bad in ["", "caddy", "0.0.0.0/0", "::/0", "10.0.0.0/33", "10.0.0.0/x", "172.30.0.1:80"] {
+            assert_eq!(super::network(bad), None, "{bad}");
+        }
+    }
+
     #[test]
     fn a_huge_number_of_conversion_slots_still_starts() {
         // Semaphore::new panics past ~2^61 permits: that was the server not starting

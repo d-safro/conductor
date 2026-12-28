@@ -273,7 +273,7 @@ async fn state(
     if !token_ok(&token) {
         return gone();
     }
-    if limited(&token, &crate::jam::client_ip(&h, peer), 30) {
+    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 30) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let Some((owner, description, ids)) = open(&st, &token).await else { return gone() };
@@ -322,7 +322,7 @@ async fn stream(
         return StatusCode::NOT_FOUND.into_response();
     }
     // a player asks for a song in a few pieces (seeking): generous, but not a firehose
-    if limited(&format!("{token}/stream"), &crate::jam::client_ip(req.headers(), peer), 120) {
+    if limited(&format!("{token}/stream"), &crate::jam::client_ip(&st.cfg, req.headers(), peer), 120) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let Some((lib, rel, content_type, _)) = nth(&st, &token, n).await else { return StatusCode::NOT_FOUND.into_response() };
