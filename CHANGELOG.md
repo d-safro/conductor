@@ -4,6 +4,20 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## Unreleased
+
+### Changed
+- **A song you don't have starts sooner.** Instant play from YouTube Music:
+  - remembers which video a song is, once a look has said so (`youtube_match`): playing it again, or keeping it,
+    goes straight to that video, with no search and no other results looked at first. A remembered video that's
+    gone is forgotten, and the search finds the song as before.
+  - keeps yt-dlp loaded (`ytdlp_warm`, on): each run is a copy of one Python that has yt-dlp loaded already, so it
+    starts at once instead of most of a second later, twice for each song. Only where yt-dlp is a Python script
+    (pip, pipx, uv as in the Docker image, or its one-file zip), on Linux and macOS; elsewhere it runs as before.
+  - gets the next song ready before its turn: `lookupSongs` with `ahead` (Encore names the next song in its queue)
+    finds and downloads it from YouTube Music at once, so it starts with no wait, also when it's skipped to. Nothing
+    is kept or asked for by it, and no Soulseek download or torrent is begun for it.
+
 ## 1.14.0 (2026-12-19)
 
 ### Added
