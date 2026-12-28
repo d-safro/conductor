@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use super::{FileStat, Ids, Meta, track_key};
+use super::{FileStat, Ids, Meta, plain_marks, track_key};
 use crate::db::{self, Db};
 
 /// A song as the library has it, or a file as it was just read (`id` is empty then).
@@ -74,8 +74,9 @@ impl Song {
     fn key(&self, by: By) -> Option<String> {
         let same_bytes = format!("{}|{}", self.size, self.duration_ms);
         let details = || {
-            let names = [&self.title, &self.artist_name, &self.album_name].map(|s| s.trim().to_lowercase());
-            format!("{}|{:?}|{:?}", names.join("\u{1f}"), self.disc, self.number)
+            let names = [&self.title, &self.artist_name, &self.album_name].map(|s| plain(s));
+            // (taggers write disc 1 where nothing was said)
+            format!("{}|{}|{:?}", names.join("\u{1f}"), self.disc.unwrap_or(1), self.number)
         };
         match by {
             By::File => Some(format!("{same_bytes}|{}", self.mtime)),
@@ -89,13 +90,18 @@ impl Song {
     /// or was fixed by hand; with only their details in common, other lengths and other recordings (ISRC) do too.
     fn could_be(&self, o: &Song, by: By) -> bool {
         let own_title = |s: &Song| s.named() && !s.fixed_here;
-        if own_title(self) && own_title(o) && self.title.to_lowercase() != o.title.to_lowercase() {
+        if own_title(self) && own_title(o) && plain(&self.title) != plain(&o.title) {
             return false;
         }
         by != By::Details
             || ((self.duration_ms - o.duration_ms).abs() <= 2000
                 && !matches!((&self.isrc, &o.isrc), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)))
     }
+}
+
+/// A name without its capitals and the kind of quotes and dashes, which taggers change.
+fn plain(s: &str) -> String {
+    plain_marks(&s.trim().to_lowercase())
 }
 
 /// Which of the `lost` songs each of the `new` ones is, as (lost, new) places in the lists: where one of each fits,

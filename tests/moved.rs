@@ -149,6 +149,22 @@ async fn a_song_whose_tags_or_kind_changed_as_it_moved_is_followed_too() {
     assert_ne!(h.id("m/3 - Three.flac").await, three);
 }
 
+/// A tagger that also renames the files (Picard) writes other quotes, and a disc number where there was none.
+#[tokio::test]
+async fn a_song_a_tagger_renamed_is_followed() {
+    let h = Home::new().await;
+    if !tone(&h.at("m/a/dont.flac"), 50, &["title=Don't Stop - Now", "artist=Alpha", "album=It's First", "track=1"]) {
+        return;
+    }
+    h.scan(M).await;
+    let one = h.id("m/a/dont.flac").await;
+    std::fs::remove_file(h.at("m/a/dont.flac")).unwrap();
+    tone(&h.at("m/Alpha/01 Dont.flac"), 50, &["title=Don’t Stop – Now", "artist=Alpha", "album=It’s First", "track=1", "disc=1", "genre=Pop"]);
+    let rep = h.scan(M).await;
+    assert_eq!((rep.moved, rep.added, rep.missing), (1, 0, 0), "{rep:?}");
+    assert_eq!(h.id("m/Alpha/01 Dont.flac").await, one);
+}
+
 #[tokio::test]
 async fn songs_are_never_followed_by_guessing() {
     let h = Home::new().await;
