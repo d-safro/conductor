@@ -22,7 +22,9 @@ EXTENSIONS = {
                         ("deviceState", "What it's playing, and where."),
                         ("deviceList", "Your devices, the others' state."),
                         ("deviceCommand", "Send a command (play, pause, next, seek, volume…) to a device."),
-                        ("devicePoll", "Wait for commands for this device (answers at once when one comes)."),
+                        ("devicePoll", "Wait for commands for this device (answers at once when one comes). `ack`: the "
+                         "`seq` of the last one done; those up to it are dropped, so ask again with it soon after. "
+                         "Numbers only go up (they start from the clock), also when the server restarts."),
                         ("deviceBye", "The device goes away.")], ""),
     "encore.sync": ("Settings and small lists kept the same on all your devices: newest change wins, sets merge.",
                     [("syncGet", "What's stored, with when each part changed."), ("syncSet", "Store a part.")], ""),

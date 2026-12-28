@@ -75,7 +75,7 @@ pub async fn device_hello(c: &Ctx) -> Result<Reply, ApiError> {
             state: Map::new(),
             seen_ms: 0,
             cmds: vec![],
-            seq: 0,
+            seq: live::first_seq(),
             given: (0, 0),
         });
         d.name = Some(clean(c.p.get("name"), 60)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Encore".into());
@@ -703,6 +703,7 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
             token: token.clone(),
             owner_id: c.user.id.clone(),
             host_name: host.clone(),
+            seq: live::first_seq(),
             ..Default::default()
         });
         j.seen_ms = now_ms();

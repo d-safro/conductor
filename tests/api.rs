@@ -694,6 +694,44 @@ async fn an_app_that_starts_afresh_isnt_given_commands_it_did() {
 }
 
 #[tokio::test]
+async fn an_app_that_stayed_open_gets_commands_after_the_server_restarts() {
+    if !have_ffmpeg() {
+        eprintln!("skipping: ffmpeg not found");
+        return;
+    }
+    let s = Server::start().await;
+    let (a, b) = ("desktop-aaaa1111", "phone-bbbb2222");
+    let poll = async |ack: i64| -> usize {
+        let r = s.ok("devicePoll", &[("id", b), ("ack", &ack.to_string()), ("since", "0"), ("wait", "0")]).await;
+        r["devicePoll"]["commands"].as_array().unwrap().len()
+    };
+    let send = async || s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"next"}"#)]).await["deviceCommand"]["seq"].as_i64().unwrap();
+    s.ok("deviceHello", &[("id", b)]).await;
+    let tok = s.ok("jamStart", &[]).await["jam"]["token"].as_str().unwrap().to_string();
+    let guest_adds = || {
+        let mut g = s.st.live.lock();
+        let j = g.jams.get_mut(&tok).unwrap();
+        j.push(serde_json::json!({"type": "add", "id": "x"}));
+        j.seq
+    };
+    let (mut done, mut jam_done) = (0, 0);
+    for _ in 0..12 {
+        (done, jam_done) = (send().await, guest_adds());
+    }
+    assert_eq!(poll(done).await, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await; // (more than one command a millisecond isn't life)
+    // the server restarts: devices and commands were only in memory, the Jam comes back without its commands
+    *s.st.live.lock() = Default::default();
+    conductor::jam::load(&s.st).await;
+    s.ok("deviceHello", &[("id", b)]).await;
+    send().await;
+    guest_adds();
+    assert_eq!(poll(done).await, 1, "a command after the restart never reached the app that stayed open");
+    let r = s.ok("jamPoll", &[("token", &tok), ("ack", &jam_done.to_string()), ("wait", "0")]).await;
+    assert_eq!(r["jam"]["commands"].as_array().unwrap().len(), 1, "a song a guest added after the restart was lost");
+}
+
+#[tokio::test]
 async fn encore_extensions() {
     if !have_ffmpeg() {
         eprintln!("skipping: ffmpeg not found");
@@ -714,13 +752,13 @@ async fn encore_extensions() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let t0 = std::time::Instant::now();
     let r = s.ok("deviceCommand", &[("id", a), ("target", b), ("command", r#"{"type":"pause"}"#)]).await;
-    assert_eq!(r["deviceCommand"]["seq"], 1);
+    let seq = r["deviceCommand"]["seq"].as_i64().unwrap();
     let got = poll.await.unwrap();
     assert!(t0.elapsed().as_secs() < 3, "the long-poll didn't wake up");
     assert_eq!(got["devicePoll"]["commands"][0]["type"], "pause");
     assert_eq!(got["devicePoll"]["commands"][0]["sender"], a);
     s.ok("deviceState", &[("id", a), ("state", r#"{"playing":true,"songId":"x"}"#)]).await;
-    let r = s.ok("devicePoll", &[("id", b), ("ack", "1"), ("since", "0"), ("wait", "0")]).await;
+    let r = s.ok("devicePoll", &[("id", b), ("ack", &seq.to_string()), ("since", "0"), ("wait", "0")]).await;
     let laptop = r["devicePoll"]["devices"].as_array().unwrap().iter().find(|d| d["id"] == a).unwrap().clone();
     assert_eq!(laptop["state"]["playing"], true);
     assert!(laptop["state"]["at"].as_i64().unwrap() > 0);
@@ -826,6 +864,7 @@ async fn encore_extensions() {
     let r = s.ok("jamPoll", &[("token", &tok), ("ack", "0"), ("wait", "1")]).await;
     assert_eq!(r["jam"]["commands"][0]["type"], "add");
     assert_eq!(r["jam"]["commands"][0]["by"], "Bob");
+    let done = r["jam"]["commands"][0]["seq"].to_string();
     assert_eq!(r["jam"]["guests"], 1);
     // a cover in the queue the app sent may be loaded by guests; others may not
     let alpha_album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].as_str().unwrap().to_string();
@@ -876,12 +915,12 @@ async fn encore_extensions() {
     assert_eq!(st["people"][0]["name"], "Bob");
     assert_eq!(st["people"][0]["state"], "here");
     assert_eq!(st["people"][0]["me"], true);
-    let before = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "0")]).await["jam"]["peopleRev"].as_i64().unwrap();
+    let before = s.ok("jamPoll", &[("token", &tok), ("ack", &done), ("wait", "0")]).await["jam"]["peopleRev"].as_i64().unwrap();
     let said = serde_json::json!({"g": "guest1", "n": "Bob", "id": two, "positionMs": 1700, "at": conductor::db::now_ms(),
                                   "state": "playing", "diffMs": -35});
     assert_eq!(s.http.post(format!("{jbase}/jam/{tok}/here")).json(&said).send().await.unwrap().status(), 200);
     // (the host's wait ends for it: nothing new to do, but someone to show)
-    let r = s.ok("jamPoll", &[("token", &tok), ("ack", "99"), ("wait", "5"), ("people", &before.to_string())]).await;
+    let r = s.ok("jamPoll", &[("token", &tok), ("ack", &done), ("wait", "5"), ("people", &before.to_string())]).await;
     assert!(r["jam"]["peopleRev"].as_i64().unwrap() > before);
     assert_eq!(r["jam"]["listen"], true);
     let bob = &r["jam"]["people"][0];
@@ -6017,6 +6056,7 @@ async fn limits_on_what_apps_send() {
     assert!(!ids.contains(&"device-0000") && ids.contains(&"device-0024"), "{ids:?}");
     // and the commands waiting for one device are kept to 512 KB, newest kept
     let big = format!(r#"{{"type":"queue","pad":"{}"}}"#, "y".repeat(60_000));
+    let mut last = Value::Null;
     for _ in 0..12 {
         let r: Value = s
             .http
@@ -6029,12 +6069,13 @@ async fn limits_on_what_apps_send() {
             .await
             .unwrap();
         assert_eq!(r["subsonic-response"]["status"], "ok", "{r}");
+        last = r["subsonic-response"]["deviceCommand"]["seq"].clone();
     }
     let r = s.ok("devicePoll", &[("id", "device-0024"), ("ack", "0"), ("since", "0"), ("wait", "0")]).await;
     let cmds = r["devicePoll"]["commands"].as_array().unwrap();
     let bytes: usize = cmds.iter().map(|c| c.to_string().len()).sum();
     assert!(bytes <= 512 * 1024 && cmds.len() < 12, "{} commands, {bytes} bytes", cmds.len());
-    assert_eq!(cmds.last().unwrap()["seq"], 12);
+    assert_eq!(cmds.last().unwrap()["seq"], last);
 
     // sign-in codes: 10 wrong ones an account, then even the right one waits
     let start: Value =

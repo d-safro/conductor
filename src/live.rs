@@ -49,6 +49,12 @@ fn done_with(cmds: &mut Vec<Value>, ack: i64) {
     cmds.retain(|x| x["seq"].as_i64().unwrap_or(0) > ack);
 }
 
+/// Where a device's or a Jam's command numbers start: at the time (ms), so they never start over below the ones an
+/// app that stayed open has already done (they're only in memory: a restart, or a day away, forgets them).
+pub fn first_seq() -> i64 {
+    now_ms()
+}
+
 pub struct Device {
     pub name: String,
     pub kind: String,
@@ -56,6 +62,7 @@ pub struct Device {
     pub state: Map<String, Value>,
     pub seen_ms: i64,
     pub cmds: Vec<Value>,
+    /// the last command's number (starts at `first_seq`)
     pub seq: i64,
     /// the newest command given to the app, and when (ms)
     pub given: (i64, i64),

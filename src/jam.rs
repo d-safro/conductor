@@ -76,7 +76,7 @@ pub async fn load(st: &AppState) {
     let mut g = st.live.lock();
     for (token, owner_id, host_name, seen) in rows {
         if now_ms() - seen < LIFETIME_MS {
-            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, ..Default::default() });
+            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, seq: live::first_seq(), ..Default::default() });
         }
     }
 }

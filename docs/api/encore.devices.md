@@ -62,7 +62,7 @@ Parameters: `target`, `id`, `command`.
 
 ## `devicePoll`
 
-Wait for commands for this device (answers at once when one comes).
+Wait for commands for this device (answers at once when one comes). `ack`: the `seq` of the last one done; those up to it are dropped, so ask again with it soon after. Numbers only go up (they start from the clock), also when the server restarts.
 
 Parameters: `id`, `ack`, `since`, `wait`.
 
