@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{Album, Parsed, Play, Playlist, Podcast, Song, parse_time};
 use crate::{
     api::AppState,
-    catalog::text::{norm, same_artist, tk},
+    catalog::text::{norm, same_artist},
 };
 
 fn http() -> reqwest::Client {
@@ -58,10 +58,8 @@ pub async fn deezer_key(st: &AppState, s: &Song) -> Option<String> {
         return None;
     }
     let q = format!(r#"artist:"{}" track:"{}""#, s.artist.replace('"', ""), crate::catalog::text::clean_title(&s.title).replace('"', ""));
-    let hits = st.catalog.dz.list("search/track", &[("q", &q), ("limit", "5")]).await;
-    hits.into_iter()
-        .find(|t| same_artist(&s.artist, t["artist"]["name"].as_str().unwrap_or("")) && tk(t["title"].as_str().unwrap_or("")) == tk(&s.title))
-        .map(|t| format!("dz-t-{}", t["id"]))
+    let hits = st.catalog.dz.list("search/track", &[("q", &q), ("limit", "25")]).await;
+    crate::catalog::same_song(&hits, &s.title, &s.artist, &s.album, s.duration_ms / 1000).map(|t| format!("dz-t-{}", t["id"]))
 }
 
 /// ISRCs of Spotify songs, from Spotify (when Spotify sync is signed in): Song::key → ISRC.

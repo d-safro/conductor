@@ -286,8 +286,9 @@ The detailed list. The [README](../README.md) has the short version.
   Spotify (account data, extended streaming history, Exportify CSVs, or the signed-in account), Apple Music / iTunes
   (Library.xml, Apple's privacy export), YouTube Music (Google Takeout; history as JSON), Last.fm (by user name;
   `lastfm_api_key`), ListenBrainz's export, Deezer (a public profile), and M3U / CSV playlists. The format is told
-  from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name; you see what
-  was found, the match rate and what would change before anything does; plays already there aren't added twice;
+  from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name (a live, acoustic
+  or remixed version only by the same version, else it's a song you don't have); you see what was found, the match
+  rate and what would change before anything does; plays already there aren't added twice;
   each import can be undone; songs you don't have can be asked for (off unless you give a number). Only music data is
   read: IP addresses, countries, devices and searches in the exports are never stored, and an upload is deleted
   once imported. `--to URL --as USER` sends an import to any Subsonic server instead (stars, playlists, past plays
