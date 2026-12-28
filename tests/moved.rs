@@ -68,7 +68,7 @@ impl Home {
         .unwrap();
         let root = self.dir.path().to_string_lossy().to_string();
         let mut out: Vec<(String, String)> =
-            rows.into_iter().map(|(id, lib, rel)| (id, format!("{}/{rel}", lib[root.len()..].trim_matches('/')))).collect();
+            rows.into_iter().map(|(id, lib, rel)| (id, format!("{}/{rel}", lib[root.len()..].trim_matches(['/', '\\'])).replace('\\', "/"))).collect();
         out.sort_by(|a, b| a.1.cmp(&b.1));
         out
     }
