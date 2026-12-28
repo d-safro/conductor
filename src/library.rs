@@ -104,7 +104,8 @@ fn same_root(a: &str, b: &str) -> bool {
 ///   that library;
 /// - else a known library of the same name whose folder is gone (the drive got another letter, the music was
 ///   moved) is pointed at the new folder, so its songs keep their ids and stars, plays and playlists stay. One
-///   whose folder is still there is left alone: then the new folder is another library;
+///   whose folder is still there is left alone: then the new folder is another library (when the old one isn't in
+///   the settings any more, the songs that are in both are followed there by the next scan);
 /// - else it's a new library.
 pub async fn ensure_libraries(db: &Db, libs: &[LibraryConfig]) -> Result<Vec<(i64, LibraryConfig)>> {
     let rows: Vec<(i64, String, String)> =
@@ -579,6 +580,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         let gone = known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
         walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone });
     }
+    let left_out = left_out(db, libs).await?;
 
     // the places songs were followed from
     let mut followed: HashSet<(i64, String)> = HashSet::new();
@@ -599,7 +601,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             .collect();
         rep.unchanged += files.len() - changed.len();
         let metas = tokio::task::spawn_blocking(move || read_all(changed, threads)).await?;
-        let mut moved = find_moved(db, &walked, at, &metas, &followed).await?;
+        let mut moved = find_moved(db, &walked, at, &metas, &followed, &left_out).await?;
 
         let now = db::now();
         let mut tx = db.begin().await?;
@@ -656,8 +658,54 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         sqlx::query("UPDATE library SET last_scan_at = ? WHERE id = ?").bind(now).bind(lib_id).execute(&mut *tx).await?;
         tx.commit().await?;
     }
+    if rep.libraries_offline.is_empty() {
+        let_go(db, &walked, &left_out, &mut rep).await?;
+    }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+/// The libraries that aren't in the settings any more. (None when the settings have no music folder at all.)
+async fn left_out(db: &Db, libs: &[(i64, LibraryConfig)]) -> Result<Vec<i64>> {
+    if libs.is_empty() {
+        return Ok(vec![]);
+    }
+    let all: Vec<i64> = sqlx::query_scalar("SELECT id FROM library").fetch_all(db).await?;
+    Ok(all.into_iter().filter(|id| !libs.iter().any(|l| l.0 == *id)).collect())
+}
+
+/// Songs still listed from a folder that isn't in the settings any more can't be played: they go missing, and are
+/// back when the folder is. What's kept for one (its hearts, plays, playlists) goes to its copy in the folders there
+/// are, when there's exactly one. Only when every folder is connected, so none is let go while its copy may be there.
+async fn let_go(db: &Db, walked: &[Walked<'_>], left_out: &[i64], rep: &mut ScanReport) -> Result<()> {
+    let mut listed = false;
+    for id in left_out {
+        listed |= sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM track WHERE library_id = ? AND missing_since IS NULL)")
+            .bind(id)
+            .fetch_one(db)
+            .await?;
+    }
+    if !listed {
+        return Ok(());
+    }
+    let songs = moved::candidates(db, true).await?;
+    let old: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && left_out.contains(&s.library_id)).collect();
+    let there: Vec<&moved::Song> = songs.iter().filter(|s| !s.gone_before && walked.iter().any(|w| w.lib_id == s.library_id)).collect();
+    let mut tx = db.begin().await?;
+    for (o, n) in moved::pairs(&old, &there, &[moved::By::File, moved::By::Place, moved::By::Copy]) {
+        moved::hand_over(&mut tx, &old[o].id, &there[n].id).await?;
+    }
+    for id in left_out {
+        let gone = sqlx::query("UPDATE track SET missing_since = ? WHERE library_id = ? AND missing_since IS NULL")
+            .bind(db::now())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        rep.missing += gone.rows_affected() as usize;
+    }
+    tx.commit().await?;
+    info!(songs = old.len(), "songs of a folder that isn't in the settings any more aren't listed now");
+    Ok(())
 }
 
 fn offline(rep: &mut ScanReport, lib: &LibraryConfig) {
@@ -666,14 +714,15 @@ fn offline(rep: &mut ScanReport, lib: &LibraryConfig) {
 }
 
 /// The files just read that are new to the library (`walked[at]`) but are songs it had at another place: the new
-/// place → the song. First the songs gone from this folder just now, then from another one, then any that went
-/// missing before. None from a folder that seems half connected: its songs may well be there.
+/// place → the song. First the songs gone from this folder just now, then from another one, then those of folders that
+/// aren't in the settings any more (`left_out`), then any that went missing before. None from a folder that seems half connected: its songs may well be there.
 async fn find_moved(
     db: &Db,
     walked: &[Walked<'_>],
     at: usize,
     metas: &[(FileStat, Meta)],
     followed: &HashSet<(i64, String)>,
+    left_out: &[i64],
 ) -> Result<HashMap<String, moved::Song>> {
     use moved::By::{Copy, Details, File, Place};
     let here = &walked[at];
@@ -684,9 +733,12 @@ async fn find_moved(
         return Ok(out);
     }
     let there: HashSet<(i64, &str)> = walked.iter().flat_map(|w| w.files.iter().map(|f| (w.lib_id, f.rel.as_str()))).collect();
-    let songs = moved::candidates(db, walked.iter().any(|w| !w.gone.is_empty())).await?;
-    let (mut own, mut others, mut before) = (vec![], vec![], vec![]);
+    let songs = moved::candidates(db, !left_out.is_empty() || walked.iter().any(|w| !w.gone.is_empty())).await?;
+    let (mut own, mut others, mut dropped, mut before) = (vec![], vec![], vec![], vec![]);
     for s in &songs {
+        if left_out.contains(&s.library_id) {
+            dropped.push(s);
+        }
         let Some(w) = walked.iter().find(|w| w.lib_id == s.library_id) else { continue };
         if there.contains(&(s.library_id, s.rel_path.as_str())) {
             continue;
@@ -702,8 +754,9 @@ async fn find_moved(
         }
     }
     let mut left: Vec<&moved::Song> = new.iter().collect();
-    let pools: [(Vec<&moved::Song>, &[moved::By]); 3] =
-        [(own, &[File, Copy, Details]), (others, &[File, Place, Copy]), (before, &[File, Place, Copy])];
+    let copies: &[moved::By] = &[File, Place, Copy];
+    let pools: [(Vec<&moved::Song>, &[moved::By]); 4] =
+        [(own, &[File, Copy, Details]), (others, copies), (dropped, copies), (before, copies)];
     for (i, (pool, how)) in pools.into_iter().enumerate() {
         let found = moved::pairs(&pool, &left, how);
         if i == 0 && here.half_there(pool.len() - found.len()) {

@@ -8,7 +8,8 @@ The detailed list. The [README](../README.md) has the short version.
   Latin-1 is read as it was meant), and gives each song, album and artist an
   id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
   kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
-  hearts, plays and playlists stay. One album per album artist + album name. Unchanged files are skipped, so a
+  hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
+  songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album name. Unchanged files are skipped, so a
   rescan takes milliseconds.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once

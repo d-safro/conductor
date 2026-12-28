@@ -177,3 +177,56 @@ pub(super) async fn follow(tx: &mut sqlx::SqliteConnection, ids: &mut Ids, s: &S
     }
     Ok(())
 }
+
+/// What's kept for a song goes to another one: its hearts, plays, playlists and queues. (`from` is a copy in a folder
+/// that isn't a library any more.)
+pub(super) async fn hand_over(tx: &mut sqlx::SqliteConnection, from: &str, to: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO annotation (user_id, item_kind, item_id, play_count, last_played, rating, starred_at)
+         SELECT user_id, item_kind, ?2, play_count, last_played, rating, starred_at FROM annotation WHERE item_kind = 'track' AND item_id = ?1
+         ON CONFLICT(user_id, item_kind, item_id) DO UPDATE SET play_count = play_count + excluded.play_count,
+            last_played = COALESCE(MAX(last_played, excluded.last_played), last_played, excluded.last_played),
+            rating = CASE WHEN rating = 0 THEN excluded.rating ELSE rating END,
+            starred_at = COALESCE(MIN(starred_at, excluded.starred_at), starred_at, excluded.starred_at)",
+    )
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM annotation WHERE item_kind = 'track' AND item_id = ?").bind(from).execute(&mut *tx).await?;
+    for (table, col) in [
+        ("play", "track_id"),
+        ("skip", "track_id"),
+        ("playlist_entry", "track_id"),
+        ("playlist_share_add", "track_id"),
+        ("spotify_map", "track_id"),
+        ("request", "local_id"),
+        ("album_song", "local_id"),
+        // (one a song, or one a song and user: what the other one has of its own stays)
+        ("user_track", "track_id"),
+        ("bookmark", "item_id"),
+        ("tag_edit", "track_id"),
+        ("tag_ignore", "track_id"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE OR IGNORE {table} SET {col} = ?2 WHERE {col} = ?1")))
+            .bind(from)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+    }
+    // lists kept as JSON
+    for (table, col) in [("play_queue", "track_ids"), ("share", "track_ids"), ("playlist_source", "order_json")] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET {col} = replace({col}, ?1, ?2) WHERE instr({col}, ?1) > 0")))
+            .bind(format!("\"{from}\""))
+            .bind(format!("\"{to}\""))
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE play_queue SET current = ?2 WHERE current = ?1").bind(from).bind(to).execute(&mut *tx).await?;
+    // (a fix that isn't in the file is put over its tags when it's next read)
+    sqlx::query("UPDATE track SET mtime = -1 WHERE id = ?1 AND EXISTS (SELECT 1 FROM tag_edit WHERE track_id = ?1 AND in_file = 0)")
+        .bind(to)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}

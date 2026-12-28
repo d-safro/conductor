@@ -282,3 +282,110 @@ async fn a_fix_kept_on_the_server_moves_with_its_song() {
         sqlx::query_as("SELECT t.title, r.rel FROM track t JOIN request r ON r.local_id = t.id").fetch_one(&h.db).await.unwrap();
     assert_eq!((title.as_str(), rel.as_str()), ("Uno", "a/One.flac"));
 }
+
+fn copy_folder(from: &Path, to: &Path) {
+    for e in walkdir::WalkDir::new(from) {
+        let e = e.unwrap();
+        let to = to.join(e.path().strip_prefix(from).unwrap());
+        if e.file_type().is_dir() {
+            std::fs::create_dir_all(to).unwrap();
+        } else {
+            std::fs::copy(e.path(), to).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn music_copied_to_another_folder_is_the_same_music() {
+    let h = Home::new().await;
+    if !song(&h.at("m/A/One.flac"), "One", 20) {
+        return;
+    }
+    song(&h.at("m/A/Two.flac"), "Two", 20);
+    tone(&h.at("m/A/untagged.flac"), 21, &[]);
+    h.scan(M).await;
+    let before = h.songs().await;
+    // copied to a bigger drive (the files have the time of the copy), and the settings pointed there, with the old
+    // folder still in its place
+    copy_folder(&h.at("m"), &h.at("big"));
+    for f in ["One", "Two", "untagged"] {
+        when(&h.at(&format!("big/A/{f}.flac")), 1_700_000_000);
+    }
+    let rep = h.scan(&[("Music", "big")]).await;
+    assert_eq!((rep.moved, rep.added, rep.missing), (3, 0, 0), "{rep:?}");
+    let want: Vec<(String, String)> = before.iter().map(|(id, f)| (id.clone(), f.replacen("m/", "big/", 1))).collect();
+    assert_eq!(h.songs().await, want, "each song once, in the new folder, with its id");
+    // the old folder deleted later: nothing changes
+    std::fs::remove_dir_all(h.at("m")).unwrap();
+    h.scan(&[("Music", "big")]).await;
+    assert_eq!(h.songs().await, want);
+}
+
+#[tokio::test]
+async fn a_folder_taken_out_of_the_settings_takes_its_songs_with_it() {
+    let h = Home::new().await;
+    if !song(&h.at("m/One.flac"), "One", 20) {
+        return;
+    }
+    song(&h.at("n/Two.flac"), "Two", 30);
+    h.scan(&[("Music", "m"), ("More", "n")]).await;
+    let two = h.id("n/Two.flac").await;
+    // (another folder isn't connected: which songs are left can't be told yet)
+    let rep = h.scan(&[("Music", "m"), ("Else", "nowhere")]).await;
+    assert_eq!((rep.missing, h.files().await.len()), (0, 2), "{rep:?}");
+    let rep = h.scan(M).await;
+    assert_eq!((rep.missing, h.files().await), (1, vec!["m/One.flac".to_string()]), "{rep:?}");
+    // no music folders at all (settings that weren't found, say): nothing is decided
+    h.scan(&[]).await;
+    assert_eq!(h.files().await.len(), 1);
+    // back in the settings: its songs are back as they were
+    h.scan(&[("Music", "m"), ("More", "n")]).await;
+    assert_eq!(h.id("n/Two.flac").await, two);
+}
+
+#[tokio::test]
+async fn songs_listed_twice_since_a_move_are_put_right() {
+    let h = Home::new().await;
+    if !song(&h.at("m/One.flac"), "One", 20) {
+        return;
+    }
+    song(&h.at("m/Two.flac"), "Two", 30);
+    song(&h.at("m/Only here.flac"), "Only here", 40);
+    h.scan(M).await;
+    let (one, two) = (h.id("m/One.flac").await, h.id("m/Two.flac").await);
+    // the state an earlier Conductor left: every song there twice, once in the old folder
+    copy_folder(&h.at("m"), &h.at("big"));
+    std::fs::remove_file(h.at("big/Only here.flac")).unwrap();
+    let rep = h.scan(&[("Music", "m"), ("Big", "big")]).await;
+    assert_eq!((rep.moved, rep.added), (0, 2), "while both folders are used they're two songs each: {rep:?}");
+    let (one2, two2) = (h.id("big/One.flac").await, h.id("big/Two.flac").await);
+    let sql = |q: String| {
+        let db = h.db.clone();
+        async move { sqlx::raw_sql(sqlx::AssertSqlSafe(q)).execute(&db).await.unwrap() }
+    };
+    sql(format!(
+        "INSERT INTO user (id, name, password_enc, created_at) VALUES ('u', 'u', '', 1);
+         INSERT INTO annotation (user_id, item_kind, item_id, play_count, last_played, rating, starred_at) VALUES
+            ('u', 'track', '{one}', 5, 100, 4, 50), ('u', 'track', '{one2}', 2, 200, 0, NULL), ('u', 'track', '{two}', 1, 10, 0, 60);
+         INSERT INTO play (user_id, track_id, played_at) VALUES ('u', '{one}', 100), ('u', '{one2}', 200);
+         INSERT INTO playlist (id, owner_id, name, created_at, updated_at) VALUES ('p', 'u', 'P', 1, 1);
+         INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES ('p', 0, '{two}'), ('p', 1, '{one}');
+         INSERT INTO play_queue (user_id, track_ids, current, changed_at) VALUES ('u', '[\"{one}\",\"{two2}\"]', '{one}', 1);"
+    ))
+    .await;
+    let rep = h.scan(&[("Big", "big")]).await;
+    assert_eq!((rep.added, rep.missing), (0, 3), "{rep:?}");
+    assert_eq!(h.songs().await, [(one2.clone(), "big/One.flac".to_string()), (two2.clone(), "big/Two.flac".to_string())]);
+    type Kept = (String, i64, Option<i64>, i64, Option<i64>);
+    let kept: Vec<Kept> = sqlx::query_as("SELECT item_id, play_count, last_played, rating, starred_at FROM annotation ORDER BY play_count DESC")
+        .fetch_all(&h.db)
+        .await
+        .unwrap();
+    assert_eq!(kept, [(one2.clone(), 7, Some(200), 4, Some(50)), (two2.clone(), 1, Some(10), 0, Some(60))]);
+    let plays: Vec<String> = sqlx::query_scalar("SELECT track_id FROM play").fetch_all(&h.db).await.unwrap();
+    assert_eq!(plays, [one2.clone(), one2.clone()]);
+    let list: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry ORDER BY position").fetch_all(&h.db).await.unwrap();
+    assert_eq!(list, [two2.clone(), one2.clone()]);
+    let queue: (String, String) = sqlx::query_as("SELECT track_ids, current FROM play_queue").fetch_one(&h.db).await.unwrap();
+    assert_eq!(queue, (format!("[\"{one2}\",\"{two2}\"]"), one2));
+}
