@@ -299,6 +299,44 @@ async fn radar_song_in_its_second_week(album: &str) {
     assert!(!s.file(rel));
 }
 
+#[tokio::test]
+async fn release_radar_changes_when_there_are_as_many_songs_as_last_week() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let album: Arc<Mutex<&str>> = Arc::new(Mutex::new("Old"));
+    let a = album.clone();
+    let dz = serve(move |path, _| {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        Some(match path {
+            "/search/artist" => json!({ "data": [{ "id": 8, "name": "Alpha" }] }),
+            "/artist/8/albums" => json!({ "data": [{ "id": 77, "title": *a.lock().unwrap(), "release_date": today, "record_type": "album" }] }),
+            _ => json!({ "data": [] }),
+        })
+    })
+    .await;
+    let songs = ["Old A", "Old B", "New A", "New B"].map(|t| song(&format!("Alpha/{t}.flac"), t, "Alpha", &t[..3]));
+    let s = start(&songs, |c| c.deezer_url = dz).await;
+    s.only("radar").await;
+    s.follow(json!([{ "name": "Alpha" }])).await;
+    let sorted = async || {
+        let mut v = s.mix("radar").await;
+        v.sort();
+        v
+    };
+    mixes::tick(&s.st).await;
+    assert_eq!(sorted().await, ["Old A", "Old B"]);
+    *album.lock().unwrap() = "New";
+    s.exec("UPDATE mix_state SET last_at = last_at - 7 * 86400").await;
+    let st = open(&s.cfg).await;
+    mixes::tick(&st).await;
+    assert_eq!(sorted().await, ["New A", "New B"]);
+    // a song you take out of it stays out
+    s.exec("DELETE FROM playlist_entry WHERE position = 0").await;
+    mixes::tick(&st).await;
+    assert_eq!(s.mix("radar").await.len(), 1);
+}
+
 // ── Daily Mixes, Daylist ──
 
 /// 6 artists with 6 songs each; the first three are played.

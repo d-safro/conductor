@@ -368,12 +368,13 @@ async fn set_playlist(st: &AppState, uid: &str, slot: &str, name: &str, ids: &[S
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("INSERT OR REPLACE INTO mix_playlist (user_id, slot, playlist_id, song_count, made_at) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT OR REPLACE INTO mix_playlist (user_id, slot, playlist_id, song_count, made_at, songs_json) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(uid)
         .bind(slot)
         .bind(&pid)
         .bind(ids.len() as i64)
         .bind(now())
+        .bind(json!(ids).to_string())
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -459,8 +460,9 @@ async fn fill_fetched(st: &AppState, uid: &str, kind: &str) {
             ids.push(id);
         }
     }
-    let had: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT m.song_count, (SELECT COUNT(*) FROM playlist p WHERE p.id = m.playlist_id) FROM mix_playlist m
+    // written when the songs aren't the ones it was last filled with (so a song taken out of it by hand stays out)
+    let had: Option<(Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT m.songs_json, m.song_count, (SELECT COUNT(*) FROM playlist p WHERE p.id = m.playlist_id) FROM mix_playlist m
          WHERE m.user_id = ? AND m.slot = ?",
     )
     .bind(uid)
@@ -469,7 +471,9 @@ async fn fill_fetched(st: &AppState, uid: &str, kind: &str) {
     .await
     .ok()
     .flatten();
-    if !ids.is_empty() && had.is_none_or(|(n, exists)| n != ids.len() as i64 || exists == 0) {
+    let songs = json!(ids).to_string();
+    let same = |had: Option<String>, n: i64| had.map_or(n == ids.len() as i64, |s| s == songs);
+    if !ids.is_empty() && had.is_none_or(|(had, n, exists)| !same(had, n) || exists == 0) {
         let note = if kind == "discover" { DISCOVER_NOTE } else { RADAR_NOTE };
         let _ = set_playlist(st, uid, kind, label(kind), &ids, note).await;
     }
