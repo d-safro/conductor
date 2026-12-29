@@ -4,7 +4,7 @@
 //! rename it "<Artist> - <Album>" in the downloads folder and ask Lidarr to import it (DownloadedAlbumsScan). Lidarr
 //! files it into its own music folder; Conductor's scan picks it up. A user whose copy fails isn't tried again.
 
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -35,12 +35,29 @@ impl Lidarr {
             r = r.json(&b);
         }
         let resp = r.send().await?;
-        if !resp.status().is_success() {
-            bail!("Lidarr {path}: {}", resp.status());
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        if status == reqwest::StatusCode::NOT_FOUND && v["message"].is_string() {
+            return Err(Gone.into()); // (said by Lidarr itself, not by a proxy in front of it while Lidarr is down)
         }
-        Ok(resp.json().await.unwrap_or(Value::Null))
+        if !status.is_success() {
+            bail!("Lidarr {path}: {status}");
+        }
+        Ok(v)
     }
 }
+
+/// Lidarr's answer that it doesn't have this album or command (any more).
+#[derive(Debug)]
+struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Lidarr doesn't have it any more")
+    }
+}
+
+impl std::error::Error for Gone {}
 
 #[derive(sqlx::FromRow, Debug)]
 struct Grab {
@@ -164,7 +181,10 @@ fn retry_wait(g: &Grab) -> i64 {
 }
 
 async fn look_for(st: &AppState, sl: &Slskd, lid: &Lidarr, g: &Grab) -> Result<()> {
-    let tracks = lid.call(reqwest::Method::GET, &format!("/track?albumId={}", g.album_id), None).await?;
+    let tracks = match lid.call(reqwest::Method::GET, &format!("/track?albumId={}", g.album_id), None).await {
+        Err(e) if e.is::<Gone>() => return forget(st, g).await,
+        other => other?,
+    };
     let titles: Vec<String> =
         tracks.as_array().into_iter().flatten().filter_map(|t| t["title"].as_str().map(String::from)).collect();
     sqlx::query("UPDATE lidarr_grab SET searches = searches + 1, last_search = ? WHERE album_id = ?")
@@ -218,6 +238,14 @@ async fn fail(st: &AppState, g: &Grab, why: &str) -> Result<()> {
     Ok(())
 }
 
+/// Lidarr doesn't have the album any more: it isn't got for it (and would be again, should Lidarr come to want it).
+async fn forget(st: &AppState, g: &Grab) -> Result<()> {
+    sqlx::query("DELETE FROM lidarr_grab WHERE album_id = ?").bind(g.album_id).execute(&st.db).await?;
+    warn!(album = %format!("{} - {}", g.artist, g.title), folder = g.local_dir.as_deref().unwrap_or(""),
+        "Lidarr album: it's gone from Lidarr, so it isn't fetched any more (what was downloaded of it stays)");
+    Ok(())
+}
+
 /// Downloads that finished → one folder, handed to Lidarr; imports that finished → done (or try someone else).
 async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
     let Some(downloads) = st.cfg.slskd_downloads.clone() else { return Ok(()) };
@@ -237,86 +265,106 @@ async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
     let grabs: Vec<Grab> =
         sqlx::query_as("SELECT * FROM lidarr_grab WHERE status IN ('downloading', 'importing')").fetch_all(&st.db).await?;
     for g in grabs {
-        let user = g.slsk_user.clone().unwrap_or_default();
-        if g.status == "downloading" {
-            let files = g.files();
-            let states: Vec<Option<&(String, String)>> = files.iter().map(|f| state.get(&(user.clone(), f.clone()))).collect();
-            let bad = |s: &str| ["Errored", "Rejected", "TimedOut", "Cancelled", "Aborted"].iter().any(|x| s.contains(x));
-            if states.iter().any(|s| s.is_some_and(|(st, _)| bad(st)))
-                || (now() - g.since > 6 * 3600)
-                || (now() - g.since > 600 && states.iter().all(|s| s.is_none()))
-            {
-                for (_, id) in states.iter().flatten() {
-                    let _ = sl
-                        .call(
-                            reqwest::Method::DELETE,
-                            &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(id)),
-                            None,
-                        )
-                        .await;
-                }
-                fail(st, &g, "the download didn't finish").await?;
-                continue;
-            }
-            if !states.iter().all(|s| s.is_some_and(|(st, _)| st.contains("Succeeded"))) {
-                continue;
-            }
-            // all here: one folder named "<Artist> - <Album>"
-            let dir_name = safe(&format!("{} - {}", g.artist, g.title));
-            let dst = downloads.join(&dir_name);
-            tokio::fs::create_dir_all(&dst).await?;
-            for f in &files {
-                if let Some(src) = locate(&downloads, f, 0).filter(|p| !p.starts_with(&dst)) {
-                    let name = src.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-                    if tokio::fs::rename(&src, dst.join(&name)).await.is_err() {
-                        tokio::fs::copy(&src, dst.join(&name)).await?;
-                        let _ = tokio::fs::remove_file(&src).await;
-                    }
-                }
-            }
-            for s in states.iter().flatten() {
+        // one album's trouble (Lidarr, a full disk) holds up only that album
+        if let Err(e) = follow_one(st, sl, lid, &downloads, &state, &g).await {
+            warn!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+async fn follow_one(
+    st: &AppState,
+    sl: &Slskd,
+    lid: &Lidarr,
+    downloads: &Path,
+    state: &HashMap<(String, String), (String, String)>,
+    g: &Grab,
+) -> Result<()> {
+    let user = g.slsk_user.clone().unwrap_or_default();
+    if g.status == "downloading" {
+        let files = g.files();
+        let states: Vec<Option<&(String, String)>> = files.iter().map(|f| state.get(&(user.clone(), f.clone()))).collect();
+        let bad = |s: &str| ["Errored", "Rejected", "TimedOut", "Cancelled", "Aborted"].iter().any(|x| s.contains(x));
+        if states.iter().any(|s| s.is_some_and(|(st, _)| bad(st)))
+            || (now() - g.since > 6 * 3600)
+            || (now() - g.since > 600 && states.iter().all(|s| s.is_none()))
+        {
+            for (_, id) in states.iter().flatten() {
                 let _ = sl
                     .call(
                         reqwest::Method::DELETE,
-                        &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(&s.1)),
+                        &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(id)),
                         None,
                     )
                     .await;
             }
-            let lidarr_dir = match &st.cfg.lidarr_downloads {
-                Some(base) => format!("{}/{dir_name}", base.trim_end_matches(['/', '\\'])),
-                None => dst.to_string_lossy().to_string(),
-            };
-            let cmd = lid
-                .call(reqwest::Method::POST, "/command", Some(json!({ "name": "DownloadedAlbumsScan", "path": lidarr_dir })))
-                .await?;
-            sqlx::query("UPDATE lidarr_grab SET status = 'importing', local_dir = ?, command_id = ? WHERE album_id = ?")
-                .bind(&dir_name)
-                .bind(cmd["id"].as_i64())
+            fail(st, g, "the download didn't finish").await?;
+            return Ok(());
+        }
+        if !states.iter().all(|s| s.is_some_and(|(st, _)| st.contains("Succeeded"))) {
+            return Ok(());
+        }
+        // all here: one folder named "<Artist> - <Album>"
+        let dir_name = safe(&format!("{} - {}", g.artist, g.title));
+        let dst = downloads.join(&dir_name);
+        tokio::fs::create_dir_all(&dst).await?;
+        for f in &files {
+            if let Some(src) = locate(downloads, f, 0).filter(|p| !p.starts_with(&dst)) {
+                let name = src.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+                if tokio::fs::rename(&src, dst.join(&name)).await.is_err() {
+                    tokio::fs::copy(&src, dst.join(&name)).await?;
+                    let _ = tokio::fs::remove_file(&src).await;
+                }
+            }
+        }
+        let lidarr_dir = match &st.cfg.lidarr_downloads {
+            Some(base) => format!("{}/{dir_name}", base.trim_end_matches(['/', '\\'])),
+            None => dst.to_string_lossy().to_string(),
+        };
+        let cmd = lid
+            .call(reqwest::Method::POST, "/command", Some(json!({ "name": "DownloadedAlbumsScan", "path": lidarr_dir })))
+            .await?;
+        sqlx::query("UPDATE lidarr_grab SET status = 'importing', local_dir = ?, command_id = ? WHERE album_id = ?")
+            .bind(&dir_name)
+            .bind(cmd["id"].as_i64())
+            .bind(g.album_id)
+            .execute(&st.db)
+            .await?;
+        // (only now: had Lidarr not taken it, they'd say next time that it's whole)
+        for s in states.iter().flatten() {
+            let _ = sl
+                .call(
+                    reqwest::Method::DELETE,
+                    &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(&s.1)),
+                    None,
+                )
+                .await;
+        }
+        info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: downloaded, Lidarr is importing it");
+    } else {
+        if let Some(cid) = g.command_id {
+            match lid.call(reqwest::Method::GET, &format!("/command/{cid}"), None).await {
+                Ok(c) if !matches!(c["status"].as_str(), Some("completed" | "failed" | "aborted")) => return Ok(()), // still importing
+                Err(e) if !e.is::<Gone>() => return Err(e),
+                _ => {} // over (Lidarr forgets its commands a day after they ended)
+            }
+        }
+        let album = match lid.call(reqwest::Method::GET, &format!("/album/{}", g.album_id), None).await {
+            Err(e) if e.is::<Gone>() => return forget(st, g).await,
+            other => other?,
+        };
+        if album["statistics"]["trackFileCount"].as_i64().unwrap_or(0) > 0 {
+            sqlx::query("UPDATE lidarr_grab SET status = 'done', error = '' WHERE album_id = ?")
                 .bind(g.album_id)
                 .execute(&st.db)
                 .await?;
-            info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: downloaded, Lidarr is importing it");
+            info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: imported");
+            if let Some(d) = &g.local_dir {
+                let _ = tokio::fs::remove_dir(downloads.join(d)).await; // only if Lidarr moved everything out
+            }
         } else {
-            if let Some(cid) = g.command_id {
-                let c = lid.call(reqwest::Method::GET, &format!("/command/{cid}"), None).await?;
-                if !matches!(c["status"].as_str(), Some("completed" | "failed" | "aborted")) {
-                    continue; // still importing
-                }
-            }
-            let album = lid.call(reqwest::Method::GET, &format!("/album/{}", g.album_id), None).await?;
-            if album["statistics"]["trackFileCount"].as_i64().unwrap_or(0) > 0 {
-                sqlx::query("UPDATE lidarr_grab SET status = 'done', error = '' WHERE album_id = ?")
-                    .bind(g.album_id)
-                    .execute(&st.db)
-                    .await?;
-                info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: imported");
-                if let Some(d) = &g.local_dir {
-                    let _ = tokio::fs::remove_dir(downloads.join(d)).await; // only if Lidarr moved everything out
-                }
-            } else {
-                fail(st, &g, "Lidarr didn't import it").await?;
-            }
+            fail(st, g, "Lidarr didn't import it").await?;
         }
     }
     Ok(())

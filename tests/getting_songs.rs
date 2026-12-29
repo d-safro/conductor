@@ -281,3 +281,47 @@ async fn songs_that_wait_for_another_try_dont_hold_up_the_rest() {
     until("the 51st is looked for", async || sl.lock().unwrap().searches.iter().any(|q| q.contains("Song51"))).await;
     assert!(sl.lock().unwrap().searches.iter().all(|q| q.contains("Song51")), "the others wait their time");
 }
+
+// ───────────── Lidarr's albums ─────────────
+
+/// Lidarr, that wants album 42 and knows no other album or command.
+async fn fake_lidarr() -> String {
+    serve(|_, p, _| match p {
+        "/api/v1/wanted/missing" => (200, json!({ "records": [{ "id": 42, "title": "Wanted", "artist": { "artistName": "Gamma" } }] })),
+        "/api/v1/track" => (200, json!([{ "title": "A Song" }])),
+        "/api/v1/command" => (500, json!({ "message": "it's busy" })),
+        _ => (404, json!({ "message": "NotFound" })),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn one_album_gone_from_lidarr_doesnt_stop_the_others() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let lid = fake_lidarr().await;
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let s = Server::with_slskd(&sl, |c, _| {
+        c.lidarr_url = Some(lid);
+        c.lidarr_api_key = Some("k".into());
+    })
+    .await;
+    // album 1 was deleted in Lidarr while it was being imported (and Lidarr has cleared its old commands)
+    s.run("INSERT INTO lidarr_grab (album_id, title, artist, status, local_dir, command_id) VALUES (1, 'Gone', 'Gamma', 'importing', 'Gamma - Gone', 5)").await;
+    // album 2 is whole, but Lidarr won't take it now
+    s.run(&format!(
+        r#"INSERT INTO lidarr_grab (album_id, title, artist, status, slsk_user, files_json, since) VALUES (2, 'Busy', 'Gamma', 'downloading', 'peer', '["M\\Busy\\01 Aaa.flac"]', {})"#,
+        db::now()
+    ))
+    .await;
+    sl.lock().unwrap().transfers = json!([{ "id": "a", "filename": r"M\Busy\01 Aaa.flac", "state": "Completed, Succeeded", "size": 5 }]);
+    let done = s.dir.path().join("complete/Busy/01 Aaa.flac");
+    std::fs::create_dir_all(done.parent().unwrap()).unwrap();
+    std::fs::write(&done, "whole").unwrap();
+    s.work();
+    until("album 42, which Lidarr wants, is looked for", async || s.db("SELECT searches FROM lidarr_grab WHERE album_id = 42").await == "1").await;
+    assert_eq!(s.db("SELECT COUNT(*) FROM lidarr_grab WHERE album_id = 1").await, "0", "nobody wants it any more");
+    assert_eq!(s.db("SELECT status FROM lidarr_grab WHERE album_id = 2").await, "downloading", "handed over once Lidarr takes it");
+    assert_eq!(sl.lock().unwrap().removed, Vec::<String>::new(), "until then slskd still says it's whole");
+}
