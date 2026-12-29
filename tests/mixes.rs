@@ -544,6 +544,23 @@ async fn a_listenbrainz_list_gets_the_songs_deezer_couldnt_say_at_first() {
     assert_eq!(s.text("SELECT DISTINCT folder FROM request").await, "Discovery");
 }
 
+#[tokio::test]
+async fn a_listenbrainz_list_isnt_asked_about_song_by_song_while_deezer_is_away() {
+    let list: Vec<(String, &str)> = (1..=20).map(|i| (format!("New {i}"), "Zed")).collect();
+    let (lb, asked) = (exploration(1, &list), Arc::new(AtomicUsize::new(0)));
+    let n = asked.clone();
+    let base = serve(move |path, _| if path.starts_with("/1/") { lb(path) } else { n.fetch_add(1, SeqCst); None }).await;
+    let s = start(&[], |c| (c.listenbrainz_url, c.listenbrainz_user, c.deezer_url) = (base.clone(), Some("lb".into()), base)).await;
+    for _ in 0..2 {
+        asked.store(0, SeqCst);
+        let st = open(&s.cfg).await;
+        listenbrainz::refresh(&st, "weekly-exploration").await.unwrap();
+        // three songs, looked for in two ways, each tried three times
+        assert_eq!(asked.load(SeqCst), 18);
+        assert_eq!(s.number("SELECT json_array_length(missed_json) FROM discovery").await, 20, "all of them later");
+    }
+}
+
 // ── The play of a song that's on its way ──
 
 #[tokio::test]
@@ -639,6 +656,12 @@ async fn concerts_that_couldnt_be_looked_up_stay_and_are_looked_up_again_soon() 
     shows().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(looks.load(SeqCst), before, "not again each time the app opens");
+    // nobody answers: not all of the artists are asked about, hour after hour
+    let many: Vec<Value> = (0..40).map(|i| json!({ "name": format!("Artist {i}") })).collect();
+    s.exec("DELETE FROM sync_kv WHERE key = 'followedArtists'").await;
+    s.follow(json!(many)).await;
+    look().await;
+    assert_eq!((looks.load(SeqCst) - before, next().await.round()), (10, 1.0));
     // another town: the old one's aren't kept
     town("paris").await;
     look().await;

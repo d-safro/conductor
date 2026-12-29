@@ -134,10 +134,21 @@ enum LookedUp {
     NoAnswer,
 }
 
-async fn look_up(st: &AppState, (title, artist, album, secs): &Listed) -> LookedUp {
+/// `silent`: how many songs in a row Deezer hasn't answered about (after a few it isn't asked about the rest).
+async fn look_up(st: &AppState, song: &Listed, silent: &mut u32) -> LookedUp {
+    let (title, artist, album, secs) = song;
     if let Some(mine) = catalog::find(st, title, artist, album, Some(*secs).filter(|s| *s > 0)).await {
         return LookedUp::Mine(mine.id);
     }
+    if *silent >= 3 {
+        return LookedUp::NoAnswer;
+    }
+    let found = on_deezer(st, title, artist).await;
+    *silent = if matches!(found, LookedUp::NoAnswer) { *silent + 1 } else { 0 };
+    found
+}
+
+async fn on_deezer(st: &AppState, title: &str, artist: &str) -> LookedUp {
     let mut answered = true;
     for (path, q) in [("search/track", format!(r#"artist:"{artist}" track:"{title}""#)), ("search", format!("{artist} {title}"))] {
         let Some(hits) = st.catalog.dz.try_list(path, &[("q", &q), ("limit", "1")]).await else {
@@ -168,9 +179,9 @@ async fn ask_missed(st: &AppState, kind: &str, pid: &str, owner: &str) -> Result
     if missed.is_empty() {
         return Ok(());
     }
-    let mut still = vec![];
+    let (mut still, mut silent) = (vec![], 0);
     for t in &missed {
-        match look_up(st, t).await {
+        match look_up(st, t, &mut silent).await {
             LookedUp::Mine(id) => {
                 sqlx::query(
                     "INSERT INTO playlist_entry (playlist_id, position, track_id)
@@ -208,10 +219,10 @@ pub async fn refresh(st: &AppState, kind: &str) -> Result<()> {
     }
     let mut have = vec![];
     let mut wanted = vec![];
-    let mut missed = vec![];
+    let (mut missed, mut silent) = (vec![], 0);
     sqlx::query("DELETE FROM request_want WHERE playlist_id = ?").bind(&pid).execute(&st.db).await?;
     for t in &tracks {
-        match look_up(st, t).await {
+        match look_up(st, t, &mut silent).await {
             LookedUp::Mine(id) => have.push(id),
             LookedUp::Deezer(key) => wanted.push((key, t)),
             LookedUp::Unknown => {}

@@ -227,7 +227,7 @@ pub async fn run(st: Arc<AppState>, uid: String) {
     let (city, key) = prefs(&st, &uid).await;
     let today = Local::now().format("%Y-%m-%d").to_string();
     let http = reqwest::Client::builder().user_agent(UA).timeout(Duration::from_secs(20)).build().expect("http client");
-    let (mut found, mut errors, mut failed) = (vec![], 0, HashSet::new());
+    let (mut found, mut errors, mut in_a_row, mut failed) = (vec![], 0, 0, HashSet::new());
     let mut left = artists(&st, &uid).await.into_iter();
     let mut answered = false;
     while let Some(a) = left.next() {
@@ -235,17 +235,17 @@ pub async fn run(st: Arc<AppState>, uid: String) {
             if key.is_empty() { mb_shows(&st, &http, &a, &today).await } else { tm_shows(&st, &http, &key, &a, &today).await };
         match shows {
             Ok(v) => {
-                answered = true;
+                (answered, in_a_row) = (true, 0);
                 found.extend(v.into_iter().filter(|s| near(s, &city)));
             }
             Err(e) => {
-                errors += 1;
+                (errors, in_a_row) = (errors + 1, in_a_row + 1);
                 if errors == 1 || errors == 10 {
                     tracing::warn!(artist = %a, "concerts: {e}");
                 }
                 failed.insert(a);
-                if !key.is_empty() && e.contains("401") {
-                    failed.extend(left); // a wrong key: stop asking
+                if (!key.is_empty() && e.contains("401")) || in_a_row >= 10 {
+                    failed.extend(left); // a wrong key, or it's away (or has had enough of us): stop asking
                     break;
                 }
             }
