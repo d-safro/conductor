@@ -1197,14 +1197,16 @@ mod docs_tests {
     #[test]
     fn the_reference_has_the_real_defaults() {
         use super::Config;
-        let real = format!("{:?}", Config::default());
+        // (not the data folder: it comes from the environment, which another test changes meanwhile)
+        let shown = |c: &Config| format!("{:?}", Config { data_dir: "data".into(), ..c.clone() });
+        let real = shown(&Config::default());
         let mut wrong = vec![];
         for row in include_str!("../docs/CONFIG.md").lines().filter_map(|l| l.strip_prefix("| `")) {
             let cells: Vec<&str> = row.splitn(3, " | ").collect();
             // ("(not set)" and "see below" aren't values)
             let Some(Ok(t)) = cells.get(1).map(|d| toml::from_str::<toml::Table>(&format!("{} = {d}", cells[0].trim_end_matches('`')))) else { continue };
             match toml::Value::Table(t).try_into::<Config>() {
-                Ok(c) if format!("{c:?}") == real => {}
+                Ok(c) if shown(&c) == real => {}
                 _ => wrong.push(cells[..2].join(" = ")),
             }
         }
