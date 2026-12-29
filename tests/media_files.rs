@@ -280,3 +280,45 @@ async fn a_cover_file_that_isnt_a_picture_doesnt_hide_the_songs_own() {
     let (song, _) = s.song("none").await;
     assert_eq!(colour(&s.get("getCoverArt", &[("id", &song), ("size", "200")], &[]).await), "other");
 }
+
+/// Half a song downloaded, the song's file changed, and the download goes on: the old file's start was joined to the new
+/// one's end.
+#[tokio::test]
+async fn a_download_that_goes_on_after_its_file_changed_starts_again() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|m| noise(&m.join("Song.flac"), 2, &[]), |_| {}).await;
+    let (id, _) = s.song("Song").await;
+    let file = s.music.join("Song.flac");
+    let aged = |days: u64| {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+        std::fs::File::options().append(true).open(&file).unwrap().set_modified(t).unwrap();
+    };
+    aged(2);
+    let ask = [("id", id.as_str())];
+    let first = s.get("download", &ask, &[]).await;
+    let had = first.header("last-modified").to_string();
+    let rest = [("range", "bytes=1000-"), ("if-range", had.as_str())];
+    let more = s.get("download", &ask, &rest).await;
+    assert_eq!(more.status, 206);
+    assert!(more.body.unwrap() == first.body.unwrap()[1000..]);
+    noise(&file, 3, &[]);
+    aged(1);
+    let again = s.get("download", &ask, &rest).await;
+    assert_eq!(again.status, 200);
+    assert!(again.body.unwrap() == std::fs::read(&file).unwrap());
+    // just a part (seeking) is still just a part
+    assert_eq!(s.get("download", &ask, &[("range", "bytes=0-99")]).await.body.unwrap().len(), 100);
+
+    // a converted copy: the same version however often it's sent, another one at another quality
+    let at = |kbps: &'static str| [("id", id.as_str()), ("format", "mp3"), ("maxBitRate", kbps)];
+    s.get("stream", &at("96"), &[]).await;
+    let kept = s.get("stream", &at("96"), &[]).await;
+    let tag = kept.header("etag").to_string();
+    assert!(tag.len() > 2 && kept.header("last-modified").is_empty(), "{:?}", kept.headers);
+    let rest = [("range", "bytes=1000-"), ("if-range", tag.as_str())];
+    assert_eq!(s.get("stream", &at("96"), &rest).await.status, 206);
+    s.get("stream", &at("128"), &[]).await;
+    assert_eq!(s.get("stream", &at("128"), &rest).await.status, 200);
+}

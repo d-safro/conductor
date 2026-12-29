@@ -13,7 +13,6 @@ use std::{collections::HashMap, net::SocketAddr, sync::LazyLock, sync::Mutex};
 
 use axum::{
     Json, Router,
-    body::Body,
     extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -21,8 +20,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 
 use super::{ApiError, Ctx, Reply, Shared, empty, items, media, ok};
 use crate::db::{self, now};
@@ -329,17 +326,7 @@ async fn stream(
     let Some(path) = crate::library::track_path(&st.libs, lib, &rel).filter(|p| p.is_file()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut fwd = axum::http::Request::builder().uri("/");
-    for k in [header::RANGE, header::IF_RANGE] {
-        if let Some(v) = req.headers().get(&k) {
-            fwd = fwd.header(&k, v);
-        }
-    }
-    let Ok(fwd) = fwd.body(Body::empty()) else { return StatusCode::BAD_REQUEST.into_response() };
-    let resp = match ServeFile::new(path).oneshot(fwd).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
+    let resp = super::media::send_file(&path, req.headers(), &[], None).await;
     let (mut parts, body) = resp.into_parts();
     if parts.status.is_success()
         && let Ok(v) = content_type.parse()
@@ -347,7 +334,7 @@ async fn stream(
         parts.headers.insert(header::CONTENT_TYPE, v);
     }
     parts.headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store"));
-    Response::from_parts(parts, Body::new(body))
+    Response::from_parts(parts, body)
 }
 
 #[derive(Deserialize, Default)]

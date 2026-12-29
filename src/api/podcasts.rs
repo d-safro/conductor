@@ -18,14 +18,12 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{StatusCode, header},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 use tracing::{info, warn};
 
 use super::{ApiError, AppState, Ctx, Reply, empty, ok, raw};
@@ -770,21 +768,12 @@ pub async fn stream(c: &Ctx, id: &str, download: bool) -> Result<Reply, ApiError
                 // (not levelled: an episode has no measured loudness)
                 return super::media::transcoded(c, &path, x, br, None).await;
             }
-            let mut req = Request::builder().uri("/");
-            for h in [header::RANGE, header::IF_RANGE] {
-                if let Some(v) = c.headers.get(&h) {
-                    req = req.header(&h, v);
-                }
-            }
-            let resp = match ServeFile::new(path).oneshot(req.body(Body::empty()).unwrap()).await {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
+            let resp = super::media::send_file(&path, &c.headers, &[], None).await;
             let (mut parts, body) = resp.into_parts();
             if let Ok(v) = e.content_type.parse() {
                 parts.headers.insert(header::CONTENT_TYPE, v);
             }
-            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))));
+            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)));
         }
     }
     // not saved here: pass the podcast's own server through (Range included, so seeking works)

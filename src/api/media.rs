@@ -6,7 +6,8 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header},
+    response::Response,
 };
 use lofty::prelude::*;
 use serde_json::{Value, json};
@@ -113,17 +114,7 @@ pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) ->
 }
 
 async fn serve_file(c: &Ctx, path: &Path, t: &items::TrackRow, download: bool) -> Result<Reply, ApiError> {
-    let mut req = Request::builder().uri("/");
-    for h in [header::RANGE, header::IF_RANGE, header::IF_MODIFIED_SINCE, header::IF_NONE_MATCH] {
-        if let Some(v) = c.headers.get(&h) {
-            req = req.header(&h, v);
-        }
-    }
-    let req = req.body(Body::empty()).map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-    let resp = match ServeFile::new(path).oneshot(req).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
+    let resp = send_file(path, &c.headers, &[header::IF_MODIFIED_SINCE, header::IF_NONE_MATCH], None).await;
     let (mut parts, body) = resp.into_parts();
     if parts.status.is_success()
         && let Ok(v) = t.content_type.parse()
@@ -133,7 +124,48 @@ async fn serve_file(c: &Ctx, path: &Path, t: &items::TrackRow, download: bool) -
     if download && let Ok(v) = attachment(&format!("{} - {}.{}", t.artist_name, t.title, t.suffix)).parse() {
         parts.headers.insert(header::CONTENT_DISPOSITION, v);
     }
-    Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))))
+    Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)))
+}
+
+/// A file, or the part of it asked for (`Range`), given what an app or browser sent (`h`; of it also the headers in
+/// `more`). With `etag` that says which version it is, else its time does.
+///
+/// A download that goes on says which version it has the first part of (`If-Range`): when that's another one than
+/// there's now, the answer is the whole file. (`ServeFile` takes no notice of it: the old file's start was joined to
+/// the new one's end.)
+pub(crate) async fn send_file(path: &Path, h: &HeaderMap, more: &[HeaderName], etag: Option<String>) -> Response {
+    let mut req = Request::builder().uri("/");
+    let same = match h.get(header::IF_RANGE) {
+        None => true,
+        Some(had) => {
+            let now = match &etag {
+                Some(e) => Some(e.clone()),
+                None => tokio::fs::metadata(path).await.and_then(|m| m.modified()).ok().map(http_date),
+            };
+            now.is_some_and(|n| had.as_bytes() == n.as_bytes())
+        }
+    };
+    for k in more.iter().chain(same.then_some(&header::RANGE)) {
+        if let Some(v) = h.get(k) {
+            req = req.header(k, v);
+        }
+    }
+    // (a path and headers that were sent: always a request)
+    let req = req.body(Body::empty()).unwrap_or_default();
+    let mut resp = match ServeFile::new(path).oneshot(req).await {
+        Ok(r) => r.map(Body::new),
+        Err(never) => match never {},
+    };
+    if let Some(e) = etag.and_then(|e| HeaderValue::from_str(&e).ok()) {
+        resp.headers_mut().remove(header::LAST_MODIFIED);
+        resp.headers_mut().insert(header::ETAG, e);
+    }
+    resp
+}
+
+/// A time as `Last-Modified` says it.
+fn http_date(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t).format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// A name for a file or folder inside a zip: no slashes or characters Windows can't have, not empty.
@@ -267,17 +299,9 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
     let body = match conv {
         Converted::Cached(file, before) => {
             // from the cache: a plain file, so ranges (seeking) work
-            let mut req = Request::builder().uri("/");
-            for h in [header::RANGE, header::IF_RANGE] {
-                if let Some(v) = c.headers.get(&h) {
-                    req = req.header(h, v);
-                }
-            }
-            let req = req.body(Body::empty()).map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-            let resp = match ServeFile::new(&file).oneshot(req).await {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
+            // (its time is when it was last sent; its name says which song, as it is now, at what quality)
+            let version = file.file_name().map(|n| format!("\"{}\"", n.to_string_lossy()));
+            let resp = send_file(&file, &c.headers, &[], version).await;
             let (mut parts, body) = resp.into_parts();
             parts.headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(x.content_type));
             for (k, v) in [Some(&mark), levelled.as_ref()].into_iter().flatten() {
@@ -286,7 +310,7 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
                 }
             }
             parts.headers.insert(header::HeaderName::from_static("x-transcode-cache"), header::HeaderValue::from_static(if before { "hit" } else { "miss" }));
-            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))));
+            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)));
         }
         Converted::Growing(f, state, l) => Body::from_stream(crate::transcode::follow(f, state, l)),
         Converted::Piped(out, first) => {
