@@ -760,37 +760,42 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         let at = play.get("at").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(now);
         play.insert("at".into(), at.min(now + 250).into());
     }
-    let mut g = c.st.live.lock();
-    crate::jam::end_forgotten(&mut g);
-    let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
-    j.seen_ms = now;
-    if said_earlier(&state, &j.state) {
-        return ok(json!({ "jam": { "now": now } }));
-    }
-    let mut songs: Vec<&Value> = vec![];
-    if let Some(n) = state.get("now") {
-        songs.push(n);
-    }
-    if let Some(Value::Array(q)) = state.get("queue") {
-        songs.extend(q.iter());
-    }
-    for s in songs {
-        if let Some(cv) = s.get("cover").and_then(Value::as_str) {
-            j.covers.insert(cv.to_string());
+    let turned = {
+        let mut g = c.st.live.lock();
+        crate::jam::end_forgotten(&mut g);
+        let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
+        j.seen_ms = now;
+        if said_earlier(&state, &j.state) {
+            return ok(json!({ "jam": { "now": now } }));
         }
-    }
-    if j.covers.len() > 6000 {
-        j.covers.clear();
-    }
-    // said again with every state, so a server that restarted (and kept the Jam, not this) knows
-    if let Some(l) = state.get("listen").and_then(Value::as_bool) {
-        j.listen = l;
-    }
-    j.state = state;
-    j.allow_streams();
-    j.rev += 1;
-    drop(g);
+        let mut songs: Vec<&Value> = vec![];
+        if let Some(n) = state.get("now") {
+            songs.push(n);
+        }
+        if let Some(Value::Array(q)) = state.get("queue") {
+            songs.extend(q.iter());
+        }
+        for s in songs {
+            if let Some(cv) = s.get("cover").and_then(Value::as_str) {
+                j.covers.insert(cv.to_string());
+            }
+        }
+        if j.covers.len() > 6000 {
+            j.covers.clear();
+        }
+        // said again with every state, so a server that restarted (and kept the Jam, not this) knows
+        let listen = state.get("listen").and_then(Value::as_bool).unwrap_or(j.listen);
+        let turned = listen != j.listen;
+        j.listen = listen;
+        j.state = state;
+        j.allow_streams();
+        j.rev += 1;
+        turned
+    };
     c.st.live.bump(); // the guests' live streams send it on at once
+    if turned {
+        crate::jam::save(&c.st).await;
+    }
     ok(json!({ "jam": { "now": now } }))
 }
 

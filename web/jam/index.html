@@ -228,7 +228,7 @@
   }
 
   const players = [$('au-a'), $('au-b')]; // one plays; the other loads the next song ahead, so the change is on time
-  let cur = 0, listening = false, heard = '', cant = '', tries = 0, blocked = false, status = 'off', diff = 0, jumpAt = 0, lead = 120, volume = 1;
+  let cur = 0, listening = false, heard = '', cant = '', tries = 0, unsaid = false, blocked = false, status = 'off', diff = 0, jumpAt = 0, lead = 120, volume = 1;
   const streamOf = (id) => base + '/stream/' + encodeURIComponent(id);
   const SILENCE = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=';
   const WORDS = { off: '', idle: 'Nothing is playing', sync: 'In sync', late: 'Catching up', buffering: 'Buffering…', paused: 'Paused by the host',
@@ -265,7 +265,7 @@
       a.volume = volume; a.playbackRate = 1;
       setMeta(t.song);
     }
-    if (cant === heard) { setStatus('cant'); return; }
+    if (cant === heard) { setStatus(unsaid ? 'waiting' : 'cant'); return; }
     if (a.readyState < 1) { setStatus('buffering'); return; } // nothing known of the file yet
     if (!t.playing) {
       if (!a.paused) a.pause();
@@ -399,6 +399,12 @@
   function take(s) {
     // (an answer that left before a newer one arrived another way)
     if (state && typeof s.now === 'number' && typeof state.now === 'number' && s.now < state.now) return;
+    // the server restarted: it doesn't know what's playing until the host's app says it again, so what it last said
+    // stands till then (this device plays on). A song that stopped loading meanwhile is then loaded again.
+    const was = unsaid, st = s.state || {};
+    unsaid = !!s.listen && !Object.keys(st).length && !!(state && state.state && state.state.now);
+    if (unsaid) s.state = state.state;
+    else if (was && listening && (cant || players[cur].error)) { heard = cant = ''; players[cur].dataset.id = ''; }
     state = s; roughClock(s.now); render(); renderListen(); renderPeople(); follow();
   }
 

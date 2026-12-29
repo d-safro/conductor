@@ -71,31 +71,32 @@ pub fn router(st: Shared) -> Router {
 
 /// Jams survive a restart (the app sends its queue again); guests and commands don't.
 pub async fn load(st: &AppState) {
-    let rows: Vec<(String, String, String, i64)> =
-        sqlx::query_as("SELECT token, owner_id, host_name, seen_at FROM jam").fetch_all(&st.db).await.unwrap_or_default();
+    let rows: Vec<(String, String, String, i64, bool)> =
+        sqlx::query_as("SELECT token, owner_id, host_name, seen_at, listen FROM jam").fetch_all(&st.db).await.unwrap_or_default();
     let mut g = st.live.lock();
-    for (token, owner_id, host_name, seen) in rows {
+    for (token, owner_id, host_name, seen, listen) in rows {
         if now_ms() - seen < LIFETIME_MS {
-            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, seq: live::first_seq(), ..Default::default() });
+            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, listen, seq: live::first_seq(), ..Default::default() });
         }
     }
 }
 
 pub async fn save(st: &AppState) {
-    let rows: Vec<(String, String, String, i64)> = {
+    let rows: Vec<(String, String, String, i64, bool)> = {
         let mut g = st.live.lock();
         end_forgotten(&mut g);
-        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms)).collect()
+        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms, j.listen)).collect()
     };
     let Ok(mut tx) = st.db.begin().await else { return };
     let _ = sqlx::query("DELETE FROM jam").execute(&mut *tx).await;
-    for (t, o, h, s) in rows {
-        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at) VALUES (?, ?, ?, ?, ?)")
+    for (t, o, h, s, l) in rows {
+        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at, listen) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(t)
             .bind(o)
             .bind(h)
             .bind(db::now())
             .bind(s)
+            .bind(l)
             .execute(&mut *tx)
             .await;
     }

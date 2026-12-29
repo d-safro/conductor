@@ -251,3 +251,23 @@ async fn friends_can_add_to_a_long_playlist() {
     }
     assert_eq!(add(&koi).await.0, 409);
 }
+
+#[tokio::test]
+async fn friends_may_still_listen_after_the_server_restarts() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let tok = s.ensemble().await;
+    let restart = async || {
+        s.st.live.lock().jams.clear();
+        conductor::jam::load(&s.st).await;
+    };
+    restart().await;
+    let (_, st) = s.guest(&format!("{tok}/state?g=g1")).await;
+    assert_eq!((&st["listen"], &st["state"]), (&json!(true), &json!({})), "friends are told the host turned listening off");
+    // the host turned it off, said with the queue only (the call that says it didn't get through)
+    s.says(&tok, json!({"listen": false, "queue": []})).await;
+    restart().await;
+    assert_eq!(s.guest(&format!("{tok}/state?g=g1")).await.1["listen"], false);
+}
