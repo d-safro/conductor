@@ -459,7 +459,16 @@ fn nd_time(r: &sqlx::sqlite::SqliteRow, column: &str) -> Option<i64> {
     if let Ok(ms) = r.try_get::<Option<i64>, _>(column) {
         return ms.filter(|ms| *ms > 0).map(|ms| ms / 1000);
     }
-    r.try_get::<Option<String>, _>(column).ok().flatten().and_then(|s| db::parse_iso(&s))
+    let s: String = r.try_get::<Option<String>, _>(column).ok().flatten()?;
+    // (in the server's own time zone when it had one: "2025-11-12 19:17:06.918+02:00")
+    let at = chrono::DateTime::parse_from_rfc3339(&s.replacen(' ', "T", 1)).map(|t| t.timestamp()).ok().or_else(|| db::parse_iso(&s));
+    at.filter(|t| *t > 0)
+}
+
+/// Whether Navidrome's database has this column (or this table, when it has any column): older ones lack some.
+async fn nd_has(nd: &Db, table: &str, column: &str) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info(?1) WHERE ?2 = '' OR name = ?2").bind(table).bind(column).fetch_one(nd).await?;
+    Ok(n > 0)
 }
 
 /// This server has plays, hearts, playlists, play queues, radio stations or song ids already: a Navidrome import
@@ -498,8 +507,22 @@ pub async fn run(
     let nd = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await.context("opening the Navidrome database")?;
     let mut rep = ImportReport::default();
 
+    // What each version of Navidrome lacks: before 0.53 the libraries, before 0.55 `missing` (and its songs' paths are
+    // whole ones), before 0.59 the play history, before 0.61 the playlists' pictures.
+    if !nd_has(&nd, "library", "").await? {
+        bail!(
+            "this database is from Navidrome 0.52 or older, which can't be brought over as it is: start a newer Navidrome \
+             (0.61 or later) once on the copy, with the same music folder, so it upgrades it, then import that"
+        );
+    }
     // Navidrome libraries → ours: by name, or the only one on each side.
     let nd_libs: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM library").fetch_all(&nd).await?;
+    let roots: HashMap<i64, String> = if nd_has(&nd, "library", "path").await? {
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, path FROM library").fetch_all(&nd).await?;
+        rows.into_iter().map(|(id, p)| (id, format!("{}/", p.replace('\\', "/").trim_end_matches('/')))).collect()
+    } else {
+        HashMap::new()
+    };
     let mut lib_map: HashMap<i64, i64> = HashMap::new();
     for (nid, name) in &nd_libs {
         let ours = libs.iter().find(|(_, l)| l.name.eq_ignore_ascii_case(name)).or(if nd_libs.len() == 1 && libs.len() == 1 {
@@ -565,10 +588,13 @@ pub async fn run(
 
     // ids: songs by path, albums by album artist + name, artists by name
     for r in sqlx::query("SELECT id, path, library_id FROM media_file").fetch_all(&nd).await? {
-        let Some(lib) = lib_map.get(&r.get::<i64, _>("library_id")) else { continue };
-        let path: String = r.get("path");
+        let nd_lib: i64 = r.get("library_id");
+        let Some(lib) = lib_map.get(&nd_lib) else { continue };
+        let path = r.get::<String, _>("path").replace('\\', "/");
+        // (in the music folder; before 0.55 the whole path was kept)
+        let path = roots.get(&nd_lib).and_then(|root| path.strip_prefix(root.as_str())).unwrap_or(&path);
         sqlx::query("INSERT OR IGNORE INTO id_override (kind, key, id) VALUES ('track', ?, ?)")
-            .bind(track_key(*lib, &path.replace('\\', "/")))
+            .bind(track_key(*lib, path))
             .bind(r.get::<String, _>("id"))
             .execute(&mut *tx)
             .await?;
@@ -576,14 +602,16 @@ pub async fn run(
     }
     // Albums by what their songs say (Navidrome groups songs by each song's joined album artist + album tag; the
     // album row's own artist can differ, e.g. "Various Artists" for a compilation whose songs name an artist).
-    for r in sqlx::query(
+    let there = async |table: &str| anyhow::Ok(if nd_has(&nd, table, "missing").await? { "missing = 0" } else { "1" });
+    for r in sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT a.id,
             COALESCE((SELECT mf.album_artist FROM media_file mf WHERE mf.album_id = a.id
                       GROUP BY mf.album_artist, mf.album ORDER BY COUNT(*) DESC LIMIT 1), a.album_artist) AS album_artist,
             COALESCE((SELECT mf.album FROM media_file mf WHERE mf.album_id = a.id
                       GROUP BY mf.album_artist, mf.album ORDER BY COUNT(*) DESC LIMIT 1), a.name) AS name
-         FROM album a WHERE a.missing = 0 ORDER BY a.song_count DESC",
-    )
+         FROM album a WHERE {} ORDER BY a.song_count DESC",
+        there("album").await?
+    )))
     .fetch_all(&nd)
     .await?
     {
@@ -595,7 +623,7 @@ pub async fn run(
             .await?;
         rep.album_ids += done.rows_affected() as usize;
     }
-    for r in sqlx::query("SELECT id, name FROM artist WHERE missing = 0").fetch_all(&nd).await? {
+    for r in sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id, name FROM artist WHERE {}", there("artist").await?))).fetch_all(&nd).await? {
         let done = sqlx::query("INSERT OR IGNORE INTO id_override (kind, key, id) VALUES ('artist', ?, ?)")
             .bind(artist_key(&r.get::<String, _>("name")))
             .bind(r.get::<String, _>("id"))
@@ -629,7 +657,12 @@ pub async fn run(
             .await?;
         rep.annotations += 1;
     }
-    for r in sqlx::query("SELECT media_file_id, user_id, submission_time FROM scrobbles").fetch_all(&nd).await? {
+    let scrobbles = if nd_has(&nd, "scrobbles", "").await? {
+        sqlx::query("SELECT media_file_id, user_id, submission_time FROM scrobbles").fetch_all(&nd).await?
+    } else {
+        vec![] // (the play counts and when each song was last played came with the annotations)
+    };
+    for r in scrobbles {
         let Some(uid) = user_map.get(&r.get::<String, _>("user_id")) else { continue };
         sqlx::query("INSERT INTO play (user_id, track_id, played_at, client) VALUES (?, ?, ?, 'navidrome')")
             .bind(uid)
@@ -642,10 +675,12 @@ pub async fn run(
 
     // playlists, with pictures copied into our data folder
     let pics = cfg.playlist_images_dir();
-    for r in
-        sqlx::query("SELECT id, name, comment, public, owner_id, rules, uploaded_image, created_at, updated_at FROM playlist")
-            .fetch_all(&nd)
-            .await?
+    let picture = if nd_has(&nd, "playlist", "uploaded_image").await? { "uploaded_image" } else { "NULL AS uploaded_image" };
+    for r in sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT id, name, comment, public, owner_id, rules, {picture}, created_at, updated_at FROM playlist"
+    )))
+    .fetch_all(&nd)
+    .await?
     {
         let Some(owner) = user_map.get(&r.get::<String, _>("owner_id")) else { continue };
         let id: String = r.get("id");
@@ -690,7 +725,9 @@ pub async fn run(
     }
 
     // play queues: Navidrome keeps the current song as an index into the list
-    for r in sqlx::query("SELECT user_id, current, changed_by, items, position, updated_at FROM playqueue").fetch_all(&nd).await?
+    for r in sqlx::query("SELECT user_id, current, changed_by, items, CAST(position AS INTEGER) AS position, updated_at FROM playqueue")
+        .fetch_all(&nd)
+        .await?
     {
         let Some(uid) = user_map.get(&r.get::<String, _>("user_id")) else { continue };
         let items: Vec<String> = r
