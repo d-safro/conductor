@@ -12,7 +12,7 @@
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -27,13 +27,24 @@ use crate::{
 
 const TOKEN_HOURS: i64 = 48;
 
+/// Encore's web app may be served from another address than Conductor's; it makes and changes smart playlists and
+/// playlist pictures through these calls. As for /rest: the login is in the request (never a cookie), so a page can only
+/// use one it already has. Each call answers pages from elsewhere for the `methods` the app uses, no other.
+fn cors<const N: usize>(methods: [Method; N]) -> tower_http::cors::CorsLayer {
+    tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::Any)
+        .allow_methods(methods)
+        .allow_headers([header::CONTENT_TYPE, header::HeaderName::from_static("x-nd-authorization")])
+        .max_age(std::time::Duration::from_secs(86400))
+}
+
 pub fn routes() -> Router<Shared> {
     Router::new()
         // (a name and a password: nobody is signed in yet, so not the pictures' 15 MB)
-        .route("/auth/login", post(login).layer(DefaultBodyLimit::max(auth::LOGIN_BODY)))
-        .route("/api/playlist", get(list).post(create))
-        .route("/api/playlist/{id}", get(read).put(update).delete(remove))
-        .route("/api/playlist/{id}/image", post(set_image).delete(delete_image))
+        .route("/auth/login", post(login).layer::<_, std::convert::Infallible>(DefaultBodyLimit::max(auth::LOGIN_BODY)).layer(cors([Method::POST])))
+        .route("/api/playlist", get(list).post(create).layer(cors([Method::POST])))
+        .route("/api/playlist/{id}", get(read).put(update).delete(remove).layer(cors([Method::GET, Method::PUT])))
+        .route("/api/playlist/{id}/image", post(set_image).delete(delete_image).layer(cors([Method::POST, Method::DELETE])))
         .layer(DefaultBodyLimit::max(15 << 20))
 }
 

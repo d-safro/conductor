@@ -146,7 +146,8 @@ pub type Shared = Arc<AppState>;
 
 /// The Subsonic API answers web apps served from another address (Feishin's web version, Airsonic-refix…), as
 /// Navidrome does. Safe: the login is in each request (no cookies), so a page can only use a login it already has.
-/// Only /rest: the admin page and the Navidrome stand-in keep the browser's same-address rule.
+/// Only /rest, and what Encore's web app uses of the Navidrome stand-in (`native::routes`): the admin page keeps the
+/// browser's same-address rule.
 fn cors() -> tower_http::cors::CorsLayer {
     use axum::http::{Method, header};
     tower_http::cors::CorsLayer::new()
