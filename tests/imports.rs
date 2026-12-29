@@ -1,0 +1,238 @@
+//! What an import leaves behind: the playlists, hearts, ratings and plays of an export, an account or a link, once, a
+//! second time, stopped part way and undone; and the same for Spotify sync. A server's state in-process, with
+//! stand-ins for Deezer and Spotify.
+
+use std::{
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use conductor::{
+    api::AppState,
+    auth::{self, Secrets},
+    catalog::acquire,
+    config::{Config, LibraryConfig},
+    db,
+    import::{
+        apply::{self, Options, Plan},
+        jobs,
+    },
+    library, spotify,
+};
+use serde_json::{Value, json};
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+fn tone(path: &Path, title: &str, artist: &str, album: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+        .args(["-metadata", &format!("title={title}"), "-metadata", &format!("artist={artist}"), "-metadata", &format!("album={album}")])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg failed for {}", path.display());
+}
+
+/// (title, artist, album, seconds)
+type T = (&'static str, &'static str, &'static str, i64);
+const AB: &[T] = &[("One", "Alpha", "A", 100), ("Two", "Alpha", "A", 100)];
+
+struct State {
+    st: Arc<AppState>,
+    user: String,
+    _dir: tempfile::TempDir,
+}
+
+/// One account ("owner", an admin) and a library of these songs.
+async fn state(songs: &[T], tweak: impl FnOnce(&mut Config)) -> State {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    for (i, (t, a, al, _)) in songs.iter().enumerate() {
+        tone(&music.join(format!("{a}/{al}/{:02} {t}.flac", i + 1)), t, a, al);
+    }
+    let mut cfg = Config {
+        data_dir: dir.path().join("data"),
+        libraries: vec![LibraryConfig { name: "Music".into(), path: music, sentinel: None, scan_threads: None }],
+        ..Config::default()
+    };
+    cfg.catalog = false;
+    for url in [&mut cfg.deezer_url, &mut cfg.spotify_web_url, &mut cfg.spotify_api_url, &mut cfg.spotify_accounts_url, &mut cfg.itunes_url] {
+        *url = "http://127.0.0.1:9".into();
+    }
+    cfg.lyrics_online = false;
+    cfg.covers_fetch = false;
+    cfg.concerts = false;
+    cfg.info_online = false;
+    cfg.slskd_fast_test = true;
+    tweak(&mut cfg);
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+    let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+    auth::create_user(&pool, &secrets, "owner", "owner pass", true).await.unwrap();
+    let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+    let st = Arc::new(AppState::new(pool, secrets, cfg, libs));
+    library::scan(&st.db, &st.libs, &st.scan, false).await.unwrap();
+    for (t, _, al, d) in songs {
+        sqlx::query("UPDATE track SET duration_ms = ? WHERE title = ? AND album_name = ?").bind(d * 1000).bind(t).bind(al).execute(&st.db).await.unwrap();
+    }
+    let user = sqlx::query_scalar("SELECT id FROM user WHERE name = 'owner'").fetch_one(&st.db).await.unwrap();
+    State { st, user, _dir: dir }
+}
+
+impl State {
+    async fn track(&self, title: &str) -> String {
+        sqlx::query_scalar("SELECT id FROM track WHERE title = ?").bind(title).fetch_one(&self.st.db).await.unwrap()
+    }
+
+    async fn batch(&self, input: &Value) -> String {
+        let id = db::random_id()[..16].to_string();
+        sqlx::query("INSERT INTO import_batch (id, user_id, input_json, status, created_at) VALUES (?, ?, ?, 'running', 1)")
+            .bind(&id)
+            .bind(&self.user)
+            .bind(input.to_string())
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Import this now: the batch and its report.
+    async fn import(&self, input: Value, opts: Options) -> anyhow::Result<(String, Value)> {
+        let id = self.batch(&input).await;
+        Ok((id.clone(), jobs::run(&self.st, &id, &self.user, &input, &opts).await?))
+    }
+
+    /// An export of these files, imported.
+    async fn export(&self, files: &[(&str, &str)], opts: Options) -> Value {
+        let d = tempfile::tempdir().unwrap();
+        for (n, b) in files {
+            let p = d.path().join(n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+        self.import(json!({ "path": d.path().to_string_lossy() }), opts).await.unwrap().1
+    }
+
+    /// The playlists, in the order they were made, each with its songs ("title" of `songs`).
+    async fn lists(&self) -> Vec<(String, Vec<String>)> {
+        let all: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM playlist ORDER BY rowid").fetch_all(&self.st.db).await.unwrap();
+        let mut out = vec![];
+        for (id, name) in all {
+            let songs = sqlx::query_scalar("SELECT t.title FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = ? ORDER BY e.position");
+            out.push((name, songs.bind(id).fetch_all(&self.st.db).await.unwrap()));
+        }
+        out
+    }
+
+    async fn songs_of(&self, playlist: &str) -> Vec<String> {
+        self.lists().await.into_iter().find(|l| l.0 == playlist).unwrap_or_else(|| panic!("no playlist {playlist}")).1
+    }
+
+    /// "title / album" → (play count, rating)
+    async fn marks(&self) -> Vec<(String, i64, i64)> {
+        sqlx::query_as("SELECT t.title || ' / ' || t.album_name, a.play_count, a.rating FROM annotation a JOIN track t ON t.id = a.item_id ORDER BY 1")
+            .fetch_all(&self.st.db)
+            .await
+            .unwrap()
+    }
+
+    /// How often this was played, and when last: a song, an album or an artist.
+    async fn played(&self, kind: &str, id: &str) -> (i64, Option<i64>) {
+        sqlx::query_as("SELECT play_count, last_played FROM annotation WHERE user_id = ? AND item_kind = ? AND item_id = ?")
+            .bind(&self.user)
+            .bind(kind)
+            .bind(id)
+            .fetch_one(&self.st.db)
+            .await
+            .unwrap()
+    }
+
+    async fn starred(&self, title: &str) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT starred_at FROM annotation WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
+            .bind(&self.user)
+            .bind(self.track(title).await)
+            .fetch_optional(&self.st.db)
+            .await
+            .unwrap()
+            .flatten()
+    }
+
+    /// The song asked for as `key` has arrived: it's this one of the library (what `adopt` does after its scan).
+    async fn arrives(&self, key: &str, title: &str) {
+        let local = self.track(title).await;
+        let r = sqlx::query("UPDATE request SET local_id = ?, status = 'done' WHERE key = ?").bind(&local).bind(key).execute(&self.st.db).await.unwrap();
+        assert_eq!(r.rows_affected(), 1, "{key} was asked for");
+        acquire::apply_wants(&self.st, key, &local).await.unwrap();
+    }
+}
+
+/// A song as Spotify's account data lists it in a playlist.
+fn item(title: &str, artist: &str, album: &str, n: u32) -> Value {
+    json!({ "track": { "trackName": title, "artistName": artist, "albumName": album, "trackUri": format!("spotify:track:{n:0>22}") }, "episode": null })
+}
+
+/// Spotify's Playlist1.json: (name, description, songs).
+fn spotify_lists(l: &[(&str, &str, Vec<Value>)]) -> String {
+    json!({ "playlists": l.iter().map(|(n, d, i)| json!({ "name": n, "description": d, "items": i })).collect::<Vec<_>>() }).to_string()
+}
+
+fn names(l: &[(String, Vec<String>)]) -> Vec<&str> {
+    l.iter().map(|x| x.0.as_str()).collect()
+}
+
+#[tokio::test]
+async fn importing_the_export_again_updates_its_playlists() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let export = |name: &str, about: &str, song: Value| spotify_lists(&[(name, about, vec![song])]);
+    let (one, two) = (|| item("One", "Alpha", "A", 1), || item("Two", "Alpha", "A", 2));
+    // one with a description
+    let s = state(AB, |_| {}).await;
+    s.export(&[("Playlist1.json", &export("Road", "for driving", one()))], Options::default()).await;
+    let r = s.export(&[("Playlist1.json", &export("Road", "for driving", two()))], Options::default()).await;
+    assert_eq!(r["changes"]["playlistsUpdated"], 1);
+    assert_eq!(s.lists().await, [("Road".to_string(), vec!["Two".to_string()])]);
+    // the same name from somewhere else isn't that playlist: it doesn't lose its songs to it
+    s.export(&[("Road.m3u", "#EXTINF:100,Alpha - One\nx/One.flac\n")], Options::default()).await;
+    assert_eq!(s.lists().await, [("Road".to_string(), vec!["Two".to_string()]), ("Road (imported)".to_string(), vec!["One".to_string()])]);
+    s.export(&[("Playlist1.json", &export("Road", "for driving", one()))], Options::default()).await;
+    assert_eq!(names(&s.lists().await), ["Road", "Road (imported)"]);
+    assert_eq!(s.songs_of("Road").await, ["One"]);
+    // one whose name you already had here
+    let s = state(AB, |_| {}).await;
+    sqlx::query("INSERT INTO playlist (id, owner_id, name, comment, created_at, updated_at) VALUES ('mine', ?, 'Road', '', 1, 1)").bind(&s.user).execute(&s.st.db).await.unwrap();
+    for _ in 0..3 {
+        s.export(&[("Playlist1.json", &export("Road", "", one()))], Options::default()).await;
+    }
+    assert_eq!(s.lists().await, [("Road".to_string(), vec![]), ("Road (imported)".to_string(), vec!["One".to_string()])], "yours is as it was");
+}
+
+#[tokio::test]
+async fn two_playlists_of_one_name_stay_two() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = state(AB, |_| {}).await;
+    let export = spotify_lists(&[("Mix", "", vec![item("One", "Alpha", "A", 1)]), ("Mix", "", vec![item("Two", "Alpha", "A", 2)])]);
+    let both = [("Mix".to_string(), vec!["One".to_string()]), ("Mix (imported)".to_string(), vec!["Two".to_string()])];
+    let r = s.export(&[("Playlist1.json", &export)], Options::default()).await;
+    assert_eq!((&r["changes"]["playlistsNew"], &r["changes"]["playlistsUpdated"]), (&json!(2), &json!(0)));
+    assert_eq!(s.lists().await, both);
+    // and again: each is updated
+    let r = s.export(&[("Playlist1.json", &export)], Options::default()).await;
+    assert_eq!((&r["changes"]["playlistsNew"], &r["changes"]["playlistsUpdated"]), (&json!(0), &json!(2)));
+    assert_eq!(s.lists().await, both);
+    // two files of one name in two folders
+    let s = state(AB, |_| {}).await;
+    s.export(&[("a/Mix.m3u", "#EXTINF:100,Alpha - One\nx/One.flac\n"), ("b/Mix.m3u", "#EXTINF:100,Alpha - Two\nx/Two.flac\n")], Options::default()).await;
+    assert_eq!(s.lists().await.len(), 2);
+}

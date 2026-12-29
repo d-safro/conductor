@@ -115,6 +115,9 @@ pub struct Missing {
     pub liked: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub playlists: Vec<String>,
+    /// the same playlists, by their place in the plan's (two can have one name)
+    #[serde(skip)]
+    pub lists: Vec<usize>,
     pub plays: usize,
     /// a song of an album asked for by its link
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -220,7 +223,7 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
         hit.map(|(i, _)| i)
     };
     let mut want = |s: &Song, f: &dyn Fn(&mut Missing)| {
-        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], plays: 0, of_album: false });
+        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], lists: vec![], plays: 0, of_album: false });
         f(m);
     };
     let note = |out: &mut Plan, i: usize| {
@@ -280,10 +283,13 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
                     }
                     None => {
                         l.order.push(Slot::Missing(s.key()));
-                        let name = pl.name.clone();
+                        let (name, n) = (pl.name.clone(), out.playlists.len());
                         want(s, &|m| {
                             if !m.playlists.contains(&name) {
                                 m.playlists.push(name.clone())
+                            }
+                            if !m.lists.contains(&n) {
+                                m.lists.push(n)
                             }
                         });
                         l.missing.push(s.clone());
@@ -499,19 +505,45 @@ async fn set_followed(db: impl sqlx::SqliteExecutor<'_>, user: &str, list: &[Val
     Ok(())
 }
 
-async fn imported_playlist(db: &Db, user: &str, name: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT id FROM playlist WHERE owner_id = ? AND name = ? AND comment LIKE ? ORDER BY created_at LIMIT 1")
-        .bind(user)
-        .bind(name)
-        .bind(format!("{MARK} %"))
-        .fetch_optional(db)
-        .await?)
+/// The services a source or an "Imported from …" names: one export of Spotify's is called another thing than the next.
+fn services(source: &str) -> Vec<&'static str> {
+    [("Spotify", "Spotify"), ("Apple", "Apple"), ("iTunes", "Apple"), ("YouTube", "YouTube"), ("Deezer", "Deezer"), ("TIDAL", "TIDAL"), ("M3U", "M3U"), ("CSV", "CSV")]
+        .into_iter()
+        .filter(|(word, _)| source.contains(word))
+        .map(|(_, service)| service)
+        .collect()
+}
+
+/// The playlist an earlier import from this service made for one of this name ("Road", or "Road (imported)" when you
+/// had a Road already): the import's mark is the last line of its comment, under the playlist's own description.
+async fn imported_playlist(db: &Db, user: &str, name: &str, source: &str, taken: &HashSet<String>) -> Result<Option<String>> {
+    let named: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, comment FROM playlist WHERE owner_id = ?1 AND name IN (?2, ?3) AND instr(comment, ?4) > 0 ORDER BY name != ?2, created_at, rowid",
+    )
+    .bind(user)
+    .bind(name)
+    .bind(imported_name(name))
+    .bind(format!("{MARK} "))
+    .fetch_all(db)
+    .await?;
+    let from = services(source);
+    let its = |comment: &str| {
+        let mark = comment.lines().last().filter(|l| l.starts_with(MARK));
+        mark.map(services).is_some_and(|s| s.is_empty() || from.is_empty() || s.iter().any(|x| from.contains(x)))
+    };
+    Ok(named.into_iter().find(|(id, comment)| !taken.contains(id) && its(comment)).map(|(id, _)| id))
+}
+
+/// What an imported playlist is called when you have one of its name.
+fn imported_name(name: &str) -> String {
+    format!("{name} (imported)")
 }
 
 /// The playlist here for one being imported: the one made from the same link before (whatever it's called now);
-/// else one imported under its name, unless that one came from another link.
-async fn playlist_for(db: &Db, user: &str, l: &PlanList) -> Result<Option<String>> {
-    let Some(src) = &l.source else { return imported_playlist(db, user, &l.name).await };
+/// else one imported under its name from the same service, unless that one came from another link. `taken`: the ones this import has made or
+/// updated already (an export can have two playlists of one name).
+async fn playlist_for(db: &Db, user: &str, l: &PlanList, source: &str, taken: &HashSet<String>) -> Result<Option<String>> {
+    let Some(src) = &l.source else { return imported_playlist(db, user, &l.name, source, taken).await };
     let linked: Option<String> = sqlx::query_scalar(
         "SELECT s.playlist_id FROM playlist_source s JOIN playlist p ON p.id = s.playlist_id WHERE s.user_id = ? AND s.link = ? AND p.owner_id = ?",
     )
@@ -523,7 +555,7 @@ async fn playlist_for(db: &Db, user: &str, l: &PlanList) -> Result<Option<String
     if linked.is_some() {
         return Ok(linked);
     }
-    let Some(named) = imported_playlist(db, user, &l.name).await? else { return Ok(None) };
+    let Some(named) = imported_playlist(db, user, &l.name, source, taken).await? else { return Ok(None) };
     let elsewhere: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_source WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
     Ok((elsewhere == 0).then_some(named))
 }
@@ -542,13 +574,15 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     c.albums = plan.album_stars.iter().filter(|id| !starred.contains(&("album".into(), (*id).clone()))).count();
     let have: HashSet<String> = followed(db, user).await?.iter().filter_map(|f| f["id"].as_str().map(String::from)).collect();
     c.follows = plan.follows.iter().filter(|(id, _)| !have.contains(id)).count();
+    let mut taken: HashSet<String> = HashSet::new();
     for l in &plan.playlists {
-        let there = playlist_for(db, user, l).await?;
+        let there = playlist_for(db, user, l, &plan.source, &taken).await?;
         if there.is_some() {
             c.playlists_updated += 1;
         } else {
             c.playlists_new += 1;
         }
+        taken.extend(there.clone());
         c.lists.push(ListChange { new: there.is_none(), id: there.unwrap_or_default(), name: l.name.clone(), songs: l.ids.len(), missing: l.missing.len() });
     }
     let mut plays = plays_of(db, "play", "played_at", user).await?;
@@ -652,9 +686,10 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         }
     }
     let label = format!("{MARK} {} on {}", if plan.source.is_empty() { "another service" } else { &plan.source }, chrono::Local::now().format("%Y-%m-%d"));
-    let mut list_ids: HashMap<String, String> = HashMap::new();
+    let mut list_ids: Vec<String> = vec![]; // each of the plan's playlists here
+    let mut taken: HashSet<String> = HashSet::new();
     for l in &plan.playlists {
-        let there = playlist_for(db, user, l).await?;
+        let there = playlist_for(db, user, l, &plan.source, &taken).await?;
         let new = there.is_none();
         let id = match there {
             Some(id) => {
@@ -668,7 +703,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 let clash: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM playlist WHERE owner_id = ? AND name = ?").bind(user).bind(&l.name).fetch_one(db).await?;
                 let id = db::random_id();
-                let name = if clash > 0 { format!("{} (imported)", l.name) } else { l.name.clone() };
+                let name = if clash > 0 { imported_name(&l.name) } else { l.name.clone() };
                 let comment = if l.description.is_empty() { label.clone() } else { format!("{}\n{label}", l.description) };
                 sqlx::query("INSERT INTO playlist (id, owner_id, name, comment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
                     .bind(&id)
@@ -724,7 +759,8 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         crate::shelf::add_and_tell(st, user, &l.ids).await?;
         st.live.playlist_changed(user, &id, false);
         c.lists.push(ListChange { id: id.clone(), name: l.name.clone(), new, songs: l.ids.len(), missing: l.missing.len() });
-        list_ids.insert(l.name.clone(), id);
+        taken.insert(id.clone());
+        list_ids.push(id);
     }
     done += plan.playlists.len() as f64;
     set_progress(db, batch, done / total).await;
@@ -862,7 +898,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             sqlx::query("INSERT OR REPLACE INTO import_song (song_key, request_key) VALUES (?, ?)").bind(m.song.key()).bind(&key).execute(db).await?;
             request_of.insert(m.song.key(), key.clone());
             let existed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(&key).fetch_one(db).await?;
-            let pl = m.playlists.first().and_then(|n| list_ids.get(n)).map(String::as_str);
+            let pl = m.lists.first().and_then(|n| list_ids.get(*n)).map(String::as_str);
             let asked = if m.of_album && !m.liked && pl.is_none() {
                 crate::catalog::ask_for_album(st, &key, user).await?
             } else if opts.auto {
@@ -879,8 +915,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     }
     // each linked playlist's songs in their order there, the ones asked for among them: when one arrives it's put
     // in its place (`place_arrived`)
-    for l in plan.playlists.iter().filter(|l| l.source.is_some()) {
-        let Some(id) = list_ids.get(&l.name) else { continue };
+    for (l, id) in plan.playlists.iter().zip(&list_ids).filter(|(l, _)| l.source.is_some()) {
         let order: Vec<Value> = l
             .order
             .iter()
