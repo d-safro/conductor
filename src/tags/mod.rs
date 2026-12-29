@@ -575,6 +575,15 @@ async fn keep_album_id(st: &AppState, old: &str, new: &str, moved: i64) -> Resul
     Ok(())
 }
 
+/// Does a change to its end, also when who asked for it is gone (a request is dropped when its connection closes: an
+/// album was left half changed, and split in two).
+pub async fn to_its_end<T: Send + 'static>(work: impl Future<Output = Result<T, Refusal>> + Send + 'static) -> Result<T, Refusal> {
+    match tokio::spawn(work).await {
+        Ok(r) => r,
+        Err(e) => Err(Refusal::Server(anyhow::anyhow!("a change of a song's details stopped: {e}"))),
+    }
+}
+
 /// Change a song's details (`given`: only the fields to change). With `whole_album`, its album's name, album
 /// artist, year and genre go on every song of the album, so the album stays together.
 pub async fn set(st: &AppState, by: &str, id: &str, given: &Patch, whole_album: bool) -> Result<Changed, Refusal> {

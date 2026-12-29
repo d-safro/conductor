@@ -549,7 +549,7 @@ async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>,
     if patch.is_empty() {
         return err(StatusCode::BAD_REQUEST, "nothing to change");
     }
-    match tags::set(&st, &u.name, &id, &patch, b.whole_album).await {
+    match tags::to_its_end(async move { tags::set(&st, &u.name, &id, &patch, b.whole_album).await }).await {
         Ok(done) => {
             let note = if done.kept_here > 0 { format!("The file couldn't be written ({}), so the change is kept on the server", done.why) } else { String::new() };
             Json(json!({ "ok": true, "changed": done.ids.len(), "keptOnServer": done.kept_here, "note": note })).into_response()
@@ -560,7 +560,7 @@ async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>,
 
 async fn tag_undo(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Response {
     let u = need_admin!(st, h, true);
-    match tags::undo(&st, &u.name, &id).await {
+    match tags::to_its_end(async move { tags::undo(&st, &u.name, &id).await }).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(r) => tag_refused(r),
     }
