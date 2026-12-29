@@ -637,8 +637,10 @@ pub async fn discoveries(st: &AppState, user_id: &str) -> Vec<(String, String, V
     .unwrap_or_default();
     let mut sections = vec![];
     let mut seen = HashSet::new();
+    let failed = st.catalog.dz.failures();
     for (name, _) in rows {
-        if sections.len() >= 6 {
+        // (nothing yet and Deezer doesn't answer: not waited for each of them)
+        if sections.len() >= 6 || (sections.is_empty() && st.catalog.dz.failures() >= failed + 3) {
             break;
         }
         let Some(a) = dz_artist(st, &name).await else { continue };

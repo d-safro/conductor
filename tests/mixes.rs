@@ -1,0 +1,342 @@
+//! Things made or looked up by themselves on a day of their own (the mixes, ListenBrainz's lists, concerts, covers,
+//! romanized lyrics, the play of a song that's still on its way) when the service behind them is away for a moment,
+//! or when the next one comes. A server in-process, with stand-ins for everything outside.
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{extract::Request, response::IntoResponse};
+use conductor::{
+    api::{self, AppState},
+    auth::{self, Secrets},
+    catalog::{self, trial},
+    concerts,
+    config::{Config, LibraryConfig},
+    db::{self, now},
+    library, listenbrainz, mixes, online,
+};
+use serde_json::{Value, json};
+
+type Query = HashMap<String, String>;
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+fn tone(path: &Path, title: &str, artist: &str, album: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"]);
+    for t in [format!("title={title}"), format!("artist={artist}"), format!("album={album}"), "genre=Rock".into()] {
+        c.args(["-metadata", &t]);
+    }
+    assert!(c.arg(path).status().unwrap().success(), "ffmpeg failed for {}", path.display());
+}
+
+/// A stand-in for whatever is asked: `f` answers (path, query); None is an error page.
+async fn serve(f: impl Fn(&str, &Query) -> Option<Value> + Send + Sync + 'static) -> String {
+    let f = Arc::new(f);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let f = f.clone();
+        async move {
+            let q: Query = form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();
+            match f(req.uri().path(), &q) {
+                Some(v) => axum::Json(v).into_response(),
+                None => (axum::http::StatusCode::BAD_GATEWAY, "<html>oops</html>").into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+const NOWHERE: &str = "http://127.0.0.1:9";
+
+struct S {
+    st: Arc<AppState>,
+    me: String,
+    web: String,
+    cfg: Config,
+    dir: tempfile::TempDir,
+}
+
+/// Conductor on this configuration (called again: a restart, with nothing left in memory).
+async fn open(cfg: &Config) -> Arc<AppState> {
+    let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+    let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+    let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+    Arc::new(AppState::new(pool, secrets, cfg.clone(), libs))
+}
+
+/// A server with these songs (file, title, artist, album), and nothing outside but what `tune` sets.
+async fn start(songs: &[(String, String, String, String)], tune: impl FnOnce(&mut Config)) -> S {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    std::fs::create_dir_all(&music).unwrap();
+    for (rel, title, artist, album) in songs {
+        tone(&music.join(rel), title, artist, album);
+    }
+    let mut cfg = Config {
+        data_dir: dir.path().join("data"),
+        libraries: vec![LibraryConfig { name: "Music".into(), path: music, sentinel: None, scan_threads: None }],
+        deezer_url: NOWHERE.into(),
+        itunes_url: NOWHERE.into(),
+        musicbrainz_url: NOWHERE.into(),
+        listenbrainz_url: NOWHERE.into(),
+        catalog: true,
+        lyrics_online: false,
+        covers_fetch: false,
+        concerts: false,
+        info_online: false,
+        audio_analysis: false,
+        slskd_fast_test: true,
+        ..Config::default()
+    };
+    tune(&mut cfg);
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let st = open(&cfg).await;
+    auth::create_user(&st.db, &st.secrets, "me", "pw", true).await.unwrap();
+    library::scan(&st.db, &st.libs, &st.scan, false).await.unwrap();
+    let me: String = sqlx::query_scalar("SELECT id FROM user").fetch_one(&st.db).await.unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = format!("http://{}", l.local_addr().unwrap());
+    let app = api::router(st.clone());
+    tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    S { st, me, web, cfg, dir }
+}
+
+fn song(rel: &str, title: &str, artist: &str, album: &str) -> (String, String, String, String) {
+    (rel.into(), title.into(), artist.into(), album.into())
+}
+
+impl S {
+    async fn ok(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", "me"), ("p", "pw"), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        let r: Value = reqwest::get(format!("{}/rest/{method}.view?{}", self.web, q.finish())).await.unwrap().json().await.unwrap();
+        assert_eq!(r["subsonic-response"]["status"], "ok", "{method}: {r}");
+        r["subsonic-response"].clone()
+    }
+    async fn exec(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.st.db).await.unwrap();
+    }
+    async fn text(&self, sql: &'static str) -> String {
+        sqlx::query_scalar(sql).fetch_one(&self.st.db).await.unwrap()
+    }
+    async fn number(&self, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(&self.st.db).await.unwrap()
+    }
+    async fn follow(&self, artists: Value) {
+        sqlx::query("INSERT INTO sync_kv (user_id, key, value_json, at) VALUES (?, 'followedArtists', ?, 1)")
+            .bind(&self.me)
+            .bind(artists.to_string())
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+    }
+    /// Only this mix is on.
+    async fn only(&self, kind: &str) {
+        for k in mixes::KINDS {
+            sqlx::query("INSERT INTO mix_state (user_id, kind, enabled) VALUES (?, ?, ?)")
+                .bind(&self.me)
+                .bind(k)
+                .bind(*k == kind)
+                .execute(&self.st.db)
+                .await
+                .unwrap();
+        }
+    }
+    async fn played(&self, title: &str, at: i64) {
+        sqlx::query("INSERT INTO play (user_id, track_id, played_at) SELECT ?, id, ? FROM track WHERE title = ?")
+            .bind(&self.me)
+            .bind(at)
+            .bind(title)
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO annotation (user_id, item_kind, item_id, play_count) SELECT ?, 'track', id, 1 FROM track WHERE title = ?
+             ON CONFLICT DO UPDATE SET play_count = play_count + 1",
+        )
+        .bind(&self.me)
+        .bind(title)
+        .execute(&self.st.db)
+        .await
+        .unwrap();
+    }
+    /// The songs of the mix's playlist, in order.
+    async fn mix(&self, slot: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT t.title FROM mix_playlist m JOIN playlist_entry e ON e.playlist_id = m.playlist_id
+             JOIN track t ON t.id = e.track_id WHERE m.slot = ? AND t.missing_since IS NULL ORDER BY e.position",
+        )
+        .bind(slot)
+        .fetch_all(&self.st.db)
+        .await
+        .unwrap()
+    }
+    /// The download of `key` is filed as `rel` and in the library, `ago` seconds ago.
+    async fn arrives(&self, key: &str, rel: &str, title: &str, artist: &str, album: &str, ago: i64) {
+        tone(&self.dir.path().join("music").join(rel), title, artist, album);
+        library::scan(&self.st.db, &self.st.libs, &self.st.scan, false).await.unwrap();
+        let id: String = sqlx::query_scalar("SELECT id FROM track WHERE rel_path = ?").bind(rel).fetch_one(&self.st.db).await.unwrap();
+        let n = sqlx::query("UPDATE request SET status = 'done', rel = ?, arrived_at = ?, local_id = ? WHERE key = ?")
+            .bind(rel)
+            .bind(now() - ago)
+            .bind(&id)
+            .bind(key)
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+        assert_eq!(n.rows_affected(), 1, "{key} was asked for");
+        catalog::acquire::apply_wants(&self.st, key, &id).await.unwrap();
+        self.st.catalog.generation.fetch_add(1, SeqCst);
+    }
+    fn file(&self, rel: &str) -> bool {
+        self.dir.path().join("music").join(rel).is_file()
+    }
+}
+
+async fn wait_for(mut f: impl AsyncFnMut() -> bool, what: &str) {
+    let t = Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Deezer with one artist you play (Alpha, id 8), a related one (Newband) with a new song each `week`, and a single
+/// by Alpha that came out yesterday.
+fn deezer(up: Arc<AtomicBool>, week: Arc<AtomicI64>) -> impl Fn(&str, &Query) -> Option<Value> + Send + Sync + 'static {
+    move |path, q| {
+        if !up.load(SeqCst) {
+            return None;
+        }
+        let w = week.load(SeqCst);
+        let (alpha, new) = (json!({ "id": 8, "name": "Alpha" }), json!({ "id": 7, "name": "Newband" }));
+        let track = |id: i64, t: &str, a: &Value, al: &str| json!({ "id": id, "title": t, "artist": a, "album": { "id": 51, "title": al }, "duration": 1 });
+        let yesterday = (chrono::Local::now() - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+        Some(match path {
+            "/search/artist" if q["q"] == "Alpha" => json!({ "data": [alpha] }),
+            "/artist/8/related" => json!({ "data": [new] }),
+            "/artist/7/top" => json!({ "data": [track(100 * w + 1, &format!("Find {w}"), &new, "Finds")] }),
+            "/artist/8/albums" => json!({ "data": [{ "id": 51, "title": "New Single", "artist": alpha, "record_type": "single", "release_date": yesterday }] }),
+            "/album/51/tracks" => json!({ "data": [track(901, "Fresh", &alpha, "New Single")] }),
+            "/track/901" => track(901, "Fresh", &alpha, "New Single"),
+            p if p.starts_with("/track/") => track(p[7..].parse().unwrap(), &format!("Find {}", &p[7..8]), &new, "Finds"),
+            _ => json!({ "data": [] }),
+        })
+    }
+}
+
+// ── Discover Weekly, Release Radar ──
+
+#[tokio::test]
+async fn discover_weekly_waits_for_deezer() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (up, week) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicI64::new(1)));
+    let dz = serve(deezer(up.clone(), week.clone())).await;
+    let s = start(&[song("Alpha/One/1.flac", "One", "Alpha", "One")], |c| c.deezer_url = dz).await;
+    s.only("discover").await;
+    s.played("One", now() - 100).await;
+    mixes::tick(&s.st).await;
+    s.arrives("dz-t-101", "Trial/Newband/Find 1.flac", "Find 1", "Newband", "Finds", 6 * 86_400).await;
+    mixes::tick(&s.st).await;
+    assert_eq!(s.mix("discover").await, ["Find 1"]);
+    // the week after, with Deezer away: last week's stays for now
+    week.store(2, SeqCst);
+    up.store(false, SeqCst);
+    let st = open(&s.cfg).await;
+    s.exec("UPDATE mix_state SET last_at = last_at - 7 * 86400").await;
+    mixes::tick(&st).await;
+    trial::tick(&st).await.unwrap();
+    assert_eq!(s.mix("discover").await, ["Find 1"]);
+    // ten minutes later it's back
+    up.store(true, SeqCst);
+    let st = open(&s.cfg).await;
+    mixes::tick(&st).await;
+    assert_eq!(s.text("SELECT current_json FROM mix_state WHERE kind = 'discover'").await, r#"["dz-t-201"]"#);
+    let at = s.number("SELECT last_at FROM mix_state WHERE kind = 'discover'").await;
+    assert!(at > now() - 60, "made: the next one comes next week");
+}
+
+async fn radar_song_in_its_second_week(album: &str) {
+    let dz = serve(deezer(Arc::new(AtomicBool::new(true)), Arc::new(AtomicI64::new(1)))).await;
+    let s = start(&[song("Alpha/One/1.flac", "One", "Alpha", "One")], |c| c.deezer_url = dz).await;
+    s.only("radar").await;
+    s.follow(json!([{ "name": "Alpha" }])).await;
+    mixes::tick(&s.st).await;
+    let rel = "Trial/Alpha/Fresh.flac";
+    s.arrives("dz-t-901", rel, "Fresh", "Alpha", album, 7 * 86_400 - 7200).await; // 2 hours after the last one
+    mixes::tick(&s.st).await;
+    trial::tick(&s.st).await.unwrap();
+    assert_eq!(s.mix("radar").await, ["Fresh"]);
+    // the next Friday: the release still counts as new
+    s.exec("UPDATE mix_state SET last_at = last_at - 7 * 86400").await;
+    mixes::tick(&s.st).await;
+    for hours in [0, 3, 160] {
+        sqlx::query("UPDATE request SET arrived_at = arrived_at - ? * 3600").bind(hours).execute(&s.st.db).await.unwrap();
+        trial::tick(&s.st).await.unwrap();
+        mixes::tick(&s.st).await;
+        assert_eq!((s.mix("radar").await, s.file(rel)), (vec!["Fresh".to_string()], true), "{album}: {hours} hours on");
+    }
+    // nobody kept it, and that week is over too
+    s.exec("UPDATE request SET arrived_at = arrived_at - 6 * 3600").await;
+    trial::tick(&s.st).await.unwrap();
+    assert!(!s.file(rel));
+}
+
+// ── Daily Mixes, Daylist ──
+
+/// 6 artists with 6 songs each; the first three are played.
+async fn listener(tune: impl FnOnce(&mut Config)) -> S {
+    let mut songs = vec![];
+    for a in 0..6 {
+        for t in 0..6 {
+            songs.push(song(&format!("Artist{a}/{t}.flac"), &format!("Song {a}{t}"), &format!("Artist{a}"), "Album"));
+        }
+    }
+    let s = start(&songs, tune).await;
+    for (a, n) in [(1, 5), (2, 4), (3, 3)] {
+        for t in 0..6 {
+            for k in 0..n {
+                s.played(&format!("Song {a}{t}"), now() - 86_400 * (3 + k) - t).await;
+            }
+        }
+    }
+    s
+}
+
+// ── ListenBrainz ──
+
+/// ListenBrainz's Weekly Exploration, a new list each `week`: these songs by these artists.
+fn exploration(week: i64, songs: &[(String, &str)]) -> impl Fn(&str) -> Option<Value> + use<> {
+    let tracks: Vec<Value> = songs.iter().map(|(t, a)| json!({ "title": t, "creator": a })).collect();
+    move |path| match path {
+        "/1/user/lb/playlists/createdfor" => Some(json!({ "playlists": [{ "playlist": { "title": "Weekly Exploration for lb",
+            "identifier": format!("https://listenbrainz.org/playlist/pl-{week}"), "date": format!("2026-11-1{week}T00:00:00") } }] })),
+        p if p.starts_with("/1/playlist/") => Some(json!({ "playlist": { "track": tracks } })),
+        _ => None,
+    }
+}
+
+// ── The play of a song that's on its way ──
+
+// ── Concerts ──
+
+// ── Covers ──
+
+// ── Romanized lyrics ──

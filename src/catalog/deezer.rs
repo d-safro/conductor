@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -17,6 +20,7 @@ pub struct Deezer {
     http: reqwest::Client,
     /// url → (when, the answer; None: the call failed)
     cache: Mutex<HashMap<String, (Instant, Option<Value>)>>,
+    failed: AtomicU64,
 }
 
 impl Deezer {
@@ -24,7 +28,7 @@ impl Deezer {
     pub fn new(base: &str, proxy: Option<&str>) -> Self {
         let b = reqwest::Client::builder().user_agent(concat!("Conductor/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(10));
         let http = crate::net::with_proxy(b, proxy).build().expect("http client");
-        Self { base: base.trim_end_matches('/').to_string(), http, cache: Mutex::default() }
+        Self { base: base.trim_end_matches('/').to_string(), http, cache: Mutex::default(), failed: AtomicU64::new(0) }
     }
 
     fn cached(&self, url: &str) -> Option<Option<Value>> {
@@ -39,6 +43,19 @@ impl Deezer {
 
     /// `get`, telling a failed call (None) from Deezer having nothing (an empty object).
     pub async fn try_get(&self, path: &str, query: &[(&str, &str)]) -> Option<Value> {
+        let v = self.answer(path, query).await;
+        if v.is_none() {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        v
+    }
+
+    /// How many calls have failed since the start: whether what took many of them found nothing, or couldn't ask.
+    pub fn failures(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
+    }
+
+    async fn answer(&self, path: &str, query: &[(&str, &str)]) -> Option<Value> {
         let mut url = format!("{}/{}", self.base, path.trim_start_matches('/'));
         if !query.is_empty() {
             url.push('?');

@@ -403,18 +403,22 @@ async fn delete_playlists(st: &AppState, uid: &str, prefix: &str) {
 
 // ───────────── the mixes ─────────────
 
-/// Ask for this mix's Deezer songs on trial for a week; let last time's unkept ones go.
-async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand]) -> Vec<String> {
-    let keys: Vec<String> = picked.iter().map(|c| c.key.clone()).collect();
-    for old in list_of(st, uid, kind, "current_json").await {
-        if old.starts_with("dz-") && !keys.contains(&old) {
-            let _ = catalog::let_go_of_mix_song(st, &old, kind).await;
+/// Ask for this mix's Deezer songs on trial for a week; let last time's unkept ones go. False when Deezer doesn't
+/// answer (`failed`: its failed calls before the mix was begun) and there's nothing: last time's stay, for another try.
+async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand], failed: u64) -> bool {
+    let keys: Vec<&String> = picked.iter().map(|c| &c.key).collect();
+    let mut asked = vec![];
+    for k in &keys {
+        if !k.starts_with("dz-") || catalog::ask_for_mix(st, k, uid, kind, WEEK_HOURS).await.unwrap_or(false) {
+            asked.push(k.to_string());
         }
     }
-    let mut asked = vec![];
-    for k in keys {
-        if !k.starts_with("dz-") || catalog::ask_for_mix(st, &k, uid, kind, WEEK_HOURS).await.unwrap_or(false) {
-            asked.push(k);
+    if asked.is_empty() && st.catalog.dz.failures() > failed {
+        return false;
+    }
+    for old in list_of(st, uid, kind, "current_json").await {
+        if old.starts_with("dz-") && !keys.contains(&&old) {
+            let _ = catalog::let_go_of_mix_song(st, &old, kind).await;
         }
     }
     let mut hist = list_of(st, uid, kind, "history_json").await;
@@ -432,7 +436,7 @@ async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand]) -
         .bind(kind)
         .execute(&st.db)
         .await;
-    asked
+    true
 }
 
 /// The playlist of a fetching mix: its songs that have arrived (or that you had), in order.
@@ -491,30 +495,39 @@ fn cand_of(v: &Value) -> Option<Cand> {
     Some(Cand { key: format!("dz-t-{id}"), artist: v["artist"]["name"].as_str().unwrap_or("").to_string() })
 }
 
-async fn make_discover(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// How many songs were picked; None when Deezer doesn't answer (made later, then).
+async fn make_discover(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     if !st.cfg.catalog {
-        return 0;
+        return Some(0);
     }
+    let failed = st.catalog.dz.failures();
     let mut cands: Vec<Cand> = vec![];
     for (_, _, songs) in catalog::discoveries(st, uid).await.into_iter().take(8) {
         cands.extend(songs.iter().filter_map(cand_of));
     }
     for i in lib.top_songs(30, 5) {
+        if cands.is_empty() && st.catalog.dz.failures() >= failed + 3 {
+            return None;
+        }
         let s = &lib.songs[i];
         cands.extend(catalog::song_discoveries(st, &s.title, &s.artist, 10).await.iter().filter_map(cand_of));
     }
     let skip: HashSet<String> = list_of(st, uid, "discover", "history_json").await.into_iter().collect();
     let week = Local::now().iso_week();
     let picked = pick_spread(&cands, DISCOVER_SIZE, 2, &skip, (week.year() * 100 + week.week() as i32) as u64);
-    fetch_on_trial(st, uid, "discover", &picked).await;
+    if !fetch_on_trial(st, uid, "discover", &picked, failed).await {
+        return None;
+    }
     fill_fetched(st, uid, "discover").await;
-    picked.len()
+    Some(picked.len())
 }
 
-async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// (None as for Discover.)
+async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     if !st.cfg.catalog {
-        return 0;
+        return Some(0);
     }
+    let failed = st.catalog.dz.failures();
     let today = Local::now().date_naive();
     let mut names = followed(st, uid).await;
     names.extend(lib.top_artists(180, 50));
@@ -523,6 +536,9 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
     names.truncate(100);
     let mut out: Vec<Cand> = vec![];
     for name in names {
+        if out.is_empty() && st.catalog.dz.failures() >= failed + 3 {
+            return None;
+        }
         let Some(a) = catalog::dz_artist(st, &name).await else { continue };
         let aid = a["id"].as_i64().unwrap_or(0);
         for al in st.catalog.dz.list(&format!("artist/{aid}/albums"), &[("limit", "30")]).await {
@@ -550,9 +566,11 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
         }
     }
     let picked = pick_spread(&out, RADAR_SIZE, 3, &HashSet::new(), today.num_days_from_ce() as u64);
-    fetch_on_trial(st, uid, "radar", &picked).await;
+    if !fetch_on_trial(st, uid, "radar", &picked, failed).await {
+        return None;
+    }
     fill_fetched(st, uid, "radar").await;
-    picked.len()
+    Some(picked.len())
 }
 
 async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
@@ -664,16 +682,21 @@ pub async fn run(st: Arc<AppState>, uid: String, kind: String) {
     let n = match kind.as_str() {
         "discover" => make_discover(&st, &uid, &lib).await,
         "radar" => make_radar(&st, &uid, &lib).await,
-        "daily" => make_daily(&st, &uid, &lib).await,
-        _ => make_daylist(&st, &uid, &lib).await,
+        "daily" => Some(make_daily(&st, &uid, &lib).await),
+        _ => Some(make_daylist(&st, &uid, &lib).await),
     };
-    tracing::info!(mix = label(&kind), songs = n, "mix made");
-    let _ = sqlx::query("UPDATE mix_state SET last_at = ? WHERE user_id = ? AND kind = ?")
-        .bind(now())
-        .bind(&uid)
-        .bind(&kind)
-        .execute(&st.db)
-        .await;
+    if let Some(n) = n {
+        tracing::info!(mix = label(&kind), songs = n, "mix made");
+        let _ = sqlx::query("UPDATE mix_state SET last_at = ? WHERE user_id = ? AND kind = ?")
+            .bind(now())
+            .bind(&uid)
+            .bind(&kind)
+            .execute(&st.db)
+            .await;
+    } else {
+        // (still due: tried again at the next tick)
+        tracing::warn!(mix = label(&kind), "mix not made: Deezer doesn't answer");
+    }
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
@@ -770,7 +793,8 @@ pub async fn set_mix(c: &Ctx, refresh: bool) -> Result<Reply, ApiError> {
             tokio::spawn(run(c.st.clone(), c.user.id.clone(), kind.to_string()));
         } else {
             let on = c.p.get("enabled").unwrap_or("true").to_lowercase() != "false";
-            sqlx::query("UPDATE mix_state SET enabled = ? WHERE user_id = ? AND kind = ?")
+            // (on: due, so it's made at a later tick if it can't be now)
+            sqlx::query("UPDATE mix_state SET enabled = ?1, last_at = CASE WHEN ?1 THEN NULL ELSE last_at END WHERE user_id = ?2 AND kind = ?3")
                 .bind(on)
                 .bind(&c.user.id)
                 .bind(kind)
