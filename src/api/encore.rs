@@ -82,10 +82,11 @@ pub async fn device_hello(c: &Ctx) -> Result<Reply, ApiError> {
         let kind = c.p.get("kind").unwrap_or("phone");
         d.kind = if ["phone", "computer", "tablet"].contains(&kind) { kind.into() } else { "phone".into() };
         d.client = clean(Some(&c.client), 40);
-        if let Some(s) = state {
+        d.seen_ms = now_ms();
+        if let Some(mut s) = state {
+            s.insert("at".into(), d.seen_ms.into()); // (as in device_state: a playing song's place counts on from then)
             d.state = s;
         }
-        d.seen_ms = now_ms();
         listing(&mut g, &c.user.id)
     };
     devices_changed(c, id);

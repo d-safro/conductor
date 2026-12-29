@@ -1,0 +1,146 @@
+//! Remote control, Ensemble and Chorus end to end: a server in-process (as in tests/api.rs, with its own small harness
+//! here), the apps' calls, and friends on the guest pages.
+
+use std::{process::Command, sync::Arc};
+
+use conductor::{
+    api::{self, AppState},
+    auth::{self, Secrets},
+    config::{Config, LibraryConfig},
+    db, library,
+};
+use serde_json::{Value, json};
+
+const USER: &str = "tester";
+const PASS: &str = "s3cret pass";
+const PHONE: &str = "phone-aaaa1111";
+const DESKTOP: &str = "desktop-bbbb2222";
+
+fn have_ffmpeg() -> bool {
+    let have = Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
+    if !have {
+        eprintln!("skipping: ffmpeg not found");
+    }
+    have
+}
+
+fn tone(path: &std::path::Path, title: &str, track: u32) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("sine=frequency={}:duration=2", 220 * track)])
+        .args(["-metadata", &format!("title={title}"), "-metadata", "artist=Alpha", "-metadata", "album=First"])
+        .args(["-metadata", &format!("track={track}")])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg failed for {}", path.display());
+}
+
+struct Server {
+    base: String,
+    /// the guest pages' listener
+    guests: String,
+    http: reqwest::Client,
+    st: Arc<AppState>,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        tone(&music.join("Alpha/First/01 One.flac"), "One", 1);
+        tone(&music.join("Alpha/First/02 Two.flac"), "Two", 2);
+        tone(&music.join("Alpha/First/03 Koi.flac"), "恋", 3);
+        let mut cfg = Config {
+            data_dir: dir.path().join("data"),
+            libraries: vec![LibraryConfig { name: "Music".into(), path: music, sentinel: None, scan_threads: None }],
+            jam_public_url: Some("https://jam.example.test".into()),
+            ..Config::default()
+        };
+        // nothing online: these tests never reach another server
+        cfg.catalog = false;
+        cfg.deezer_url = "http://127.0.0.1:9".into();
+        cfg.lyrics_online = false;
+        cfg.covers_fetch = false;
+        cfg.concerts = false;
+        cfg.info_online = false;
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+        let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+        auth::create_user(&pool, &secrets, USER, PASS, true).await.unwrap();
+        let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+        let st = Arc::new(AppState::new(pool, secrets, cfg, libs));
+        library::scan(&st.db, &st.libs, &st.scan, false).await.unwrap();
+        let (app, pages) = (api::router(st.clone()), conductor::jam::router(st.clone()));
+        let listen = async |r: axum::Router| {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let r = r.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+            base
+        };
+        Server { base: listen(app).await, guests: listen(pages).await, http: reqwest::Client::new(), st, _dir: dir }
+    }
+
+    async fn call(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", USER), ("p", PASS), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        let r = self.http.get(format!("{}/rest/{method}.view?{}", self.base, q.finish())).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["subsonic-response"].clone()
+    }
+
+    async fn ok(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let r = self.call(method, params).await;
+        assert_eq!(r["status"], "ok", "{method}: {r}");
+        r
+    }
+
+    async fn song(&self, title: &str) -> String {
+        self.ok("search3", &[("query", title)]).await["searchResult3"]["song"][0]["id"].as_str().unwrap().to_string()
+    }
+
+    /// A guest page's GET: its status and answer.
+    async fn guest(&self, path: &str) -> (u16, Value) {
+        let r = self.http.get(format!("{}/jam/{path}", self.guests)).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn guest_does(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self.http.post(format!("{}/jam/{path}", self.guests)).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    /// Starts an Ensemble that friends may listen to; its token.
+    async fn ensemble(&self) -> String {
+        let r = self.ok("jamStart", &[("name", "Host"), ("listen", "true")]).await;
+        r["jam"]["token"].as_str().unwrap().to_string()
+    }
+
+    async fn says(&self, tok: &str, state: Value) {
+        self.ok("jamState", &[("token", tok), ("state", &state.to_string())]).await;
+    }
+}
+
+#[tokio::test]
+async fn where_a_device_says_it_is_when_it_says_hello_again_has_its_time() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let before = db::now_ms();
+    let state = json!({"songId": "s1", "position": 60_000, "playing": true}).to_string();
+    let at = async || {
+        let r = s.ok("deviceList", &[]).await;
+        r["devices"]["device"][0]["state"]["at"].as_i64().unwrap_or(0)
+    };
+    s.ok("deviceHello", &[("id", PHONE), ("name", "Phone"), ("state", &state)]).await;
+    assert!(at().await >= before, "the position a device says hello with has no time to count on from");
+    s.ok("deviceState", &[("id", PHONE), ("state", &state)]).await;
+    let said = at().await;
+    // its connection dropped for a moment: it says hello again
+    s.ok("deviceHello", &[("id", PHONE), ("name", "Phone"), ("state", &state)]).await;
+    assert!(at().await >= said);
+}
