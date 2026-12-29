@@ -463,6 +463,40 @@ fn exploration(week: i64, songs: &[(String, &str)]) -> impl Fn(&str) -> Option<V
     }
 }
 
+#[tokio::test]
+async fn a_discovery_song_only_a_mix_picked_goes_with_its_list() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let week = Arc::new(AtomicI64::new(1));
+    let (w, dz) = (week.clone(), deezer(Arc::new(AtomicBool::new(true)), Arc::new(AtomicI64::new(1))));
+    let base = serve(move |path, q| {
+        let w = w.load(SeqCst);
+        exploration(w, &[(format!("Song 0{w}"), "Artist0")])(path).or_else(|| dz(path, q))
+    })
+    .await;
+    let s = listener(|c| (c.listenbrainz_url, c.listenbrainz_user, c.deezer_url) = (base.clone(), Some("lb".into()), base)).await;
+    listenbrainz::refresh(&s.st, "weekly-exploration").await.unwrap();
+    let pid = s.text("SELECT playlist_id FROM discovery").await;
+    // three songs of the list you didn't have: one is only in a mix, one in a playlist of yours too, one hearted
+    for (i, key) in ["dz-t-101", "dz-t-201", "dz-t-301"].into_iter().enumerate() {
+        assert!(catalog::ask_synced(&s.st, key, &s.me, false, Some(&pid), Some("Discovery")).await.unwrap());
+        let t = format!("Find {}", i + 1);
+        s.arrives(key, &format!("Discovery/Newband/{t}.flac"), &t, "Newband", "Finds", 0).await;
+    }
+    s.exec("INSERT INTO playlist (id, owner_id, name, comment, created_at, updated_at) SELECT p.id, u.id, p.id, '', 0, 0 FROM (SELECT 'mix' AS id UNION SELECT 'mine') p, user u").await;
+    s.exec("INSERT INTO mix_playlist (user_id, slot, playlist_id, made_at) SELECT id, 'daily-1', 'mix', 0 FROM user").await;
+    s.exec("INSERT INTO playlist_entry (playlist_id, position, track_id) SELECT 'mix', rowid, id FROM track WHERE title LIKE 'Find %'").await;
+    s.exec("INSERT INTO playlist_entry (playlist_id, position, track_id) SELECT 'mine', 0, id FROM track WHERE title = 'Find 2'").await;
+    let hearted = s.text("SELECT id FROM track WHERE title = 'Find 3'").await;
+    s.ok("star", &[("id", &hearted)]).await;
+    week.store(2, SeqCst);
+    listenbrainz::refresh(&s.st, "weekly-exploration").await.unwrap();
+    let there = |n: i64, dir: &str| s.file(&format!("{dir}/Newband/Find {n}.flac"));
+    assert!(!there(1, "Discovery") && !there(1, "Songs"), "nobody kept it");
+    assert!(there(2, "Songs") && there(3, "Songs"), "in your own playlist, hearted: kept");
+}
+
 // ── The play of a song that's on its way ──
 
 // ── Concerts ──

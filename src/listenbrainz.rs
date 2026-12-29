@@ -179,8 +179,9 @@ pub async fn refresh(st: &AppState, kind: &str) -> Result<()> {
     Ok(())
 }
 
-/// Discovery songs that arrived: kept ones (hearted or rated 4+ by anyone, in a playlist that isn't a discovery one)
-/// move into Songs; the rest are deleted (only ever inside Discovery/), once no discovery playlist has them.
+/// Discovery songs that arrived: kept ones (hearted or rated 4+ by anyone, in a playlist of someone's own, not a
+/// discovery one or one of Conductor's mixes) move into Songs; the rest are deleted (only ever inside Discovery/), once
+/// no discovery playlist has them.
 async fn clean_up(st: &AppState) -> Result<()> {
     let rows: Vec<(String, String, Option<String>)> =
         sqlx::query_as("SELECT key, local_id, rel FROM request WHERE folder = ? AND local_id IS NOT NULL")
@@ -192,6 +193,7 @@ async fn clean_up(st: &AppState) -> Result<()> {
         let liked: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM annotation WHERE item_kind = 'track' AND item_id = ? AND (starred_at IS NOT NULL OR rating >= 4))
                   + (SELECT COUNT(*) FROM playlist_entry WHERE track_id = ? AND playlist_id NOT IN (SELECT playlist_id FROM discovery)
+                       AND playlist_id NOT IN (SELECT playlist_id FROM mix_playlist)
                        AND playlist_id NOT IN (SELECT value FROM setting WHERE key LIKE 'trial_playlist:%'))",
         )
         .bind(&local)
