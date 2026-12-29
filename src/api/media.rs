@@ -285,8 +285,18 @@ pub fn attachment(name: &str) -> String {
 /// as far as its gain says).
 pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, level: Option<crate::loudness::Applied>) -> Result<Reply, ApiError> {
     let offset = c.p.int("timeOffset").unwrap_or(0).max(0);
+    converted(&c.st, &c.headers, path, x, kbps, level, offset).await
+}
+
+/// A file as MP3, for a browser that can't play it (a share link's page).
+pub(super) async fn as_mp3(st: &AppState, h: &HeaderMap, path: &Path) -> Result<Reply, ApiError> {
+    let x = target("mp3").ok_or_else(|| ApiError::not_found("Format"))?;
+    converted(st, h, path, x, 256, None, 0).await
+}
+
+async fn converted(st: &AppState, h: &HeaderMap, path: &Path, x: Transcode, kbps: i64, level: Option<crate::loudness::Applied>, offset: i64) -> Result<Reply, ApiError> {
     let gain = level.map(|l| l.gain);
-    let conv = crate::transcode::convert(&c.st.cfg, &c.st.transcode_slots, path, x, kbps, gain, offset).await.map_err(|e| {
+    let conv = crate::transcode::convert(&st.cfg, &st.transcode_slots, path, x, kbps, gain, offset).await.map_err(|e| {
         let m = e.to_string();
         let http = if m.contains("busy") { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR };
         ApiError { http, ..ApiError::new(0, m) }
@@ -301,7 +311,7 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
             // from the cache: a plain file, so ranges (seeking) work
             // (its time is when it was last sent; its name says which song, as it is now, at what quality)
             let version = file.file_name().map(|n| format!("\"{}\"", n.to_string_lossy()));
-            let resp = send_file(&file, &c.headers, &[], version).await;
+            let resp = send_file(&file, h, &[], version).await;
             let (mut parts, body) = resp.into_parts();
             parts.headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(x.content_type));
             for (k, v) in [Some(&mark), levelled.as_ref()].into_iter().flatten() {

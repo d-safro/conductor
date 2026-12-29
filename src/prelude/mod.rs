@@ -180,6 +180,8 @@ pub struct Wizard<'a> {
     pub ui: &'a mut dyn Ui,
     pub f: Flags,
     pub d: Draft,
+    /// a new server: there were no settings before this run
+    fresh: bool,
     /// the downloader container to make: asked for in the downloads step, written in the VPN step (inside a VPN)
     /// or at the end (on its own)
     make: Option<Downloader>,
@@ -274,7 +276,7 @@ pub async fn run_with(config_path: Option<PathBuf>, args: &[&str], ui: &mut dyn 
     {
         d.set("data_dir", dir.to_string_lossy().to_string());
     }
-    let mut w = Wizard { ui, f, d, make: None, ports: HashSet::new(), drives, downloads_near: None };
+    let mut w = Wizard { ui, f, d, fresh, make: None, ports: HashSet::new(), drives, downloads_near: None };
     w.ui.say("Prelude: setting up Conductor.");
     if !fresh {
         w.ui.say(&format!("Your settings: {} (the current values are the defaults; Enter keeps them).", w.d.path.display()));
@@ -415,23 +417,18 @@ impl Wizard<'_> {
                 self.ui.say("  so while it's unplugged your songs stay in the library instead of looking deleted.");
             }
             let sentinel = self.ask_or("sentinel", "A file that must be in it for the drive to count as connected (Enter: none)", cur_sentinel, if unplug.is_some() { ".library-id" } else { "" });
-            let mut t = Table::new();
-            t.insert("name".into(), (if i == 0 { "Music".to_string() } else { format!("Music {}", i + 1) }).into());
-            t.insert("path".into(), path.clone().into());
-            if !sentinel.is_empty() {
-                if !p.join(&sentinel).exists() && self.ui.yes(&format!("{sentinel} isn't there yet; make it now?"), unplug.is_some()) {
-                    let _ = std::fs::write(p.join(&sentinel), b"conductor\n");
-                }
-                t.insert("sentinel".into(), sentinel.into());
+            if !sentinel.is_empty() && !p.join(&sentinel).exists() && self.ui.yes(&format!("{sentinel} isn't there yet; make it now?"), unplug.is_some()) {
+                let _ = std::fs::write(p.join(&sentinel), b"conductor\n");
             }
-            libs.push(toml::Value::Table(t));
+            libs.push((path, sentinel));
             i += 1;
             if self.ui.auto() && i >= wanted.len() {
                 break;
             }
         }
         if !libs.is_empty() {
-            self.d.set("libraries", toml::Value::Array(libs));
+            let had = self.d.cfg.get("libraries").and_then(|l| l.as_array()).into_iter().flatten().filter_map(|l| l.as_table().cloned()).collect();
+            self.d.set("libraries", toml::Value::Array(music_folders(had, libs)));
         }
         Ok(())
     }
@@ -527,7 +524,12 @@ impl Wizard<'_> {
         if !explicit_config {
             self.settle(PathBuf::from(&data).join("config.toml"))?;
         }
-        let listen = self.ask_or("listen", "Address and port for the apps", self.d.str("listen"), "0.0.0.0:4533");
+        // a new server is for the devices at home; one that's there stays as open as it is until you say otherwise
+        let now = self.d.str("listen").or_else(|| (!self.fresh).then(|| self.listen()));
+        if now.as_deref().is_some_and(local_only) {
+            self.ui.say("  It answers on this computer only now: 0.0.0.0 in place of 127.0.0.1 lets the devices on your network reach it.");
+        }
+        let listen = self.ask_or("listen", "Address and port for the apps", now, "0.0.0.0:4533");
         match listen.parse::<std::net::SocketAddr>() {
             Ok(a) => {
                 if std::net::TcpListener::bind(a).is_err() {
@@ -557,6 +559,7 @@ impl Wizard<'_> {
         let was = std::mem::replace(&mut self.d.path, p.clone());
         if p != was && p.is_file() {
             // settings there from before: what isn't answered here stays as it is in them
+            self.fresh = false;
             let there = Draft::load(&p)?;
             for (k, v) in there.cfg {
                 self.d.cfg.entry(k).or_insert(v);
@@ -730,6 +733,7 @@ impl Wizard<'_> {
             };
             let c = self.ui.choose("The downloader:", &["Inside a VPN (WireGuard; Linux with Docker)", "No VPN (this computer's own connection)"], def);
             if c == 1 {
+                self.no_proxy(false);
                 self.d.set("downloads_require_vpn", false); // no VPN: nothing to wait for
                 return Ok(()); // made on its own after this step
             }
@@ -766,6 +770,7 @@ impl Wizard<'_> {
             1 => self.vpn_gluetun().await?,
             2 => self.vpn_proxy().await?,
             _ => {
+                self.no_proxy(self.d.str("vpn").as_deref() == Some("proxy"));
                 self.d.set("vpn", "none");
                 self.d.set("downloads_require_vpn", false);
                 self.d.set("vpn_port_sync", false);
@@ -776,6 +781,18 @@ impl Wizard<'_> {
         let kill = self.ui.yes("Pause downloads whenever the VPN is down (never use the open connection)?", def);
         self.d.set("downloads_require_vpn", kill);
         Ok(())
+    }
+
+    /// "No VPN": the proxy goes too (Conductor uses it whatever `vpn` says). Only when you say so, unless it's what
+    /// was chosen here before (`sure`).
+    fn no_proxy(&mut self, sure: bool) {
+        let Some(url) = self.d.str("proxy") else { return };
+        if sure
+            || self.ui.yes(&format!("A proxy is set for Conductor's own download traffic ({}): take it out too?", crate::net::redact(&url)), false)
+        {
+            self.d.unset("proxy");
+            self.d.unset("proxy_metadata");
+        }
     }
 
     async fn report_check(&mut self) -> Option<bool> {
@@ -966,8 +983,14 @@ impl Wizard<'_> {
             self.d.set("vpn_port_sync", pf);
         }
         if self.ui.yes("Start it now (docker compose up -d)?", self.f.has("start")) {
-            gluetun::start(&setup.dir)?;
-            if with_vpn {
+            // (what was answered is kept, and the other steps come: it can be started once Docker runs, or the key is right)
+            if let Err(e) = gluetun::start(&setup.dir) {
+                self.ui.say(&format!("  ✗ {e:#}"));
+                if with_vpn {
+                    self.ui.say("    docker logs conductor-gluetun says why, if it got that far (a wrong VPN key or address: conductor setup vpn)");
+                }
+                self.ui.say(&format!("  Your answers are kept. Start it later: cd {} && docker compose up -d --build", setup.dir.display()));
+            } else if with_vpn {
                 self.ui.say("  waiting for the tunnel…");
                 if gluetun::wait_healthy(120) {
                     self.ui.say(if gluetun::dns_works(&setup.dir) { "  ✓ the tunnel is up and names resolve through it" } else { "  ✗ the tunnel is up but names don't resolve" });
@@ -1056,9 +1079,16 @@ impl Wizard<'_> {
         self.d.str("data_dir").map(PathBuf::from).unwrap_or_else(config::default_data_dir)
     }
 
+    /// The address Conductor listens on with these settings: the environment's (the Docker image's), the one set, or
+    /// the default, this computer only.
+    fn listen(&self) -> String {
+        let env = config::var("LISTEN").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        env.or_else(|| self.d.str("listen")).unwrap_or_else(|| Config::default().listen.to_string())
+    }
+
     /// Conductor's address as the services' containers reach it, and whether they can (it must listen beyond 127.0.0.1).
     fn conductor_from_docker(&self) -> (String, bool) {
-        let listen = self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into());
+        let listen = self.listen();
         let port = listen.rsplit(':').next().unwrap_or("4533").to_string();
         (format!("http://host.docker.internal:{port}"), !local_only(&listen))
     }
@@ -1108,23 +1138,35 @@ impl Wizard<'_> {
             }
         }
         // ListenBrainz
-        let on = self.d.str("listenbrainz_token").is_some() || self.f.get("listenbrainz-token").is_some();
+        let on = self.d.str("listenbrainz_token").or_else(|| self.d.str("listenbrainz_user")).is_some() || self.f.get("listenbrainz-token").is_some();
         if self.ui.yes("ListenBrainz (plays sent there, its discovery playlists)?", on) {
             let tok = self.secret_or("listenbrainz-token", "LISTENBRAINZ_TOKEN", "Your ListenBrainz token (listenbrainz.org/settings)", self.d.str("listenbrainz_token"));
-            let base = self.d.str("listenbrainz_url").unwrap_or_else(|| Config::default().listenbrainz_url);
-            let r = http().get(format!("{}/1/validate-token", base.trim_end_matches('/'))).header("Authorization", format!("Token {tok}")).send().await;
-            let ok = match r {
-                Ok(r) => r.json::<Value>().await.map(|v| v["valid"] == true).unwrap_or(false),
-                Err(_) => false,
-            };
-            self.say_check("ListenBrainz", ok);
-            self.d.set("listenbrainz_token", tok);
+            if tok.is_empty() {
+                self.ui.say("  ! no token: plays aren't sent there");
+                self.d.unset("listenbrainz_token");
+            } else {
+                let base = self.d.str("listenbrainz_url").unwrap_or_else(|| Config::default().listenbrainz_url);
+                let r = http().get(format!("{}/1/validate-token", base.trim_end_matches('/'))).header("Authorization", format!("Token {tok}")).send().await;
+                let ok = match r {
+                    Ok(r) => r.json::<Value>().await.map(|v| v["valid"] == true).unwrap_or(false),
+                    Err(_) => false,
+                };
+                self.say_check("ListenBrainz", ok);
+                self.d.set("listenbrainz_token", tok);
+            }
+        } else {
+            self.d.unset("listenbrainz_token");
+            self.d.unset("listenbrainz_user");
         }
         // Last.fm (Transpose by user name; with the shared secret, everyone can link their Last.fm to scrobble there)
         let on = self.d.str("lastfm_api_key").is_some() || self.f.get("lastfm-key").is_some();
         if self.ui.yes("A Last.fm API key (to bring in Last.fm scrobbles, and scrobble there)?", on) {
             let key = self.secret_or("lastfm-key", "LASTFM_API_KEY", "Last.fm API key (last.fm/api/account/create)", self.d.str("lastfm_api_key"));
-            self.d.set("lastfm_api_key", key);
+            if key.is_empty() {
+                self.d.unset("lastfm_api_key");
+            } else {
+                self.d.set("lastfm_api_key", key);
+            }
             let secret = self.secret_or(
                 "lastfm-secret",
                 "LASTFM_SECRET",
@@ -1136,6 +1178,9 @@ impl Wizard<'_> {
             } else {
                 self.d.set("lastfm_secret", secret.trim().to_string());
             }
+        } else {
+            self.d.unset("lastfm_api_key");
+            self.d.unset("lastfm_secret");
         }
         // AudioMuse
         let c = self.how("AudioMuse-AI (songs that sound alike; it listens to each song once)?", "audiomuse", self.d.str("audiomuse_url").is_some() || self.f.get("audiomuse-url").is_some());
@@ -1234,10 +1279,17 @@ impl Wizard<'_> {
         let on = self.d.str("jam_public_url").is_some() || self.f.get("jam-public-url").is_some();
         if self.ui.yes("Ensemble: let friends join a Jam (and open share links) from the internet?", on) {
             let url = self.ask_or("jam-public-url", "The guest page's public address (https://…)", self.d.str("jam_public_url"), "");
-            if !url.starts_with("https://") {
-                self.ui.say("  ! not https: friends' browsers may warn");
+            if url.is_empty() {
+                self.ui.say("  ! no address: Jam and share links stay off");
+                self.d.unset("jam_public_url");
+            } else {
+                if !url.starts_with("https://") {
+                    self.ui.say("  ! not https: friends' browsers may warn");
+                }
+                self.d.set("jam_public_url", url);
             }
-            self.d.set("jam_public_url", url);
+        } else {
+            self.d.unset("jam_public_url");
         }
         // AI: off unless chosen
         let on = self.f.has("ai") || self.d.str("ollama_url").is_some();
@@ -1380,7 +1432,7 @@ impl Wizard<'_> {
             self.d.set("jam_listen", "127.0.0.1:4535");
             self.ui.say("  (the Jam listener was off; it's on again at 127.0.0.1:4535, and serves only Jam and share pages)");
         }
-        let app = local_addr(&self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into()));
+        let app = local_addr(&self.listen());
         let jam = local_addr(&self.d.str("jam_listen").unwrap_or_else(|| Config::default().jam_listen));
         (app, jam)
     }
@@ -1494,7 +1546,7 @@ impl Wizard<'_> {
         // at the address Conductor listens on; offered first only when Caddy is new (run again, the address you
         // have now is the one you chose)
         let had_caddy = stack::has_part(dir, "caddy");
-        let listen = self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into());
+        let listen = self.listen();
         if !local_only(&listen) {
             let port = listen.rsplit(':').next().unwrap_or("4533").to_string();
             let docker = stack::has_part(dir, "audiomuse");
@@ -1741,15 +1793,16 @@ impl Wizard<'_> {
         let libs: Vec<String> = self.d.cfg.get("libraries").and_then(|l| l.as_array()).into_iter().flatten()
             .filter_map(|l| l.get("path").and_then(|p| p.as_str()).map(String::from)).collect();
         let vpn = self.d.str("vpn").unwrap_or_else(|| "none".into());
+        let listen = self.listen();
         let lines = [
             format!("Settings: {} (secrets apart, in secrets.toml)", self.d.path.display()),
             format!("Music: {}", if libs.is_empty() { "none yet".into() } else { libs.join(", ") }),
-            format!("Address: {}", self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into())),
+            format!("Address: {listen}{}", if local_only(&listen) { " (this computer only; conductor setup server changes it)" } else { "" }),
             format!("Stagehand (downloads): {}", if set(&self.d, "slskd_url") { "on" } else { "off" }),
             format!("VPN for downloads: {vpn}{}", if self.d.bool("downloads_require_vpn") == Some(true) { ", downloads pause while it's down" } else { "" }),
             format!("From outside (Jam, share links): {}", self.d.str("jam_public_url").unwrap_or_else(|| "not set up".into())),
             format!("Also: {}", {
-                let also: Vec<&str> = [("lidarr_url", "Lidarr"), ("listenbrainz_token", "ListenBrainz"), ("audiomuse_url", "AudioMuse"), ("songid_url", "Pitch"), ("mixinfo_dir", "Metronome"), ("jam_public_url", "Ensemble"), ("ollama_url", "AI")]
+                let also: Vec<&str> = [("lidarr_url", "Lidarr"), ("listenbrainz_token", "ListenBrainz"), ("lastfm_api_key", "Last.fm"), ("audiomuse_url", "AudioMuse"), ("songid_url", "Pitch"), ("mixinfo_dir", "Metronome"), ("jam_public_url", "Ensemble"), ("ollama_url", "AI")]
                     .iter()
                     .filter(|(k, _)| set(&self.d, k))
                     .map(|(_, n)| *n)
@@ -1763,6 +1816,38 @@ impl Wizard<'_> {
         }
         self.ui.say("  Change any part later: conductor setup (or conductor setup vpn, …)");
     }
+}
+
+/// The `libraries` for the folders answered (path, sentinel): the entry that's there, with its name and what else is
+/// set in it, else a new one. An answer in the place of a folder that's gone from the list is that one, moved (its
+/// songs keep their ids by its name: `library::ensure_libraries`).
+fn music_folders(had: Vec<Table>, answers: Vec<(String, String)>) -> Vec<toml::Value> {
+    let mut had: Vec<Option<Table>> = had.into_iter().map(Some).collect();
+    let text = |t: &Table, k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let mut own: Vec<Option<Table>> = answers
+        .iter()
+        .map(|(path, _)| had.iter_mut().find(|h| h.as_ref().is_some_and(|t| crate::library::same_root(&text(t, "path"), path)))?.take())
+        .collect();
+    for (o, h) in own.iter_mut().zip(&mut had).filter(|(o, _)| o.is_none()) {
+        *o = h.take();
+    }
+    let mut names: HashSet<String> = own.iter().flatten().map(|t| text(t, "name")).collect();
+    let mut out = vec![];
+    for (i, ((path, sentinel), own)) in answers.into_iter().zip(own).enumerate() {
+        let mut t = own.unwrap_or_else(|| {
+            let name = (i + 1..).map(|n| if n == 1 { "Music".to_string() } else { format!("Music {n}") }).find(|n| !names.contains(n)).unwrap_or_default();
+            names.insert(name.clone());
+            Table::from_iter([("name".to_string(), name.into())])
+        });
+        t.insert("path".into(), path.into());
+        if sentinel.is_empty() {
+            t.remove("sentinel");
+        } else {
+            t.insert("sentinel".into(), sentinel.into());
+        }
+        out.push(toml::Value::Table(t));
+    }
+    out
 }
 
 /// Where a proxy on this computer reaches a listener: "0.0.0.0:4533" (every address) is 127.0.0.1:4533.

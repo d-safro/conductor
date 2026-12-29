@@ -470,10 +470,12 @@ pub fn caddy_current(dir: &Path) -> (Option<String>, Option<String>, Option<Stri
 
 /// Caddy: HTTPS on your domain, in front of Conductor (and its Jam listener).
 pub fn caddy(dir: &Path, c: &Caddy) -> Result<()> {
+    let file = caddyfile(c);
     let yaml = format!(
         "# Caddy: Conductor at https://{domain}, with certificates from Let's Encrypt (renewed by itself).
 # It shares this computer's network (so it reaches Conductor at 127.0.0.1): it listens on ports 80 and 443 of
 # every address, and those two are what to forward on your router. Its settings: caddy/Caddyfile.
+# (The label is made from that file: with another domain in it, `docker compose up -d` starts Caddy again, with it.)
 services:
   caddy:
     image: caddy:2
@@ -483,15 +485,18 @@ services:
       - ./caddy/Caddyfile:/etc/caddy/Caddyfile{ro}
       - ./caddy/data:/data{z}
       - ./caddy/config:/config{z}
+    labels:
+      conductor.caddyfile: \"{mark}\"
     restart: unless-stopped
 ",
+        mark = crate::db::stable_id("caddyfile", &file),
         domain = c.domain,
         ro = opts(true),
         z = opts(false),
     );
     std::fs::create_dir_all(dir.join("caddy/data"))?;
     std::fs::create_dir_all(dir.join("caddy/config"))?;
-    write_part(dir, "caddy", &yaml, &[("Caddyfile", &caddyfile(c))])
+    write_part(dir, "caddy", &yaml, &[("Caddyfile", &file)])
 }
 
 /// A Cloudflare Tunnel: cloudflared connects out to Cloudflare, which sends your hostname's visitors through it.

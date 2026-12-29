@@ -176,13 +176,15 @@ pub fn restore(cfg: &Config, zip_path: &Path, force: bool) -> Result<Restored> {
         let mut moved: Vec<(PathBuf, PathBuf)> = vec![];
         for p in moving.into_iter().filter(|p| p.exists()) {
             let to = aside.join(p.file_name().map(|n| n.to_owned()).unwrap_or_default());
-            if let Err(e) = rename_patiently(&p, &to) {
+            if let Err(e) = move_file(&p, &to) {
                 // put back what was moved: all or nothing
                 for (from, to) in moved.iter().rev() {
-                    let _ = rename_patiently(to, from);
+                    let _ = move_file(to, from);
                 }
                 let _ = std::fs::remove_dir(&aside);
-                return Err(anyhow::Error::new(e).context(format!("moving {} aside (is Conductor still running?)", p.display())));
+                // (only Windows won't move a file that's open)
+                let why = if cfg!(windows) { " (is Conductor still running?)" } else { "" };
+                return Err(anyhow::Error::new(e).context(format!("moving {} aside{why}", p.display())));
             }
             moved.push((p, to));
         }
@@ -255,6 +257,27 @@ fn with_data_dir(text: &str, data_dir: &Path) -> String {
     out
 }
 
+/// Can't be renamed there, however long it's tried: it's on another disk, or a file mounted by itself (into a
+/// container).
+fn not_by_rename(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{CrossesDevices, ResourceBusy};
+    e.kind() == CrossesDevices || cfg!(unix) && e.kind() == ResourceBusy
+}
+
+/// Move a file, by copying it where a rename can't. One mounted by itself can't be taken away: it's left empty.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match rename_patiently(from, to) {
+        Err(e) if not_by_rename(&e) && from.is_file() => {}
+        r => return r,
+    }
+    let had = to.exists();
+    let moved = std::fs::copy(from, to).and_then(|_| std::fs::remove_file(from).or_else(|_| std::fs::write(from, "")));
+    if moved.is_err() && !had {
+        let _ = std::fs::remove_file(to);
+    }
+    moved
+}
+
 /// A rename, tried for a few seconds: on Windows a file another program just let go of (or a virus scanner is
 /// reading) can't be moved for a moment.
 fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -262,7 +285,7 @@ fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
     loop {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) if tries < 25 && e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e) if tries < 25 && e.kind() != std::io::ErrorKind::NotFound && !not_by_rename(&e) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(200));
             }

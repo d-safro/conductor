@@ -505,6 +505,45 @@ async fn podium_fixes_details_too() {
     assert_eq!(http.get(api("tags/nope")).send().await.unwrap().status(), 404);
 }
 
+/// The Undo beside "Changed 3 songs." took back only the song the album was changed from.
+#[tokio::test]
+async fn podium_undoes_an_albums_change_in_all_its_songs() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let post = |p: String, b: Value| {
+        let r = http.post(format!("{}/admin/api/{p}", s.base)).header("X-Conductor", "1").json(&b).send();
+        async move { r.await.unwrap().json::<Value>().await.unwrap() }
+    };
+    post("login".into(), json!({ "username": USER, "password": PASS })).await;
+    let (one, two) = (s.id("Alpha/First/01 One.flac").await, s.id("Alpha/First/02 Two.flac").await);
+    let file = |n: &str| {
+        let f = s.file(&format!("Alpha/First/{n}.flac"));
+        (f.title, f.album, f.year)
+    };
+    let album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].clone();
+    // a title fixed before that change isn't part of it
+    post(format!("tags/{two}"), json!({ "tags": { "title": "Second" } })).await;
+    let was = (file("01 One"), file("02 Two"));
+
+    let r = post(format!("tags/{one}"), json!({ "tags": { "title": "Uno", "album": "Wrong Name", "year": "1999" }, "wholeAlbum": true })).await;
+    assert_eq!(r["changed"], 2, "{r}");
+    assert_eq!((file("02 Two").1.as_str(), file("02 Two").2), ("Wrong Name", Some(1999)));
+    let r = post("tags/undo".into(), json!({ "songs": r["undo"] })).await;
+    assert_eq!((r["back"].as_i64(), r["songs"].as_i64()), (Some(2), Some(2)), "{r}");
+    assert_eq!((file("01 One"), file("02 Two")), was);
+    for id in [&one, &two] {
+        assert_eq!(s.ok("getSong", &[("id", id)]).await["song"]["albumId"], album);
+    }
+    // that title can still be taken back by itself
+    let left: Vec<String> = sqlx::query_scalar("SELECT track_id FROM tag_edit").fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(left, std::slice::from_ref(&two));
+    post(format!("tags/{two}/undo"), json!({})).await;
+    assert_eq!(file("02 Two").0, "Two");
+}
+
 /// The answers' shapes, recorded in docs/api/shapes/ and checked as tests/api.rs's `contract` module does (a field
 /// may be added, never dropped or retyped). Record: CONDUCTOR_BLESS=1 cargo test --test tags.
 mod contract {

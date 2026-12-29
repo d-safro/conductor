@@ -67,6 +67,7 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/songs", get(song_search))
         .route("/admin/api/tags", get(tag_problems))
         .route("/admin/api/tags/{id}", get(tag_song).post(tag_set))
+        .route("/admin/api/tags/undo", post(tag_undo_change))
         .route("/admin/api/tags/{id}/suggest", get(tag_suggest))
         .route("/admin/api/tags/{id}/undo", post(tag_undo))
         .route("/admin/api/tags/{id}/ignore", post(tag_ignore))
@@ -552,7 +553,7 @@ async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>,
     match tags::to_its_end(async move { tags::set(&st, &u.name, &id, &patch, b.whole_album).await }).await {
         Ok(done) => {
             let note = if done.kept_here > 0 { format!("The file couldn't be written ({}), so the change is kept on the server", done.why) } else { String::new() };
-            Json(json!({ "ok": true, "changed": done.ids.len(), "keptOnServer": done.kept_here, "note": note })).into_response()
+            Json(json!({ "ok": true, "changed": done.ids.len(), "keptOnServer": done.kept_here, "note": note, "undo": done.songs })).into_response()
         }
         Err(r) => tag_refused(r),
     }
@@ -562,6 +563,29 @@ async fn tag_undo(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>
     let u = need_admin!(st, h, true);
     match tags::to_its_end(async move { tags::undo(&st, &u.name, &id).await }).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(r) => tag_refused(r),
+    }
+}
+
+#[derive(Deserialize)]
+struct UndoChange {
+    /// `undo` of the change's answer: its songs, and what was changed in each
+    songs: Vec<(String, Vec<String>)>,
+}
+
+/// Take a change back in every song it was made in (an album's).
+async fn tag_undo_change(State(st): State<Shared>, h: HeaderMap, Json(b): Json<UndoChange>) -> Response {
+    let u = need_admin!(st, h, true);
+    let all = b.songs.len();
+    match tags::to_its_end(async move { tags::undo_change(&st, &u.name, &b.songs).await }).await {
+        Ok((back, why)) => {
+            let note = match why {
+                Some(tags::Refusal::Conflict(m) | tags::Refusal::Bad(m)) => m,
+                Some(_) => "the others couldn't be found or written".into(),
+                None => String::new(),
+            };
+            Json(json!({ "ok": true, "songs": all, "back": back, "note": note })).into_response()
+        }
         Err(r) => tag_refused(r),
     }
 }
@@ -983,9 +1007,10 @@ fn config_file(st: &Shared) -> std::path::PathBuf {
     st.cfg.config_path.clone().unwrap_or_else(|| st.cfg.data_dir.join("config.toml"))
 }
 
-/// Set by the environment (CONDUCTOR_<NAME>, or the old MAESTRO_<NAME>), which wins over the files.
+/// Set by the environment (CONDUCTOR_<NAME>, or the old MAESTRO_<NAME>), which wins over the files. A blank one isn't
+/// set, but for `jam_listen` (no Jam listener), as `Config::load` reads them.
 fn from_env(name: &str) -> bool {
-    ["CONDUCTOR_", "MAESTRO_"].iter().any(|p| std::env::var(format!("{p}{}", name.to_uppercase())).is_ok_and(|v| !v.trim().is_empty()))
+    ["CONDUCTOR_", "MAESTRO_"].iter().any(|p| std::env::var(format!("{p}{}", name.to_uppercase())).is_ok_and(|v| !v.trim().is_empty() || name == "jam_listen"))
 }
 
 async fn settings(State(st): State<Shared>, h: HeaderMap) -> Response {

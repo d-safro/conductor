@@ -483,16 +483,25 @@ function setRepeat(r) {
 }
 function refreshQueueView() { if (location.hash === '#/queue') { const y = scrollY; $('view').innerHTML = VIEWS.queue(); scrollTo(0, y) } }
 
+let place = 0; // where the song in `au` is to start, until it's loaded (the next song's own takes its place)
+let want = false; // meant to be playing (a song that can't be played pauses `au` by itself)
+let mp3 = false; // the song in `au` is asked for converted
+let bad = 0; // songs that couldn't be played, one after another
+function source(at, converted) {
+  const p = { id: Q[I].id };
+  mp3 = converted;
+  if (mp3) { p.format = 'mp3'; p.maxBitRate = 320 }
+  au.src = url('stream', p);
+  place = lastT = at;
+  if (want) au.play().catch(() => {});
+}
 function load(play, at = 0) {
   const s = Q[I];
   if (!s) return;
-  const p = { id: s.id };
-  if (s.suffix && !NATIVE.test(s.suffix)) { p.format = 'mp3'; p.maxBitRate = 320 }
-  au.src = url('stream', p);
+  want = play;
+  played = 0; scrobbled = false;
+  source(at, !!s.suffix && !NATIVE.test(s.suffix));
   applyLevel();
-  if (at) au.addEventListener('loadedmetadata', () => { au.currentTime = at }, { once: true });
-  played = 0; lastT = at; scrobbled = false;
-  if (play) au.play().catch(() => {});
   nowPlaying(); save(); refreshQueueView();
   document.querySelectorAll('.song').forEach(r => r.classList.toggle('on', r.dataset.id === s.id));
 }
@@ -509,9 +518,15 @@ function prev() {
   I = I > 0 ? I - 1 : Q.length - 1;
   load(true);
 }
-const toggle = () => { if (!Q[I]) return; au.paused ? au.play().catch(() => {}) : au.pause() };
+function resume() {
+  if (!Q[I]) return;
+  want = true;
+  if (au.error) source(place || au.currentTime || 0, mp3); // (a player in error stays so until the song is loaded again)
+  else au.play().catch(() => {});
+}
+const toggle = () => { if (Q[I]) au.paused ? resume() : au.pause() };
 const dur = () => isFinite(au.duration) && au.duration > 0 ? au.duration : (Q[I] && Q[I].duration) || 0;
-function save() { store.set(QKEY, { q: Q, i: I, t: au.currentTime || 0, shuffle, repeat, orig: orig && orig.map(s => Q.indexOf(s)) }) }
+function save() { store.set(QKEY, { q: Q, i: I, t: place || au.currentTime || 0, shuffle, repeat, orig: orig && orig.map(s => Q.indexOf(s)) }) }
 
 function nowPlaying() {
   const s = Q[I];
@@ -557,7 +572,7 @@ function tick() {
 au.ontimeupdate = () => {
   tick();
   const t = au.currentTime, step = t - lastT;
-  if (step > 0 && step < 2) played += step;
+  if (step > 0 && step < 2) { played += step; bad = 0 }
   lastT = t;
   const s = Q[I], d = dur();
   if (s && !scrobbled && played >= Math.min(240, d ? d / 2 : 240)) {
@@ -567,20 +582,37 @@ au.ontimeupdate = () => {
   position();
 };
 au.onplay = () => {
+  want = true;
   $('play').firstChild.firstChild.setAttribute('href', '#i-pause');
   $('play').title = 'Pause (space)';
   if (Q[I] && played === 0) api('scrobble', { id: Q[I].id, submission: false }).catch(() => {});
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 };
 au.onpause = () => {
+  if (!au.error) want = false;
   $('play').firstChild.firstChild.setAttribute('href', '#i-play');
   $('play').title = 'Play (space)';
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
   save();
 };
 au.onended = () => next(true);
-au.onloadedmetadata = au.onseeked = () => { tick(); position(true) };
-au.onerror = () => { if (au.getAttribute('src')) toast("Couldn't play this song") };
+au.onloadedmetadata = () => { if (place) au.currentTime = place; place = 0; tick(); position(true) };
+au.onseeked = () => { tick(); position(true) };
+// A song this browser can't play as it is (its ending doesn't say: Apple Lossless is an .m4a too) is asked for as MP3;
+// one that can't be played that way either (its file is gone or damaged) is passed over. Not when it's the server that
+// can't be reached: then the song stays, and what's next too.
+au.onerror = async () => {
+  const s = Q[I], src = au.getAttribute('src');
+  if (!s || !src) return;
+  const at = place || au.currentTime || 0;
+  let up = true;
+  try { await api('ping') } catch (e) { up = e.code !== undefined }
+  if (Q[I] !== s || au.getAttribute('src') !== src) return; // another song by now
+  if (up && !mp3) return source(at, true);
+  toast(up ? `Couldn't play ${s.title}` : "Can't reach the server");
+  if (up && want && ++bad < Q.length && (I + 1 < Q.length || repeat === 1)) next(false);
+  else { want = false; au.pause() }
+};
 let lastPos = 0;
 function position(force) {
   if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
@@ -600,7 +632,7 @@ $('repeat').onclick = () => { setRepeat((repeat + 1) % 3); refreshQueueView() };
 
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession, set = (a, f) => { try { ms.setActionHandler(a, f) } catch {} };
-  set('play', () => au.play());
+  set('play', resume);
   set('pause', () => au.pause());
   set('previoustrack', prev);
   set('nexttrack', () => next(false));

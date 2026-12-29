@@ -397,6 +397,8 @@ async function loadImport() {
 async function showImport(id) {
   const b = await api(`import/${encodeURIComponent(id)}`);
   impOpen = id;
+  // its form is there already (a refresh): it isn't drawn anew, what's ticked and typed in it stays
+  if (b.status === 'preview' && $('impStart') && $('impStart').dataset.import === id) { $('impDetail').hidden = false; return; }
   const r = b.report || {}, f = r.found || {}, m = r.matched || {}, c = r.changes || {};
   const rows = [['Liked songs', f.liked, m.liked, c.hearts], ['Saved albums', f.albums, m.albums, c.albums], ['Followed artists', f.artists, m.artists, c.follows],
     ['Playlists', f.playlists, m.playlists, (c.playlistsNew || 0) + (c.playlistsUpdated || 0)], ['Playlist songs', f.playlistSongs, m.playlistSongs, ''],
@@ -412,7 +414,7 @@ async function showImport(id) {
     ${rows.length ? `<table><tr><th>What</th><th>Found</th><th>In your library</th><th>${done ? 'Changed' : 'Would change'}</th></tr>${rows.map((x) => `<tr><td>${x[0]}</td><td class="num">${x[1] ?? ''}</td><td class="num">${x[2] ?? ''}</td><td class="num">${x[3] ?? ''}</td></tr>`).join('')}</table>
     <p>${r.songsMatched ?? 0} of ${r.songs ?? 0} different songs are in your library (${pct(r.matchRate)}${by ? '; found by ' + esc(by) : ''}).
        ${c.playsAlreadyThere ? `${c.playsAlreadyThere} plays are already here and won't be added again.` : ''}</p>` : ''}
-    ${b.status === 'preview' ? `<form id="impStart"><fieldset style="border:0;padding:0"><legend>Bring in</legend>
+    ${b.status === 'preview' ? `<form id="impStart" data-import="${esc(b.id)}"><fieldset style="border:0;padding:0"><legend>Bring in</legend>
         ${KINDS.filter(([k]) => (f[k === 'playlists' ? 'playlists' : k] || 0) > 0 || (k === 'plays' && f.skips)).map(([k, label]) => `<label style="display:block"><input type="checkbox" name="k" value="${k}" checked> ${label}</label>`).join('')}
         <label style="display:block;margin-top:8px">Ask for (download) up to <input type="number" id="impAsk" min="0" max="500" value="0" style="width:5em"> of the ${r.missingTotal || 0} songs you don't have
           <span class="muted">(the most wanted first; ones not found show up under Pick by hand)</span></label></fieldset>
@@ -585,8 +587,10 @@ async function openFix(id, query) {
     if (fixOpen === mine) { fixSug = g; showSug(); }
   } catch (x) { if (fixOpen === mine && $('fixSug')) $('fixSug').innerHTML = `<p class="err">${esc(x.message)}</p>`; }
 }
-function fixSaid(r, id) {
-  $('fixOk').innerHTML = `${r.changed === 1 ? 'Changed.' : `Changed ${r.changed} songs.`} ${esc(r.note || '')} <button class="act" data-undo="${esc(id)}">Undo</button>`;
+let fixUndo = []; // the last change's songs, and what was changed in each (Undo beside it takes back all of them)
+function fixSaid(r) {
+  fixUndo = r.undo;
+  $('fixOk').innerHTML = `${r.changed === 1 ? 'Changed.' : `Changed ${r.changed} songs.`} ${esc(r.note || '')} <button class="act" data-undoall>Undo</button>`;
 }
 function showFound() {
   $('fixFound').innerHTML = !fixFound ? '' : fixFound.length ? '<table class="results">' + fixFound.map((x) =>
@@ -610,14 +614,14 @@ document.addEventListener('submit', async (e) => {
       if (!Object.keys(tags).length) { $('fixErr').textContent = 'Nothing was changed.'; return; }
       const id = fixOpen.id;
       const r = await api('tags/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ tags, wholeAlbum: whole }) });
-      fixSaid(r, id); fixFound = null; showFound();
+      fixSaid(r); fixFound = null; showFound();
       await openFix(id); loadFix();
     }
   } catch (x) { $('fixErr').textContent = x.message; }
 });
 document.addEventListener('click', async (e) => {
   const d = e.target.dataset || {};
-  if (!$('fix').contains(e.target) || !(d.kind !== undefined || d.fix || d.edit || d.fine || d.undo || d.use || d.close !== undefined || e.target.id === 'fixMore')) return;
+  if (!$('fix').contains(e.target) || !(d.kind !== undefined || d.fix || d.edit || d.fine || d.undo || d.undoall !== undefined || d.use || d.close !== undefined || e.target.id === 'fixMore')) return;
   $('fixErr').textContent = '';
   try {
     if (d.kind !== undefined) { fixIgnored = d.kind === 'ignored'; fixKind = fixIgnored ? '' : d.kind; fixCount = 50; await loadFix(); }
@@ -628,11 +632,18 @@ document.addEventListener('click', async (e) => {
     if (d.fix) {
       const x = fixSongs[+d.fix];
       e.target.disabled = true;
-      fixSaid(await api('tags/' + encodeURIComponent(x.id), { method: 'POST', body: JSON.stringify({ tags: x.fix }) }), x.id);
+      fixSaid(await api('tags/' + encodeURIComponent(x.id), { method: 'POST', body: JSON.stringify({ tags: x.fix }) }));
       if (fixOpen && fixOpen.id === x.id) await openFix(x.id);
       await loadFix();
     }
     if (d.fine) { await api(`tags/${encodeURIComponent(d.fine)}/ignore`, { method: 'POST', body: JSON.stringify({ on: d.on === 'true' }) }); await loadFix(); }
+    if (d.undoall !== undefined) {
+      e.target.disabled = true;
+      const r = await api('tags/undo', { method: 'POST', body: JSON.stringify({ songs: fixUndo }) });
+      $('fixOk').textContent = r.back === r.songs ? 'Changed back.' : `Changed ${r.back} of ${r.songs} songs back. ${r.note}`;
+      if (fixOpen && fixUndo.some(([id]) => id === fixOpen.id)) await openFix(fixOpen.id);
+      await loadFix();
+    }
     if (d.undo) {
       await api(`tags/${encodeURIComponent(d.undo)}/undo`, { method: 'POST' });
       $('fixOk').textContent = 'Changed back.';

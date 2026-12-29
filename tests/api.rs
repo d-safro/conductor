@@ -4879,7 +4879,9 @@ async fn setup_page_only_before_anyone_has_an_account() {
     let url = |p: &str| format!("{}{p}", s.base);
     let token = s.st.setup_token.clone();
     // someone has an account: closed, token or not
-    assert_eq!(s.http.get(url("/setup")).send().await.unwrap().status(), 404);
+    let shut = s.http.get(url("/setup")).send().await.unwrap();
+    assert_eq!(shut.status(), 404);
+    assert!(shut.text().await.unwrap().contains("Conductor is set up"));
     assert_eq!(s.http.get(url(&format!("/setup?token={token}"))).send().await.unwrap().status(), 404);
     // nobody yet: open from this computer
     sqlx::query("DELETE FROM user").execute(&s.st.db).await.unwrap();
@@ -4893,6 +4895,8 @@ async fn setup_page_only_before_anyone_has_an_account() {
     assert_eq!(rebound.status(), 404, "DNS rebinding: another site's name");
     let proxied = s.http.get(url("/setup")).header("X-Forwarded-For", "203.0.113.9").send().await.unwrap();
     assert_eq!(proxied.status(), 404, "passed on by a proxy on this computer");
+    let said = proxied.text().await.unwrap();
+    assert!(!said.contains("is set up") && said.contains("conductor setup link"), "it says how to get in: {said}");
     let rebound = s.http.post(url("/setup/api/admin")).header("Host", "evil.example").header("X-Conductor", "1")
         .json(&json!({ "name": "evil", "password": "longenough" })).send().await.unwrap();
     assert_eq!(rebound.status(), 404);
@@ -5660,6 +5664,11 @@ async fn shares_work_without_an_account() {
     let song = s.http.get(format!("{jam}/jam/s/{token}/stream/0")).header("range", "bytes=0-99").send().await.unwrap();
     assert_eq!(song.status(), 206);
     assert_eq!(song.bytes().await.unwrap().len(), 100);
+    // for a browser that can't play the file: as MP3
+    let song = s.http.get(format!("{jam}/jam/s/{token}/stream/0?as=mp3")).send().await.unwrap();
+    assert_eq!((song.status().as_u16(), song.headers()["content-type"].to_str().unwrap()), (200, "audio/mpeg"));
+    let mp3 = song.bytes().await.unwrap();
+    assert!(mp3.starts_with(b"ID3") || mp3.starts_with(&[0xff, 0xfb]), "{:?}", &mp3[..4]);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/cover/0")).send().await.unwrap().status(), 200);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/2")).send().await.unwrap().status(), 404, "only the shared songs");
     assert_eq!(s.ok("getShares", &[]).await["shares"]["share"][0]["visitCount"], 1);
@@ -5668,6 +5677,7 @@ async fn shares_work_without_an_account() {
     s.ok("updateShare", &[("id", &token), ("expires", "1000")]).await;
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/state")).send().await.unwrap().status(), 410);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/0")).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/0?as=mp3")).send().await.unwrap().status(), 404);
     s.ok("deleteShare", &[("id", &token)]).await;
     assert!(s.ok("getShares", &[]).await["shares"]["share"].as_array().unwrap().is_empty());
     assert_eq!(s.call("createShare", &[("id", "nope")]).await["error"]["code"], 70);
