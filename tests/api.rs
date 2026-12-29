@@ -3620,11 +3620,11 @@ fn slskds_incomplete_file_is_found() {
     // slskd now: under the person's name, their folders below, names made safe
     let theirs = put("some_one/@@abc/Music/AC_DC/Back in Black/01 Hells Bells.flac");
     let other = put("another/Stuff/01 Hells Bells.flac");
-    put("another/Stuff/02 Shoot to Thrill.flac");
+    let older = put("Stuff/02 Shoot to Thrill.flac");
     assert_eq!(part_file(tmp.path(), "some one", r"@@abc\Music\AC/DC\Back in Black\01 Hells Bells.flac"), Some(theirs));
     assert_eq!(part_file(tmp.path(), "another", r"Stuff\01 Hells Bells.flac"), Some(other));
-    // an older slskd: under the last folder only. Found when it's the only one of that name
-    assert!(part_file(tmp.path(), "third", r"Stuff\02 Shoot to Thrill.flac").is_some());
+    // an older slskd: under the last folder only
+    assert_eq!(part_file(tmp.path(), "third", r"Music\Stuff\02 Shoot to Thrill.flac"), Some(older));
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\01 Hells Bells.flac"), None, "two of that name, neither theirs");
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\09 Not There.flac"), None);
 }

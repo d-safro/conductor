@@ -477,9 +477,12 @@ fn plain(name: &str) -> String {
 
 /// A download's file in slskd's incomplete folder. slskd puts it at `<the person>/<their folders>/<the file>`
 /// (older versions: `<the last folder>/<the file>`), with names made safe for the filesystem: it's found by its
-/// name, under that person's folder when several have one of that name.
+/// name, under that person's folder, or else in a folder at the top named as theirs is. One of that name anywhere
+/// else is someone else's: another song, or what an earlier person left of this one.
 pub fn part_file(incomplete: &Path, user: &str, remote: &str) -> Option<PathBuf> {
-    let name = plain(remote.rsplit(['\\', '/']).next()?);
+    let mut path = remote.rsplit(['\\', '/']);
+    let name = plain(path.next()?);
+    let folder = path.next().map(plain);
     let user = plain(user);
     let mut found: Vec<PathBuf> = walkdir::WalkDir::new(incomplete)
         .max_depth(16)
@@ -488,14 +491,15 @@ pub fn part_file(incomplete: &Path, user: &str, remote: &str) -> Option<PathBuf>
         .filter(|e| e.file_type().is_file() && plain(&e.file_name().to_string_lossy()) == name)
         .map(|e| e.into_path())
         .collect();
-    let theirs = |p: &PathBuf| {
-        p.strip_prefix(incomplete).ok().and_then(|p| p.components().next()).is_some_and(|c| plain(&c.as_os_str().to_string_lossy()) == user)
+    // under their name (best in the folder it has there), or in a folder at the top of that name
+    let fits = |p: &PathBuf| {
+        let above = p.strip_prefix(incomplete).ok().and_then(Path::parent);
+        let above: Vec<String> = above.into_iter().flat_map(Path::components).map(|c| plain(&c.as_os_str().to_string_lossy())).collect();
+        let (theirs, named) = (above.first() == Some(&user), above.last() == folder.as_ref());
+        (theirs || (above.len() == 1 && named)).then_some((theirs, named))
     };
-    match found.iter().position(theirs) {
-        Some(i) => Some(found.swap_remove(i)),
-        None if found.len() == 1 => found.pop(),
-        None => None,
-    }
+    let (i, _) = found.iter().enumerate().filter_map(|(i, p)| Some((i, fits(p)?))).max_by_key(|x| x.1)?;
+    Some(found.swap_remove(i))
 }
 
 /// The song's Soulseek download, when one is under way: (the person, their file).

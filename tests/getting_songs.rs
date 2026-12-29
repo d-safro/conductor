@@ -680,3 +680,30 @@ async fn hearted_then_played_is_downloaded_once() {
     let downloads: Vec<&str> = log.lines().filter(|l| l.contains(" -x ") || l.contains(" --print ")).collect();
     assert_eq!(downloads.len(), 1, "{downloads:#?}");
 }
+
+// ───────────── a song heard as it arrives ─────────────
+
+#[test]
+fn someone_elses_file_of_the_same_name_isnt_played() {
+    use conductor::catalog::instant::part_file;
+    let tmp = tempfile::tempdir().unwrap();
+    let put = |rel: &str| {
+        let p = tmp.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        p
+    };
+    // the only one of that name, but another person's (or for another album, where an older slskd puts them by folder)
+    put("u2/Share/Other Album/01 - Intro.flac");
+    put("Another Album/02 - Outro.flac");
+    let older = put("Mine/03 - Middle.flac");
+    let top = put("u1/04 - Loose.flac");
+    put("u1/Music/Another Album/05 - Reprise.flac");
+    let mine = put("u1/Music/Mine/05 - Reprise.flac");
+    let part = |user: &str, file: &str| part_file(tmp.path(), user, file);
+    assert_eq!(part("u1", r"Music\Mine\01 - Intro.flac"), None);
+    assert_eq!(part("u1", r"Music\Mine\02 - Outro.flac"), None);
+    assert_eq!(part("u1", r"Music\Mine\03 - Middle.flac"), Some(older));
+    assert_eq!(part("u1", "04 - Loose.flac"), Some(top));
+    assert_eq!(part("u1", r"Music\Mine\05 - Reprise.flac"), Some(mine));
+}
