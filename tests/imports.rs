@@ -41,6 +41,25 @@ fn tone(path: &Path, title: &str, artist: &str, album: &str) {
     assert!(ok, "ffmpeg failed for {}", path.display());
 }
 
+/// A service on a local port: `answer(path, query)` is the status and the JSON.
+async fn stand_in<F: Future<Output = (u16, Value)> + Send>(answer: impl Fn(String, String) -> F + Clone + Send + Sync + 'static) -> String {
+    use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let answer = answer.clone();
+        async move {
+            let (status, v) = answer(req.uri().path().to_string(), req.uri().query().unwrap_or("").to_string()).await;
+            match v.as_str() {
+                Some(html) => (StatusCode::from_u16(status).unwrap(), axum::response::Html(html.to_string())).into_response(),
+                None => (StatusCode::from_u16(status).unwrap(), axum::Json(v)).into_response(),
+            }
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
 /// (title, artist, album, seconds)
 type T = (&'static str, &'static str, &'static str, i64);
 const AB: &[T] = &[("One", "Alpha", "A", 100), ("Two", "Alpha", "A", 100)];
@@ -186,6 +205,40 @@ fn spotify_lists(l: &[(&str, &str, Vec<Value>)]) -> String {
 
 fn names(l: &[(String, Vec<String>)]) -> Vec<&str> {
     l.iter().map(|x| x.0.as_str()).collect()
+}
+
+/// Deezer knowing one song, "Wanted" by Nobody (its id is 7).
+async fn deezer_with_wanted() -> String {
+    stand_in(async |path: String, _| {
+        let t = json!({ "id": 7, "title": "Wanted", "artist": { "name": "Nobody" }, "album": { "title": "Y" }, "duration": 100 });
+        match path.as_str() {
+            "/search/track" => (200, json!({ "data": [t] })),
+            "/track/7" => (200, t),
+            _ => (200, json!({})),
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_song_asked_for_joins_every_playlist_it_is_in() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dz = deezer_with_wanted().await;
+    let s = state(&[AB[0], AB[1], ("The file that came", "Nobody", "Y", 100)], |c| {
+        c.deezer_url = dz;
+        c.catalog = true;
+    })
+    .await;
+    let (one, two, wanted) = (|| item("One", "Alpha", "A", 1), || item("Two", "Alpha", "A", 2), || item("Wanted", "Nobody", "Y", 9));
+    let export = spotify_lists(&[("Road", "", vec![one(), wanted(), two()]), ("Summer", "", vec![wanted(), one()]), ("Without", "", vec![two()])]);
+    s.export(&[("Playlist1.json", &export)], Options { ask_missing: 10, ..Options::default() }).await;
+    s.arrives("dz-t-7", "The file that came").await;
+    let has = |l: Vec<String>| l.iter().any(|t| t == "The file that came");
+    assert!(has(s.songs_of("Road").await), "Road");
+    assert!(has(s.songs_of("Summer").await), "Summer");
+    assert!(!has(s.songs_of("Without").await));
 }
 
 #[tokio::test]

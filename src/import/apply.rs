@@ -898,7 +898,8 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             sqlx::query("INSERT OR REPLACE INTO import_song (song_key, request_key) VALUES (?, ?)").bind(m.song.key()).bind(&key).execute(db).await?;
             request_of.insert(m.song.key(), key.clone());
             let existed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(&key).fetch_one(db).await?;
-            let pl = m.lists.first().and_then(|n| list_ids.get(*n)).map(String::as_str);
+            let mut lists = m.lists.iter().filter_map(|n| list_ids.get(*n)).map(String::as_str);
+            let pl = lists.next();
             let asked = if m.of_album && !m.liked && pl.is_none() {
                 crate::catalog::ask_for_album(st, &key, user).await?
             } else if opts.auto {
@@ -906,6 +907,16 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             } else {
                 crate::catalog::ask(st, &key, user, m.liked, pl, false).await?
             };
+            if asked {
+                // it joins each of its playlists when it arrives
+                for pl in lists {
+                    if opts.auto {
+                        crate::catalog::ask_synced(st, &key, user, false, Some(pl), None).await?;
+                    } else {
+                        crate::catalog::ask(st, &key, user, false, Some(pl), false).await?;
+                    }
+                }
+            }
             if asked && existed == 0 {
                 record(db, batch, "request", &key, None).await?;
                 c.requests += 1;
