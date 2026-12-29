@@ -337,7 +337,7 @@ struct Print(i64, i64, i64, i64);
 
 async fn print(st: &AppState) -> Result<Print> {
     let (n, times, names): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*), COALESCE(SUM(mtime), 0), COALESCE(SUM(LENGTH(title) + LENGTH(artist_name) + LENGTH(album_name)), 0)
+        "SELECT COUNT(*), COALESCE(SUM(mtime), 0), COALESCE(SUM(LENGTH(title) + LENGTH(artist_name) + LENGTH(album_name) + LENGTH(COALESCE(artists, ''))), 0)
          FROM track WHERE missing_since IS NULL",
     )
     .fetch_one(&st.db)
@@ -558,9 +558,10 @@ pub struct Want {
 
 impl Names {
     async fn read(st: &AppState, print: Print) -> Result<Self> {
-        let songs: Vec<SongRow> = sqlx::query_as(
-            "SELECT id, library_id, title, artist_name, album_name, genre, year FROM track WHERE missing_since IS NULL",
-        )
+        let songs: Vec<SongRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, library_id, title, {}, album_name, genre, year FROM track t WHERE missing_since IS NULL",
+            crate::library::artists_sql("t")
+        )))
         .fetch_all(&st.db)
         .await?;
         let albums: Vec<AlbumRow> =

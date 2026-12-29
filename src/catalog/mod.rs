@@ -379,7 +379,12 @@ async fn cache_put(st: &AppState, kind: &str, key: &str, value: Option<&str>) {
 }
 
 pub async fn album_tracks(st: &AppState, album_id: &str) -> Vec<Value> {
-    st.catalog.dz.list(&format!("album/{album_id}/tracks"), &[("limit", "500")]).await
+    try_album_tracks(st, album_id).await.unwrap_or_default()
+}
+
+/// `album_tracks`, None when Deezer doesn't answer.
+pub async fn try_album_tracks(st: &AppState, album_id: &str) -> Option<Vec<Value>> {
+    st.catalog.dz.try_list(&format!("album/{album_id}/tracks"), &[("limit", "500")]).await
 }
 
 /// The Deezer album that is this library album (same name, same artist, most of your songs on it).
@@ -445,18 +450,21 @@ pub async fn match_album(st: &AppState, artist: &str, name: &str, titles: &[Stri
             text::is_various(by) || same_artist(artist, by)
         }));
     }
-    let want = alk(name);
+    let want = text::norm(&clean);
     let want_main = main.as_deref().map(alk);
     let mine = edition_tier(name);
     let mut scored: Vec<(f64, bool, Value)> = vec![];
     for a in cands {
-        let title = alk(s(&a, "title"));
+        // (without what's in the brackets: the same album may have other ones there; its songs decide)
+        let title = text::norm(&text::clean_album(s(&a, "title")));
         let whole = ratio(&want, &title);
         let by_main = want_main.as_deref().map(|m| ratio(m, &title)).unwrap_or(0.0);
         // (by its main title: below an album named in full, and only with most of your songs on it)
         let (sim, short) = if whole >= 0.85 { (whole, false) } else if by_main >= 0.85 { (by_main - 0.5, true) } else { continue };
         let mut sc = sim * 2.0 + if s(&a, "title").trim().eq_ignore_ascii_case(name.trim()) { 1.0 } else { 0.0 };
         sc += if s(&a, "record_type") == "album" { 0.5 } else { 0.0 };
+        // (not "1989 (Taylor's Version)" for your "1989 (Deluxe)": it has the same songs, recorded again)
+        sc += if alk(s(&a, "title")) == alk(name) { 1.0 } else { 0.0 };
         // the plain album first, then a remaster of it (the same songs), and only then a deluxe edition (unless
         // yours is one): Deezer often has only "(Remastered)" and "(Super Deluxe)", and lists the deluxe one first
         match edition_tier(s(&a, "title")) {
@@ -517,6 +525,9 @@ pub async fn missing_albums(st: &AppState, artist_name: &str, have_names: &[Stri
 
 pub async fn missing_albums_of(st: &AppState, did: &str, have_names: &[String]) -> Vec<Value> {
     let have: HashSet<String> = have_names.iter().map(|x| alk(x)).collect();
+    // your copy under a slightly different name (the soundtrack's "(Original Score)", say) is still it when there's only
+    // one it could be
+    let short = |name: &str| text::norm(&text::clean_album(name));
     let mut groups: Vec<(String, Vec<Value>)> = vec![];
     for a in st.catalog.dz.list(&format!("artist/{did}/albums"), &[("limit", "200")]).await {
         if ["album", "ep"].contains(&s(&a, "record_type")) && !JUNK.is_match(s(&a, "title")) {
@@ -530,8 +541,11 @@ pub async fn missing_albums_of(st: &AppState, did: &str, have_names: &[String]) 
     let fans = |g: &Vec<Value>| g.iter().map(|a| n(a, "fans")).sum::<i64>();
     let top = groups.iter().map(|(_, g)| fans(g)).max().unwrap_or(0);
     let mut out: Vec<Value> = vec![];
-    for (k, g) in &groups {
-        if have.contains(k) || (fans(g) as f64) < top as f64 * 0.015 {
+    let shorts: Vec<String> = groups.iter().map(|(_, g)| short(s(&g[0], "title"))).collect();
+    let mine: Vec<String> = have_names.iter().map(|x| short(x)).collect();
+    for ((k, g), of) in groups.iter().zip(&shorts) {
+        let the_one = !of.is_empty() && [&mine, &shorts].iter().all(|l| l.iter().filter(|x| *x == of).count() == 1);
+        if the_one || have.contains(k) || (fans(g) as f64) < top as f64 * 0.015 {
             continue; // radio broadcasts, obscure reissues
         }
         // the plain edition, else a remaster, else any
@@ -632,8 +646,10 @@ pub async fn discoveries(st: &AppState, user_id: &str) -> Vec<(String, String, V
     .unwrap_or_default();
     let mut sections = vec![];
     let mut seen = HashSet::new();
+    let failed = st.catalog.dz.failures();
     for (name, _) in rows {
-        if sections.len() >= 6 {
+        // (nothing yet and Deezer doesn't answer: not waited for each of them)
+        if sections.len() >= 6 || (sections.is_empty() && st.catalog.dz.failures() >= failed + 3) {
             break;
         }
         let Some(a) = dz_artist(st, &name).await else { continue };
@@ -679,12 +695,22 @@ pub async fn trials_today(st: &AppState) -> i64 {
         .unwrap_or(0)
 }
 
-/// Add a request for this Deezer track (false when Deezer doesn't know it).
-async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folder: Option<&str>) -> Result<bool> {
-    let Some(tid) = dz_id(key, 't') else { return Ok(false) };
+/// What `new_request` did.
+#[derive(PartialEq)]
+enum Asked {
+    New,
+    /// someone else (or another call of the same app) asked for it while Deezer was asked about it
+    Already,
+    /// Deezer doesn't know the song
+    Unknown,
+}
+
+/// Add a request for this Deezer track.
+async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folder: Option<&str>) -> Result<Asked> {
+    let Some(tid) = dz_id(key, 't') else { return Ok(Asked::Unknown) };
     let t = st.catalog.dz.get(&format!("track/{tid}"), &[]).await;
     if s(&t, "title").is_empty() {
-        return Ok(false);
+        return Ok(Asked::Unknown);
     }
     let main = s(&t["artist"], "name").to_string();
     let mut names = vec![main.clone()];
@@ -694,9 +720,9 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
             names.push(nm.to_string());
         }
     }
-    sqlx::query(
+    let r = sqlx::query(
         "INSERT INTO request (key, title, artists_json, album, duration_ms, isrc, folder, trial, trial_at, trial_user, asked_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (key) DO NOTHING",
     )
     .bind(key)
     .bind(s(&t, "title"))
@@ -711,20 +737,36 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
     .bind(now())
     .execute(&st.db)
     .await?;
+    if r.rows_affected() == 0 {
+        return Ok(Asked::Already);
+    }
     tracing::info!(song = %format!("{main} - {}", s(&t, "title")), trial, "asked for");
-    Ok(true)
+    Ok(Asked::New)
+}
+
+/// Can this Deezer track be asked for now: it was asked for before, or Deezer answers about it? (`ask` says false both
+/// when Deezer doesn't know the song and when it doesn't answer; for someone's own heart the second isn't "done".)
+pub async fn can_ask(st: &AppState, key: &str) -> Result<bool> {
+    let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(key).fetch_one(&st.db).await?;
+    let Some(tid) = dz_id(key, 't').filter(|_| known == 0) else { return Ok(true) };
+    Ok(st.catalog.dz.try_get(&format!("track/{tid}"), &[]).await.is_some())
 }
 
 /// Ask for this Deezer track. False when Deezer doesn't know it (or, on trial, today's trials are used up).
 /// trial: you played / queued it; it goes to the Trial folder and is deleted unless you keep it.
 pub async fn ask(st: &AppState, key: &str, user_id: &str, star: bool, playlist: Option<&str>, trial: bool) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star, album: false }, playlist, trial, By::Someone).await
+    ask_into(st, key, user_id, Want { star, album: false, at: None }, playlist, trial, By::Someone).await
+}
+
+/// `ask` for a song that was liked elsewhere, `at` that time: its heart here gets that date.
+pub async fn ask_liked(st: &AppState, key: &str, user_id: &str, at: Option<i64>, playlist: Option<&str>) -> Result<bool> {
+    ask_into(st, key, user_id, Want { star: true, album: false, at }, playlist, false, By::Someone).await
 }
 
 /// Ask for a song of an album you hearted (Spotify's "save album"): it's downloaded and kept like a hearted one,
 /// but once it's here the heart goes on the album it lands on, not on the song (it doesn't fill Liked songs).
 pub async fn ask_for_album(st: &AppState, key: &str, user_id: &str) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star: false, album: true }, None, false, By::Someone).await
+    ask_into(st, key, user_id, Want { star: false, album: true, at: None }, None, false, By::Someone).await
 }
 
 /// `ask` for a sync that runs by itself (Spotify, ListenBrainz). A new request is filed into `folder` (Discovery/)
@@ -739,7 +781,7 @@ pub async fn ask_synced(
     playlist: Option<&str>,
     folder: Option<&str>,
 ) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star, album: false }, playlist, false, By::Sync(folder)).await
+    ask_into(st, key, user_id, Want { star, album: false, at: None }, playlist, false, By::Sync(folder)).await
 }
 
 /// What to do for you once the song is here: heart it, and/or heart the album it lands on.
@@ -747,6 +789,8 @@ pub async fn ask_synced(
 struct Want {
     star: bool,
     album: bool,
+    /// when it was liked, if not now
+    at: Option<i64>,
 }
 
 /// Who asks: someone now (a heart, a play, an import), or a sync (with the folder for what it brings).
@@ -777,7 +821,7 @@ async fn ask_into(
     if trial && known.is_none() && trials_today(st).await >= st.cfg.trial_per_day {
         return Ok(false); // enough trials today; it keeps playing the preview
     }
-    if known.is_none() && !new_request(st, key, user_id, trial, folder).await? {
+    if known.is_none() && new_request(st, key, user_id, trial, folder).await? == Asked::Unknown {
         return Ok(false);
     } else if known.as_deref() == Some("notfound") {
         // asked again later: look once more
@@ -803,8 +847,9 @@ async fn ask_into(
         // asked again: what was done already (done = 1) isn't done twice, only what's asked now (hearting the
         // album doesn't heart again a song you unhearted since it arrived)
         sqlx::query(
-            "INSERT INTO request_want (key, user_id, star, album, playlist_id) VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO request_want (key, user_id, star, album, playlist_id, starred_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (key, user_id, playlist_id) DO UPDATE SET
+               starred_at = CASE WHEN star AND NOT done THEN COALESCE(starred_at, excluded.starred_at) ELSE excluded.starred_at END,
                star = CASE WHEN done THEN excluded.star ELSE (star OR excluded.star) END,
                album = CASE WHEN done THEN excluded.album ELSE (album OR excluded.album) END,
                done = 0",
@@ -814,6 +859,7 @@ async fn ask_into(
         .bind(want.star)
         .bind(want.album)
         .bind(playlist.unwrap_or(""))
+        .bind(want.at)
         .execute(&st.db)
         .await?;
     }
@@ -874,8 +920,10 @@ async fn unwant(st: &AppState, key: &str, user_id: &str, album: bool) -> Result<
         return Ok(local);
     }
     let wanted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ?").bind(key).fetch_one(&st.db).await?;
-    if local.is_none() && wanted == 0 && (status == "retry" || status == "notfound") {
-        sqlx::query("DELETE FROM request WHERE key = ?").bind(key).execute(&st.db).await?;
+    if local.is_none() && wanted == 0 && matches!(status.as_str(), "retry" | "notfound" | "queued") {
+        let from = acquire::on_its_way(&st.db, key).await;
+        sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await?;
+        acquire::stop(st, from);
     }
     Ok(local)
 }
@@ -887,8 +935,10 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
         sqlx::query_scalar("SELECT status FROM request WHERE key = ?").bind(key).fetch_optional(&st.db).await?;
     match known.as_deref() {
         None => {
-            if !new_request(st, key, user_id, true, None).await? {
-                return Ok(false);
+            match new_request(st, key, user_id, true, None).await? {
+                Asked::New => {}
+                Asked::Already => return Ok(true), // (it's theirs, not the mix's)
+                Asked::Unknown => return Ok(false),
             }
             sqlx::query("UPDATE request SET mix = ?, trial_hours = ? WHERE key = ?")
                 .bind(mix)
@@ -904,7 +954,20 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
                 .execute(&st.db)
                 .await?;
         }
-        Some(_) => {}
+        // in this mix again: `hours` from now
+        Some(_) => {
+            sqlx::query(
+                "UPDATE request SET trial_hours = ?1 + (?2 - arrived_at) / 3600.0
+                 WHERE key = ?3 AND mix = ?4 AND trial_user = ?5 AND trial = 1 AND arrived_at IS NOT NULL",
+            )
+            .bind(hours)
+            .bind(now())
+            .bind(key)
+            .bind(mix)
+            .bind(user_id)
+            .execute(&st.db)
+            .await?;
+        }
     }
     st.acquire_wake.notify_one();
     Ok(true)
@@ -913,21 +976,23 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
 /// Let a mix's song go: not arrived, it's no longer asked for; arrived and not kept, it's deleted.
 /// Songs someone kept or wants (hearted, in a playlist) aren't touched.
 pub async fn let_go_of_mix_song(st: &AppState, key: &str, mix: &str) -> Result<()> {
-    type Row = (Option<String>, Option<String>, bool, Option<i64>, bool);
-    let row: Option<Row> = sqlx::query_as("SELECT mix, local_id, trial, kept_at, keep FROM request WHERE key = ?")
+    type Row = (Option<String>, bool, bool, Option<i64>, bool);
+    let row: Option<Row> = sqlx::query_as("SELECT mix, status = 'done' OR local_id IS NOT NULL, trial, kept_at, keep FROM request WHERE key = ?")
         .bind(key)
         .fetch_optional(&st.db)
         .await?;
-    let Some((m, local, trial, kept_at, keep)) = row else { return Ok(()) };
+    let Some((m, filed, trial, kept_at, keep)) = row else { return Ok(()) };
     let wanted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ?").bind(key).fetch_one(&st.db).await?;
     if m.as_deref() != Some(mix) || !trial || kept_at.is_some() || keep || wanted > 0 {
         return Ok(());
     }
-    if local.is_some() {
-        // the trial check decides (it keeps a song liked in the meantime): make it due now
+    if filed {
+        // the trial check decides once the scan has it (it keeps a song liked in the meantime): make it due now
         sqlx::query("UPDATE request SET trial_hours = 0 WHERE key = ?").bind(key).execute(&st.db).await?;
     } else {
+        let from = acquire::on_its_way(&st.db, key).await;
         sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await?;
+        acquire::stop(st, from);
     }
     Ok(())
 }

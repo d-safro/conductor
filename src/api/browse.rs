@@ -551,7 +551,7 @@ pub async fn start_scan(c: &Ctx) -> Result<Reply, ApiError> {
     let st = c.st.clone();
     let full = c.p.bool("fullScan").unwrap_or(false);
     tokio::spawn(async move {
-        if let Err(e) = library::scan(&st.db, &st.libs, &st.scan, full).await {
+        if let Err(e) = library::scan_next(&st.db, &st.libs, &st.scan, full).await {
             tracing::error!("scan failed: {e:#}");
         }
     });

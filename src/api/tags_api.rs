@@ -62,7 +62,8 @@ pub async fn set_song_tags(c: &Ctx) -> Result<Reply, ApiError> {
         return Err(ApiError::new(10, format!("Nothing to change: send one of {}", FIELDS.join(", "))));
     }
     let whole = c.p.bool("wholeAlbum").unwrap_or(false);
-    let done = tags::set(&c.st, &c.user.name, id, &patch, whole).await.map_err(refused)?;
+    let (st, by, song) = (c.st.clone(), c.user.name.clone(), id.to_string());
+    let done = tags::to_its_end(async move { tags::set(&st, &by, &song, &patch, whole).await }).await.map_err(refused)?;
     let s = tags::song(&c.st.db, id).await?.ok_or_else(|| ApiError::not_found("Song"))?;
     let mut v = tags::shown(&c.st, &s).await?;
     v["changed"] = json!(done.ids.len());
@@ -77,7 +78,8 @@ pub async fn set_song_tags(c: &Ctx) -> Result<Reply, ApiError> {
 pub async fn undo_song_tags(c: &Ctx) -> Result<Reply, ApiError> {
     admins_only(c)?;
     let id = c.p.req("id")?;
-    tags::undo(&c.st, &c.user.name, id).await.map_err(refused)?;
+    let (st, by, song) = (c.st.clone(), c.user.name.clone(), id.to_string());
+    tags::to_its_end(async move { tags::undo(&st, &by, &song).await }).await.map_err(refused)?;
     let s = tags::song(&c.st.db, id).await?.ok_or_else(|| ApiError::not_found("Song"))?;
     ok(json!({ "songTags": tags::shown(&c.st, &s).await? }))
 }

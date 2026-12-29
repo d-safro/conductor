@@ -104,6 +104,8 @@ pub struct Slots {
     usual: Arc<tokio::sync::Semaphore>,
     most: Arc<tokio::sync::Semaphore>,
     running: Arc<Mutex<Running>>,
+    /// the cache files whose song ffmpeg couldn't read to its end (see `cut_short`)
+    cut: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     started: AtomicUsize,
 }
 
@@ -116,6 +118,7 @@ impl Slots {
             usual: Arc::new(tokio::sync::Semaphore::new(usual)),
             most: Arc::new(tokio::sync::Semaphore::new((usual * 4).max(8))),
             running: Default::default(),
+            cut: Default::default(),
             started: AtomicUsize::new(0),
         }
     }
@@ -215,7 +218,9 @@ fn args(cmd: &mut tokio::process::Command, src: &Path, x: Target, kbps: i64, gai
     // each packet written as it's made: by itself ffmpeg kept a few hundred KB before its first write, so an app
     // waited for 15 s or so of the song to be converted before it got anything (2 s on a Raspberry Pi 4 core, 0.9 s
     // with this; 8 apps converting at once on it: seconds more)
-    cmd.args(["-c:a", x.codec, "-b:a", &format!("{kbps}k"), "-f", x.container, "-flush_packets", "1"]);
+    // bitexact: the same bytes each time (Ogg's serial number was a random one), as a download that goes on where it
+    // broke off may get the rest from another conversion of the song; joined, players stopped where the two met
+    cmd.args(["-c:a", x.codec, "-b:a", &format!("{kbps}k"), "-f", x.container, "-flush_packets", "1", "-fflags", "+bitexact"]);
 }
 
 fn dir(cfg: &Config) -> PathBuf {
@@ -313,7 +318,7 @@ fn start(
     let reader = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&part)?;
     let mut cmd = ffmpeg(cfg);
     args(&mut cmd, src, x, kbps, gain);
-    cmd.arg("-y").arg(&part).stdout(Stdio::null()).kill_on_drop(false);
+    cmd.arg("-y").arg(&part).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(false);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -322,15 +327,17 @@ fn start(
         }
     };
     slots.started.fetch_add(1, Ordering::Relaxed);
+    let said = child.stderr.take();
     let state = Arc::new(AtomicU8::new(RUNNING));
     let listeners = Listeners::new();
     let me = listeners.join();
     running.insert(file.to_path_buf(), (part.clone(), state.clone(), listeners.clone()));
-    let (st2, part2, file2, limit) = (state.clone(), part.clone(), file.to_path_buf(), cfg.transcode_cache_mb);
-    let (cache, map) = (dir(cfg), slots.running.clone());
+    let (st2, part2, file2, src2, limit) = (state.clone(), part.clone(), file.to_path_buf(), src.to_path_buf(), cfg.transcode_cache_mb);
+    let (cache, map, cuts) = (dir(cfg), slots.running.clone(), slots.cut.clone());
     // (spawned: it runs to the end for whoever follows it, even when this request is dropped, until nobody has
     // listened for a few seconds)
     tokio::spawn(async move {
+        let cut = tokio::spawn(cut_short(said));
         let ok = loop {
             tokio::select! {
                 s = child.wait() => break s.map(|s| s.success()).unwrap_or(false),
@@ -353,6 +360,19 @@ fn start(
             }
         };
         drop(permit); // the next ffmpeg may start
+        let mut cut = if ok { cut.await.unwrap_or(None) } else { None };
+        if cut.is_some() && !cuts.lock().unwrap_or_else(|e| e.into_inner()).insert(file2.clone()) {
+            // the second time: it's the file (ffmpeg says the same of a WavPack file without its end), unless it can't
+            // be read now either
+            let src = src2.clone();
+            if tokio::task::spawn_blocking(move || std::io::copy(&mut std::fs::File::open(src)?, &mut std::io::sink())).await.is_ok_and(|r| r.is_ok()) {
+                cut = None;
+            }
+        }
+        if let Some(why) = &cut {
+            tracing::warn!(song = %src2.display(), "the song couldn't be read to its end, so its conversion isn't kept: {why}");
+        }
+        let ok = ok && cut.is_none();
         let filled = std::fs::metadata(&part2).map(|m| m.len() > 0).unwrap_or(false);
         let kept = {
             let mut running = map.lock().unwrap_or_else(|e| e.into_inner());
@@ -370,6 +390,50 @@ fn start(
         }
     });
     Ok((tokio::fs::File::from_std(reader), state, me))
+}
+
+/// The message that says ffmpeg couldn't read the song to its end, if it gave one: the drive gave an error (it dropped
+/// off part way). ffmpeg ends as if all were well then, and the first part of the song was kept as all of it. What it
+/// says about damage inside a file is something else: that plays on past it. Reads to the end of what it says, so
+/// ffmpeg never waits for someone to listen.
+async fn cut_short(said: Option<tokio::process::ChildStderr>) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut said = tokio::io::BufReader::new(said?);
+    let (mut line, mut why) = (vec![], None);
+    loop {
+        // (a line a piece at a time, however long it is)
+        let (end, n) = match said.fill_buf().await {
+            Ok([]) | Err(_) => (true, 0),
+            Ok(b) => {
+                let at = b.iter().position(|c| *c == b'\n' || *c == b'\r');
+                let piece = &b[..at.unwrap_or(b.len())];
+                line.extend_from_slice(&piece[piece.len().saturating_sub(2000)..]);
+                (at.is_some(), at.map_or(b.len(), |i| i + 1))
+            }
+        };
+        said.consume(n);
+        if line.len() > 4000 {
+            line.drain(..line.len() - 2000);
+        }
+        if end {
+            let text = String::from_utf8_lossy(&line);
+            if why.is_none() && stopped_reading(&text) {
+                why = Some(text.trim().to_string());
+            }
+            line.clear();
+            if n == 0 {
+                return why;
+            }
+        }
+    }
+}
+
+/// Whether this line of ffmpeg's says that reading the song failed (not that what it read made no sense: those two are
+/// what its readers of some formats give for that).
+fn stopped_reading(line: &str) -> bool {
+    let l = line.trim_end();
+    let damaged = l.ends_with("Invalid data found when processing input") || l.ends_with("Operation not permitted");
+    (l.contains("Error during demuxing") && !damaged) || l.ends_with("Input/output error")
 }
 
 /// A conversion in the cache, marked as used again (the last to go when the cache is trimmed).

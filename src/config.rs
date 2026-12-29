@@ -743,7 +743,10 @@ impl Config {
             None => "reading the settings".into(),
         })?;
         c.config_path = path.clone();
-        // empty: as if unset (Prelude's Docker file clears the image's defaults this way, to use config.toml)
+        // empty: as if unset (Prelude's Docker file clears the image's defaults this way, to use config.toml; a compose
+        // file passes on the lines of .env nobody filled in). Read as set, they replaced what was saved in Podium.
+        let var = |name: &str| var(name).and_then(|v| if v.trim().is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(v) });
+        let var_os = |name: &str| var_os(name).filter(|v| !v.is_empty());
         if let Some(v) = var_os("DATA_DIR").filter(|v| !v.is_empty()) {
             c.data_dir = v.into();
         }
@@ -762,7 +765,8 @@ impl Config {
         if let Ok(v) = var("SCAN_INTERVAL_MIN") {
             c.scan_interval_min = v.parse().context("CONDUCTOR_SCAN_INTERVAL_MIN")?;
         }
-        if let Ok(v) = var("JAM_LISTEN") {
+        // (but for this one: empty is "no Jam listener")
+        if let Ok(v) = self::var("JAM_LISTEN") {
             c.jam_listen = v;
         }
         if let Ok(v) = var("JAM_PUBLIC_URL") {
@@ -1187,6 +1191,26 @@ mod docs_tests {
         let doc = include_str!("../docs/CONFIG.md");
         let missing: Vec<String> = fields().into_iter().filter(|f| !doc.contains(&format!("`{f}`"))).collect();
         assert!(missing.is_empty(), "add these to docs/CONFIG.md: {missing:?}");
+    }
+
+    /// Podium shows the reference's defaults: `listen` there said 0.0.0.0, and "Default" cut every other device off.
+    #[test]
+    fn the_reference_has_the_real_defaults() {
+        use super::Config;
+        // (not the data folder: it comes from the environment, which another test changes meanwhile)
+        let shown = |c: &Config| format!("{:?}", Config { data_dir: "data".into(), ..c.clone() });
+        let real = shown(&Config::default());
+        let mut wrong = vec![];
+        for row in include_str!("../docs/CONFIG.md").lines().filter_map(|l| l.strip_prefix("| `")) {
+            let cells: Vec<&str> = row.splitn(3, " | ").collect();
+            // ("(not set)" and "see below" aren't values)
+            let Some(Ok(t)) = cells.get(1).map(|d| toml::from_str::<toml::Table>(&format!("{} = {d}", cells[0].trim_end_matches('`')))) else { continue };
+            match toml::Value::Table(t).try_into::<Config>() {
+                Ok(c) if shown(&c) == real => {}
+                _ => wrong.push(cells[..2].join(" = ")),
+            }
+        }
+        assert!(wrong.is_empty(), "not the defaults: {wrong:?}");
     }
 
     #[test]

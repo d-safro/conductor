@@ -24,6 +24,7 @@ pub mod smart;
 pub mod sonic;
 mod translate;
 mod userdata;
+pub(crate) use userdata::write_entries;
 mod users;
 
 use std::{collections::HashMap, sync::Arc};
@@ -88,6 +89,8 @@ pub struct AppState {
     pub similar: crate::similar::Cache,
     /// what each song sounds like, as an index for "sounds like" (see `crate::audio`)
     pub sound: crate::audio::Analysis,
+    /// AudioMuse-AI didn't answer in time: not asked again before this time (see sonic::ask)
+    pub audiomuse_rests_until: std::sync::atomic::AtomicI64,
     /// each user's "Made for you" today: user id → (day, song ids), so it stays the same all day (see for_you)
     pub for_you: std::sync::Mutex<HashMap<String, (i64, Vec<String>)>>,
     /// conversions working right now (see media::transcoded)
@@ -123,6 +126,7 @@ impl AppState {
             lastfm_pending: Default::default(),
             similar: Default::default(),
             sound: Default::default(),
+            audiomuse_rests_until: Default::default(),
             for_you: Default::default(),
             transcode_slots,
             search: Default::default(),
@@ -136,19 +140,23 @@ pub struct NowPlaying {
     pub username: String,
     pub client: String,
     pub at: i64,
+    /// from a playback report: the position (ms), when it was true (ms), and the speed
+    pub playhead: Option<(i64, i64, f64)>,
 }
 
 pub type Shared = Arc<AppState>;
 
 /// The Subsonic API answers web apps served from another address (Feishin's web version, Airsonic-refix…), as
 /// Navidrome does. Safe: the login is in each request (no cookies), so a page can only use a login it already has.
-/// Only /rest: the admin page and the Navidrome stand-in keep the browser's same-address rule.
+/// Only /rest, and what Encore's web app uses of the Navidrome stand-in (`native::routes`): the admin page keeps the
+/// browser's same-address rule.
 fn cors() -> tower_http::cors::CorsLayer {
     use axum::http::{Method, header};
     tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::Any)
         .allow_methods([Method::GET, Method::POST, Method::HEAD, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::RANGE, header::AUTHORIZATION])
+        // (Last-Event-ID: the live updates, picked up where they broke off)
+        .allow_headers([header::CONTENT_TYPE, header::RANGE, header::AUTHORIZATION, header::HeaderName::from_static("last-event-id")])
         .expose_headers([header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_DISPOSITION])
         .max_age(std::time::Duration::from_secs(86400))
 }
@@ -198,9 +206,9 @@ pub fn router(state: Shared) -> Router {
 }
 
 /// A request's address as it may be logged: passwords, tokens and keys in the query (`p`, `t`, `s`, `apiKey`,
-/// the /setup `token`) are left out.
+/// the /setup `token`, the `login` handed over by pairApprove) are left out.
 pub fn loggable_uri(uri: &axum::http::Uri) -> String {
-    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password", "currentpassword"];
+    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password", "currentpassword", "login"];
     let Some(q) = uri.query() else { return uri.path().to_string() };
     let kept: Vec<String> = form_urlencoded::parse(q.as_bytes())
         .map(|(k, v)| if SECRET.contains(&k.to_ascii_lowercase().as_str()) { format!("{k}=…") } else { format!("{k}={v}") })
@@ -384,6 +392,11 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
         };
         return render(fmt, r.map(|v| Reply::Ok(json!({ "pair": v }))));
     }
+    if method == "getOpenSubsonicExtensions" {
+        // for anyone, whatever login came with it: apps ask before they have one (the OpenSubsonic spec says so, and
+        // Aonsoku asks with a made-up one)
+        return render(fmt, ok(extensions(&st.cfg)));
+    }
     let creds = Credentials { u: p.get("u"), p: p.get("p"), t: p.get("t"), s: p.get("s"), api_key: p.get("apiKey") };
     let user = match app_login(&st, &from, creds).await {
         Ok(u) => u,
@@ -459,6 +472,47 @@ pub(crate) fn request_from(st: &AppState, req: &Request) -> auth::Asker {
         .unwrap_or_default()
 }
 
+/// What this server can do beyond Subsonic (getOpenSubsonicExtensions).
+fn extensions(cfg: &Config) -> Value {
+    let mut all = json!([
+        { "name": "formPost", "versions": [1] },
+        { "name": "apiKeyAuthentication", "versions": [1] },
+        { "name": "songLyrics", "versions": [1] },
+        { "name": "transcodeOffset", "versions": [1] },
+        { "name": "indexBasedQueue", "versions": [1] },
+        { "name": "encore.devices", "versions": [1] },
+        { "name": "encore.sync", "versions": [1] },
+        { "name": "encore.pairing", "versions": [1] },
+        { "name": "encore.stats", "versions": [1] },
+        { "name": "encore.jam", "versions": [1, 2] },
+        { "name": "encore.smartPlaylists", "versions": [1] },
+        { "name": "encore.playlistImages", "versions": [1] },
+        { "name": "encore.sonic", "versions": [1] },
+        { "name": "encore.review", "versions": [1] },
+        { "name": "encore.collabPlaylists", "versions": [1] },
+        { "name": "encore.lyricsTranslation", "versions": [1] },
+        { "name": "encore.dj", "versions": [1] },
+        { "name": "encore.import", "versions": [1, 2] },
+        { "name": "encore.songId", "versions": [1] },
+        { "name": "encore.automix", "versions": [1] },
+        { "name": "encore.concerts", "versions": [1] },
+        { "name": "encore.mixes", "versions": [1] },
+        { "name": "encore.scrobbling", "versions": [1] },
+        { "name": "encore.forYou", "versions": [1] },
+        { "name": "encore.events", "versions": [1] },
+        { "name": "encore.requests", "versions": [1, 2] },
+        { "name": "encore.removeSongs", "versions": [1] },
+        { "name": "encore.search", "versions": [1] },
+        { "name": "encore.library", "versions": [1] },
+        { "name": "encore.tags", "versions": [1] },
+        { "name": "encore.account", "versions": [1, 2] },
+    ]);
+    if cfg.catalog {
+        all.as_array_mut().unwrap().push(json!({ "name": "encore.catalog", "versions": [1] }));
+    }
+    json!({ "openSubsonicExtensions": all })
+}
+
 async fn dispatch(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
     if c.st.cfg.catalog
         && let Some(r) = catalog_api::intercept(c, method).await
@@ -473,39 +527,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
     match method {
         "ping" => empty(),
         "getLicense" => ok(json!({ "license": { "valid": true, "email": "", "licenseExpires": "2100-01-01T00:00:00Z" } })),
-        "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [
-            { "name": "formPost", "versions": [1] },
-            { "name": "apiKeyAuthentication", "versions": [1] },
-            { "name": "songLyrics", "versions": [1] },
-            { "name": "transcodeOffset", "versions": [1] },
-            { "name": "indexBasedQueue", "versions": [1] },
-            { "name": "encore.devices", "versions": [1] },
-            { "name": "encore.sync", "versions": [1] },
-            { "name": "encore.pairing", "versions": [1] },
-            { "name": "encore.stats", "versions": [1] },
-            { "name": "encore.jam", "versions": [1, 2] },
-            { "name": "encore.smartPlaylists", "versions": [1] },
-            { "name": "encore.playlistImages", "versions": [1] },
-            { "name": "encore.sonic", "versions": [1] },
-            { "name": "encore.review", "versions": [1] },
-            { "name": "encore.collabPlaylists", "versions": [1] },
-            { "name": "encore.lyricsTranslation", "versions": [1] },
-            { "name": "encore.dj", "versions": [1] },
-            { "name": "encore.import", "versions": [1, 2] },
-            { "name": "encore.songId", "versions": [1] },
-            { "name": "encore.automix", "versions": [1] },
-            { "name": "encore.concerts", "versions": [1] },
-            { "name": "encore.mixes", "versions": [1] },
-            { "name": "encore.scrobbling", "versions": [1] },
-            { "name": "encore.forYou", "versions": [1] },
-            { "name": "encore.events", "versions": [1] },
-            { "name": "encore.requests", "versions": [1, 2] },
-            { "name": "encore.removeSongs", "versions": [1] },
-            { "name": "encore.search", "versions": [1] },
-            { "name": "encore.library", "versions": [1] },
-            { "name": "encore.tags", "versions": [1] },
-            { "name": "encore.account", "versions": [1, 2] },
-        ] })),
+        "tokenInfo" => users::token_info(c).await,
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
         "setSongTags" => tags_api::set_song_tags(c).await,
@@ -694,8 +716,11 @@ fn render(fmt: Fmt, r: Result<Reply, ApiError>) -> Response {
     }
 }
 
-/// Subsonic XML from the JSON shape: scalars become attributes, objects and arrays child elements,
-/// and a "value" field becomes the element's text.
+/// The answers whose plain values are child elements in Subsonic's XML too (`<biography>`, `<notes>`…).
+const XML_ELEMENTS: &[&str] = &["artistInfo", "artistInfo2", "albumInfo"];
+
+/// Subsonic XML from the JSON shape: scalars become attributes (but in `XML_ELEMENTS`), objects and arrays child
+/// elements, and a "value" field becomes the element's text.
 fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: bool) {
     out.push('<');
     out.push_str(name);
@@ -703,6 +728,7 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
         out.push_str(r#" xmlns="http://subsonic.org/restapi""#);
     }
     let mut text = None;
+    let mut elements = String::new();
     for (k, v) in obj {
         match v {
             Value::String(_) | Value::Number(_) | Value::Bool(_) => {
@@ -712,6 +738,8 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
                 };
                 if k == "value" {
                     text = Some(s);
+                } else if XML_ELEMENTS.contains(&name) {
+                    elements.push_str(&format!("<{k}>{}</{k}>", xml_escape(&s)));
                 } else {
                     out.push_str(&format!(" {k}=\"{}\"", xml_escape(&s)));
                 }
@@ -723,6 +751,7 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
     if let Some(t) = text {
         out.push_str(&xml_escape(&t));
     }
+    out.push_str(&elements);
     for (k, v) in obj {
         match v {
             Value::Object(o) => xml_element(out, k, o, false),
@@ -782,6 +811,8 @@ mod tests {
         let l = loggable_uri(&u);
         assert_eq!(l, "/rest/stream.view?u=me&p=…&t=…&s=…&apiKey=…&id=42&c=app");
         assert_eq!(loggable_uri(&"/rest/changePassword?password=a&currentPassword=b".parse().unwrap()), "/rest/changePassword?password=…&currentPassword=…");
+        let pair = "/rest/pairApprove?code=123456&login=%7B%22user%22%3A%22me%22%2C%22pass%22%3A%22secret%22%7D";
+        assert_eq!(loggable_uri(&pair.parse().unwrap()), "/rest/pairApprove?code=123456&login=…");
         assert_eq!(loggable_uri(&"/setup?token=abc".parse().unwrap()), "/setup?token=…");
         assert_eq!(loggable_uri(&"/health".parse().unwrap()), "/health");
     }

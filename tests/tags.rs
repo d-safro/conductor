@@ -382,6 +382,34 @@ async fn an_albums_details_go_on_all_its_songs_and_it_stays_the_album_it_was() {
     assert_eq!((al["name"].as_str(), al["songCount"].as_i64()), (Some("The First"), Some(1)));
 }
 
+/// An album was half changed (and split in two) when the app hung up while its songs were being written.
+#[tokio::test]
+async fn an_album_is_changed_to_the_end_when_the_app_hangs_up() {
+    use tokio::io::AsyncWriteExt as _;
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.id("Alpha/First/01 One.flac").await;
+    // the change waits its turn; the app is gone before it comes
+    let hold = library::hold_scans(&s.st.scan).await.unwrap();
+    let mut app = tokio::net::TcpStream::connect(s.base.trim_start_matches("http://")).await.unwrap();
+    let url = s.url(USER, "setSongTags", &[("id", &one), ("album", "New"), ("wholeAlbum", "true")]);
+    app.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url.trim_start_matches(&s.base)).as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(app);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(hold);
+    let changed = || ["01 One", "02 Two"].iter().all(|n| s.file(&format!("Alpha/First/{n}.flac")).album == "New");
+    for _ in 0..100 {
+        if changed() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the album's songs weren't changed");
+}
+
 #[tokio::test]
 async fn the_songs_whose_details_look_wrong_are_listed_with_their_fix() {
     if !have_ffmpeg() {
@@ -475,6 +503,45 @@ async fn podium_fixes_details_too() {
     let list: Value = http.get(api("tags")).send().await.unwrap().json().await.unwrap();
     assert_eq!((list["total"].as_i64(), list["ignored"].as_i64()), (Some(2), Some(1)), "{list}");
     assert_eq!(http.get(api("tags/nope")).send().await.unwrap().status(), 404);
+}
+
+/// The Undo beside "Changed 3 songs." took back only the song the album was changed from.
+#[tokio::test]
+async fn podium_undoes_an_albums_change_in_all_its_songs() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let post = |p: String, b: Value| {
+        let r = http.post(format!("{}/admin/api/{p}", s.base)).header("X-Conductor", "1").json(&b).send();
+        async move { r.await.unwrap().json::<Value>().await.unwrap() }
+    };
+    post("login".into(), json!({ "username": USER, "password": PASS })).await;
+    let (one, two) = (s.id("Alpha/First/01 One.flac").await, s.id("Alpha/First/02 Two.flac").await);
+    let file = |n: &str| {
+        let f = s.file(&format!("Alpha/First/{n}.flac"));
+        (f.title, f.album, f.year)
+    };
+    let album = s.ok("getSong", &[("id", &one)]).await["song"]["albumId"].clone();
+    // a title fixed before that change isn't part of it
+    post(format!("tags/{two}"), json!({ "tags": { "title": "Second" } })).await;
+    let was = (file("01 One"), file("02 Two"));
+
+    let r = post(format!("tags/{one}"), json!({ "tags": { "title": "Uno", "album": "Wrong Name", "year": "1999" }, "wholeAlbum": true })).await;
+    assert_eq!(r["changed"], 2, "{r}");
+    assert_eq!((file("02 Two").1.as_str(), file("02 Two").2), ("Wrong Name", Some(1999)));
+    let r = post("tags/undo".into(), json!({ "songs": r["undo"] })).await;
+    assert_eq!((r["back"].as_i64(), r["songs"].as_i64()), (Some(2), Some(2)), "{r}");
+    assert_eq!((file("01 One"), file("02 Two")), was);
+    for id in [&one, &two] {
+        assert_eq!(s.ok("getSong", &[("id", id)]).await["song"]["albumId"], album);
+    }
+    // that title can still be taken back by itself
+    let left: Vec<String> = sqlx::query_scalar("SELECT track_id FROM tag_edit").fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(left, std::slice::from_ref(&two));
+    post(format!("tags/{two}/undo"), json!({})).await;
+    assert_eq!(file("02 Two").0, "Two");
 }
 
 /// The answers' shapes, recorded in docs/api/shapes/ and checked as tests/api.rs's `contract` module does (a field

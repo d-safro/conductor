@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{ApiError, Ctx, NowPlaying, Reply, empty, items, ok, smart};
-use crate::db::{self, iso, now};
+use crate::db::{self, iso, now, now_ms};
 
 async fn annotate(c: &Ctx, kind: &str, id: &str, set: &str, bind: Option<i64>) -> Result<(), ApiError> {
     let sql = format!(
@@ -80,7 +80,7 @@ pub async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     for (i, id) in ids.iter().enumerate() {
         let t = items::track(c, id).await?;
         if !submission {
-            set_now_playing(c, &t.id).await;
+            set_now_playing(c, &t.id, None).await;
             out.push((t.id.clone(), now(), true));
             continue;
         }
@@ -111,15 +111,25 @@ pub async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     empty()
 }
 
-async fn set_now_playing(c: &Ctx, track_id: &str) {
+async fn set_now_playing(c: &Ctx, track_id: &str, playhead: Option<(i64, i64, f64)>) {
     let mut np = c.st.now_playing.lock().await;
-    let before = np.insert(
-        (c.user.id.clone(), c.client.clone()),
-        NowPlaying { track_id: track_id.to_string(), username: c.user.name.clone(), client: c.client.clone(), at: now() },
-    );
-    if before.is_none_or(|b| b.track_id != track_id) {
-        now_playing_changed(c); // (the same song reported again isn't news)
+    let key = (c.user.id.clone(), c.client.clone());
+    let before = np.get(&key).filter(|b| b.track_id == track_id);
+    // news: another song, or the same one somewhere else in it (a seek, a repeat); going on as before isn't
+    let news = before.is_none_or(|b| {
+        let expected = playhead_now(b).unwrap_or((now() - b.at) * 1000);
+        playhead.is_some_and(|(ms, ..)| (ms - expected).abs() > 5000)
+    });
+    let playhead = playhead.or(before.and_then(|b| b.playhead)); // (a scrobble's "playing now" says no position)
+    np.insert(key, NowPlaying { track_id: track_id.to_string(), username: c.user.name.clone(), client: c.client.clone(), at: now(), playhead });
+    if news {
+        now_playing_changed(c);
     }
+}
+
+/// Where in its song it is by now (ms), when the app said where it was.
+fn playhead_now(n: &NowPlaying) -> Option<i64> {
+    n.playhead.map(|(ms, at, rate)| ms + ((now_ms() - at) as f64 * rate) as i64)
 }
 
 /// What getNowPlaying shows changed: everyone sees it there, so every account's event stream hears.
@@ -127,16 +137,21 @@ fn now_playing_changed(c: &Ctx) {
     c.st.live.publish("nowPlaying", crate::live::Audience::Everyone, json!({}));
 }
 
-/// OpenSubsonic playback reports: we only keep "now playing" from them for now.
+/// OpenSubsonic playback reports: we only keep "now playing" and the position from them for now.
 pub async fn report_playback(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("mediaId")?;
     match c.p.get("state").unwrap_or("playing") {
-        "stopped" => {
+        // (a paused song isn't playing: getNowPlaying has no way to say it's paused)
+        "stopped" | "paused" => {
             if c.st.now_playing.lock().await.remove(&(c.user.id.clone(), c.client.clone())).is_some() {
                 now_playing_changed(c);
             }
         }
-        _ => set_now_playing(c, id).await,
+        _ => {
+            let rate = c.p.get("playbackRate").and_then(|r| r.parse::<f64>().ok()).filter(|r| (0.1..=10.0).contains(r));
+            let at = c.p.int("positionMs").map(|ms| (ms.clamp(0, 7 * 24 * 3_600_000), now_ms(), rate.unwrap_or(1.0)));
+            set_now_playing(c, id, at).await
+        }
     }
     empty()
 }
@@ -152,6 +167,11 @@ pub async fn now_playing(c: &Ctx) -> Result<Reply, ApiError> {
     for n in list {
         if let Ok(t) = items::track(c, &n.track_id).await {
             let mut v = items::song_json(&t);
+            if let (Some(ms), Some((_, _, rate))) = (playhead_now(&n), n.playhead) {
+                v["state"] = "playing".into();
+                v["positionMs"] = ms.into();
+                v["playbackRate"] = rate.into();
+            }
             v["username"] = n.username.into();
             v["playerName"] = n.client.into();
             v["minutesAgo"] = ((now() - n.at) / 60).into();
@@ -174,6 +194,7 @@ struct PlaylistRow {
     public: bool,
     created_at: i64,
     updated_at: i64,
+    songs_changed_at: Option<i64>,
     song_count: i64,
     duration_ms: i64,
     cover: Option<String>,
@@ -181,7 +202,7 @@ struct PlaylistRow {
     smart: bool,
 }
 
-const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at,
+const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at, p.songs_changed_at,
     (SELECT COUNT(*) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS song_count,
     (SELECT COALESCE(SUM(t.duration_ms), 0) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS duration_ms,
     (SELECT t.album_id FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id ORDER BY e.position LIMIT 1) AS cover,
@@ -191,7 +212,7 @@ const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.
 fn playlist_json(p: &PlaylistRow) -> Value {
     let mut v = json!({
         "id": p.id, "name": p.name, "comment": p.comment, "owner": p.owner_name, "public": p.public,
-        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at),
+        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at.max(p.songs_changed_at.unwrap_or(0))),
     });
     // a playlist's own picture: the id changes with the playlist, so apps fetch a new picture after a change
     if p.image_path.is_some() {
@@ -282,6 +303,14 @@ pub async fn playlist(c: &Ctx) -> Result<Reply, ApiError> {
 
 async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError> {
     let mut tx = c.st.db.begin().await?;
+    write_entries(&mut tx, pid, ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The playlist's songs are these from now on. To change the ones it has, they're read in the same transaction, begun
+/// with `BEGIN IMMEDIATE`: a change made between the reading and the writing would be lost.
+pub(crate) async fn write_entries(tx: &mut sqlx::SqliteConnection, pid: &str, ids: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
     for (i, id) in ids.iter().enumerate() {
         sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
@@ -292,7 +321,6 @@ async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError>
             .await?;
     }
     sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -349,10 +377,11 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let add: Vec<&str> = c.p.all("songIdToAdd");
     if !remove.is_empty() || !add.is_empty() {
         not_smart(&p)?;
+        let mut tx = c.st.db.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids: Vec<String> =
             sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
                 .bind(&p.id)
-                .fetch_all(&c.st.db)
+                .fetch_all(&mut *tx)
                 .await?;
         // the places are those getPlaylist shows: songs that are missing (or gone) aren't counted, and stay
         let shown: std::collections::HashSet<String> = sqlx::query_scalar(
@@ -360,7 +389,7 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
              AND id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)",
         )
         .bind(&p.id)
-        .fetch_all(&c.st.db)
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .collect();
@@ -377,7 +406,8 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
             place += 1;
         }
         keep.extend(add.iter().map(|s| s.to_string()));
-        set_entries(c, &p.id, &keep).await?;
+        write_entries(&mut tx, &p.id, &keep).await?;
+        tx.commit().await?;
         // songs added to a playlist are in its owner's library
         let added: Vec<String> = add.into_iter().map(String::from).collect();
         crate::shelf::add_and_tell(&c.st, &p.owner_id, &added).await?;

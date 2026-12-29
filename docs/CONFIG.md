@@ -5,7 +5,8 @@ Every setting Conductor reads. They go in `config.toml` (Prelude, `conductor set
 them there. Every setting can also come from the environment as `CONDUCTOR_` + its name in capitals (handy for Docker), which
 wins over the file: `CONDUCTOR_TRIAL_PER_DAY=5`, `CONDUCTOR_SPOTIFY_SYNC=true`, lists comma-separated
 (`CONDUCTOR_DISCOVERY=weekly-jams,daily-jams`). Two have their own names: the music folder is `CONDUCTOR_MUSIC`, and
-`covers_fetch` is `CONDUCTOR_COVERS`. The old `MAESTRO_` names still work.
+`covers_fetch` is `CONDUCTOR_COVERS`. A variable that's there but blank counts as not set (only a blank
+`CONDUCTOR_JAM_LISTEN` says something: no Jam listener). The old `MAESTRO_` names still work.
 
 Paths may use `~`. A setting that isn't there takes the default shown.
 
@@ -14,7 +15,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 | Setting | Default | What it does |
 |---|---|---|
 | `data_dir` | see below | Where the database, the password key and caches live. Keep it on the internal disk, not the music drive. |
-| `listen` | "0.0.0.0:4533" | Address for the apps (Subsonic API). |
+| `listen` | "127.0.0.1:4533" | Address for the apps (Subsonic API). 127.0.0.1 is this computer only: without a setting, no other device reaches Conductor. "0.0.0.0:4533" is every device on your network (what `conductor setup` offers a new server, and what the Docker image has). |
 | `trusted_proxies` | [] | Reverse proxies that are believed about who they ask for (`X-Forwarded-For`), besides one on this computer: addresses or networks, e.g. ["172.30.0.1"]. Needed when Conductor runs in Docker, where a proxy on the same computer arrives as Docker's gateway: without it every app and guest has that one address, and they share its limits (wrong passwords, a Jam's searches). Name only the proxy's own address, and let nothing but the proxy reach Conductor from it (publish the port as `127.0.0.1:4533:4533`): whoever does can say they're anyone. |
 | `libraries` | [] | Music folders. Each one is a library. Environment: `CONDUCTOR_MUSIC`. |
 | `read_only` | false | Never write to the music folders: no downloads filed, no trial songs moved or deleted, no covers saved. For running beside another server (a trial run) on the same music. |
@@ -43,7 +44,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 |---|---|---|
 | `podcast_dir` | (not set) | Where podcast episodes saved on the server go (default: <data_dir>/podcasts). Not the music folder. |
 | `podcast_keep` | 0 | Also keep the newest N episodes of every show saved on the server (0: only the ones asked for). |
-| `podcast_clean_days` | 7 | Played episodes saved on the server go after this many days (0: never). |
+| `podcast_clean_days` | 7 | Played episodes saved on the server go after this many days (0: never). One saved after it was played stays until it's played again. |
 | `podcast_local` | false | Let podcast feeds, episodes and pictures come from this computer or your own network (off: internet only). |
 
 ## Stagehand: songs you don't have, and downloads

@@ -66,8 +66,22 @@ fn cnorm(s: &str) -> String {
     p.replace_all(&s.to_lowercase(), "").chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// What `look_for_cover` found.
+enum Cover {
+    At(String),
+    /// how many of the two (iTunes, Deezer) said they have none
+    None(u8),
+}
+
 /// A big cover's address, or None. The artist must match (or, for a name in another alphabet, the title exactly).
 pub async fn find_cover(st: &AppState, artist: &str, album: &str) -> Option<String> {
+    match look_for_cover(st, artist, album).await {
+        Cover::At(url) => Some(url),
+        Cover::None(_) => None,
+    }
+}
+
+async fn look_for_cover(st: &AppState, artist: &str, album: &str) -> Cover {
     let title = regex::Regex::new(r"\s*[\(\[].*?[\)\]]").unwrap().replace_all(album, "").trim().to_string();
     let (na, nt) = (cnorm(artist), cnorm(&title));
     let latin = artist.is_ascii();
@@ -77,34 +91,40 @@ pub async fn find_cover(st: &AppState, artist: &str, album: &str) -> Option<Stri
         if latin { same_artist } else { same_artist || (same_title && nt.chars().count() >= 4) }
     };
     let term = format!("{artist} {title}");
-    let it: Value = http(st)
+    let mut said = 0;
+    let it = http(st)
         .get(format!("{}/search", st.cfg.itunes_url.trim_end_matches('/')))
         .query(&[("term", term.as_str()), ("entity", "album"), ("limit", "5")])
         .send()
-        .await
-        .ok()?
-        .json()
-        .await
-        .unwrap_or(Value::Null);
+        .await;
+    let it: Value = match it {
+        Ok(r) => {
+            said += 1;
+            r.json().await.unwrap_or(Value::Null)
+        }
+        Err(_) => Value::Null, // no answer: Deezer may have it
+    };
     for r in it["results"].as_array().into_iter().flatten() {
         let (a, t) = (r["artistName"].as_str().unwrap_or(""), r["collectionName"].as_str().unwrap_or(""));
         if fits(a, t)
             && cnorm(t) == nt
             && let Some(u) = r["artworkUrl100"].as_str().filter(|u| !u.is_empty())
         {
-            return Some(u.replace("100x100bb", "1200x1200bb"));
+            return Cover::At(u.replace("100x100bb", "1200x1200bb"));
         }
     }
-    for d in st.catalog.dz.list("search/album", &[("q", &term), ("limit", "5")]).await {
+    let dz = st.catalog.dz.try_list("search/album", &[("q", &term), ("limit", "5")]).await;
+    said += u8::from(dz.is_some());
+    for d in dz.unwrap_or_default() {
         let (a, t) = (d["artist"]["name"].as_str().unwrap_or(""), d["title"].as_str().unwrap_or(""));
         if fits(a, t)
             && cnorm(t) == nt
             && let Some(u) = d["cover_xl"].as_str().or(d["cover_big"].as_str()).filter(|u| !u.is_empty())
         {
-            return Some(u.to_string());
+            return Cover::At(u.to_string());
         }
     }
-    None
+    Cover::None(said)
 }
 
 fn has_image(dir: &Path) -> bool {
@@ -123,7 +143,8 @@ fn has_embedded(file: &Path) -> bool {
 }
 
 /// Albums with no picture get a cover.jpg in their folder. Only real album folders (Albums/Artist/Album) that hold
-/// just that album; nothing is ever overwritten; misses are tried again after 14 days.
+/// just that album; nothing is ever overwritten; misses are tried again after 14 days (a day when only one of the two
+/// services answered).
 pub async fn covers_once(st: &AppState) -> Result<usize> {
     let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
         "SELECT t.library_id, t.rel_path, t.album_id, al.artist_name, al.name FROM track t JOIN album al ON al.id = t.album_id WHERE t.missing_since IS NULL",
@@ -166,17 +187,25 @@ pub async fn covers_once(st: &AppState) -> Result<usize> {
         if miss.is_some_and(|at| now() - at < 14 * 86_400) {
             continue;
         }
-        let url = find_cover(st, &artist, &name).await;
+        let cover = look_for_cover(st, &artist, &name).await;
+        if let Cover::None(0) = cover {
+            break; // nobody answers (no internet): the next round tries again
+        }
         if !st.cfg.slskd_fast_test {
             tokio::time::sleep(Duration::from_millis(1500)).await; // gentle with the free directories
         }
-        let Some(url) = url else {
-            sqlx::query("INSERT OR REPLACE INTO catalog_cache (kind, key, value, at) VALUES ('cover-miss', ?, NULL, ?)")
-                .bind(&album)
-                .bind(now())
-                .execute(&st.db)
-                .await?;
-            continue;
+        let url = match cover {
+            Cover::At(url) => url,
+            Cover::None(said) => {
+                // (kept as if it were 13 days old: asked again in a day)
+                let at = if said < 2 { now() - 13 * 86_400 } else { now() };
+                sqlx::query("INSERT OR REPLACE INTO catalog_cache (kind, key, value, at) VALUES ('cover-miss', ?, NULL, ?)")
+                    .bind(&album)
+                    .bind(at)
+                    .execute(&st.db)
+                    .await?;
+                continue;
+            }
         };
         let res: Result<()> = async {
             let data = http(st).get(&url).timeout(Duration::from_secs(30)).send().await?.bytes().await?;

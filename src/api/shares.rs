@@ -5,6 +5,7 @@
 //!   Anyone (public, on the Jam listener, at `jam_public_url`):
 //!     GET /jam/s/<token>               the page               GET /jam/s/<token>/state
 //!     GET /jam/s/<token>/stream/<n>    the n-th song's file   GET /jam/s/<token>/cover/<n>?s=
+//!                       (?as=mp3: converted, for a browser that can't play the file)
 //!
 //! The songs are fixed when the share is made. Visitors get only those songs, by their place in the list (never an
 //! id), with a rate limit per address. A share works until it expires or is deleted.
@@ -13,7 +14,6 @@ use std::{collections::HashMap, net::SocketAddr, sync::LazyLock, sync::Mutex};
 
 use axum::{
     Json, Router,
-    body::Body,
     extract::{ConnectInfo, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -21,8 +21,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 
 use super::{ApiError, Ctx, Reply, Shared, empty, items, media, ok};
 use crate::db::{self, now};
@@ -312,10 +310,17 @@ async fn nth(st: &Shared, token: &str, n: usize) -> Option<(i64, String, String,
         .ok()?
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StreamQ {
+    r#as: Option<String>,
+}
+
 async fn stream(
     State(st): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((token, n)): Path<(String, usize)>,
+    Query(q): Query<StreamQ>,
     req: Request,
 ) -> Response {
     if !token_ok(&token) {
@@ -329,25 +334,26 @@ async fn stream(
     let Some(path) = crate::library::track_path(&st.libs, lib, &rel).filter(|p| p.is_file()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let mut fwd = axum::http::Request::builder().uri("/");
-    for k in [header::RANGE, header::IF_RANGE] {
-        if let Some(v) = req.headers().get(&k) {
-            fwd = fwd.header(&k, v);
+    // (an MP3 is one already)
+    let mp3 = q.r#as.as_deref() == Some("mp3") && content_type != "audio/mpeg";
+    let resp = if mp3 {
+        match media::as_mp3(&st, req.headers(), &path).await {
+            Ok(Reply::Raw(r)) => r,
+            Ok(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(e) => return e.http.into_response(),
         }
-    }
-    let Ok(fwd) = fwd.body(Body::empty()) else { return StatusCode::BAD_REQUEST.into_response() };
-    let resp = match ServeFile::new(path).oneshot(fwd).await {
-        Ok(r) => r,
-        Err(never) => match never {},
+    } else {
+        media::send_file(&path, req.headers(), &[], None).await
     };
     let (mut parts, body) = resp.into_parts();
     if parts.status.is_success()
+        && !mp3
         && let Ok(v) = content_type.parse()
     {
         parts.headers.insert(header::CONTENT_TYPE, v);
     }
     parts.headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, no-store"));
-    Response::from_parts(parts, Body::new(body))
+    Response::from_parts(parts, body)
 }
 
 #[derive(Deserialize, Default)]

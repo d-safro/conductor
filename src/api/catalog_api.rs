@@ -413,10 +413,27 @@ async fn own_copy(c: &Ctx, local: String) -> Result<Reply, ApiError> {
     Box::pin(super::media::stream(&sub(c, p), false)).await
 }
 
+/// Deezer doesn't answer (a failed call is asked again a minute later), so a song you don't have can't be asked for.
+fn no_deezer() -> ApiError {
+    ApiError::new(0, "Deezer doesn't answer right now, so this can't be downloaded. Try again in a minute.")
+}
+
+/// Before anything is changed: every one of these songs can be asked for.
+async fn can_ask(c: &Ctx, keys: &[String]) -> Result<(), ApiError> {
+    for k in keys {
+        if !catalog::can_ask(&c.st, k).await? {
+            return Err(no_deezer());
+        }
+    }
+    Ok(())
+}
+
 async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
     let mut albums: Vec<String> = vec![];
     let mut here: Vec<String> = vec![];
+    // (what can be done is done, and then it's said that the rest couldn't: asked again, nothing is done twice)
+    let mut unanswered = false;
     for (k, v) in &c.p.0 {
         let is_item = ["id", "albumId", "artistId"].contains(&k.as_str());
         if !(is_item && is_dz(v)) {
@@ -425,14 +442,22 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
         }
         if dz_id(v, 't').is_some() {
             if on {
-                catalog::ask(&c.st, v, &c.user.id, true, None, false).await?;
+                if catalog::can_ask(&c.st, v).await? {
+                    catalog::ask(&c.st, v, &c.user.id, true, None, false).await?;
+                } else {
+                    unanswered = true;
+                }
             } else if let Some(local) = catalog::unheart(&c.st, v, &c.user.id).await? {
                 rest.0.push(("id".into(), local)); // it has arrived: unheart your copy as well
             }
         } else if let Some(a) = dz_id(v, 'a') {
             // a whole ⬇ album, like Spotify's "save album": every song on it you don't have is downloaded, and the
             // heart goes on the album (with your liked albums), not on each song (Liked songs stays yours)
-            for t in catalog::album_tracks(&c.st, a).await {
+            let Some(tracks) = catalog::try_album_tracks(&c.st, a).await else {
+                unanswered = true;
+                continue;
+            };
+            for t in tracks {
                 let k = format!("dz-t-{}", t["id"]);
                 if !on {
                     if let Some(local) = catalog::unheart_album_song(&c.st, &k, &c.user.id).await? {
@@ -442,6 +467,10 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
                 }
                 match catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await {
                     None => {
+                        if !catalog::can_ask(&c.st, &k).await? {
+                            unanswered = true;
+                            break;
+                        }
                         catalog::ask_for_album(&c.st, &k, &c.user.id).await?;
                     }
                     Some(s) => here.push(s.id), // the server has it
@@ -459,9 +488,10 @@ async fn star(c: &Ctx, on: bool) -> Result<Reply, ApiError> {
     albums.dedup();
     rest.0.extend(albums.into_iter().map(|id| ("albumId".to_string(), id)));
     if rest.0.iter().any(|(k, _)| ["id", "albumId", "artistId"].contains(&k.as_str())) {
-        return super::userdata::star(&sub(c, rest), on).await;
+        let r = super::userdata::star(&sub(c, rest), on).await?;
+        return if unanswered { Err(no_deezer()) } else { Ok(r) };
     }
-    super::empty()
+    if unanswered { Err(no_deezer()) } else { super::empty() }
 }
 
 /// The library album this song of yours is on.
@@ -474,6 +504,7 @@ async fn create_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let theirs: Vec<String> = c.p.all("songId").into_iter().filter(|v| is_dz(v)).map(String::from).collect();
     let mut rest = c.p.clone();
     rest.0.retain(|(k, v)| !(k == "songId" && is_dz(v)));
+    can_ask(c, &theirs).await?;
     let r = super::userdata::create_playlist(&sub(c, rest)).await?;
     let Reply::Ok(v) = &r else { return Ok(r) };
     let pid = sv(&v["playlist"], "id").to_string();
@@ -488,6 +519,7 @@ async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let theirs: Vec<String> = c.p.all("songIdToAdd").into_iter().filter(|v| is_dz(v)).map(String::from).collect();
     let mut rest = c.p.clone();
     rest.0.retain(|(k, v)| !(k == "songIdToAdd" && is_dz(v)));
+    can_ask(c, &theirs).await?;
     let r = super::userdata::update_playlist(&sub(c, rest)).await?;
     for k in theirs {
         catalog::ask(&c.st, &k, &c.user.id, false, Some(&pid), false).await?;
@@ -495,9 +527,12 @@ async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     Ok(r)
 }
 
-/// Playing a ⬇ song: if you have it after all, the play counts for your copy.
+/// Playing a ⬇ song: if you have it after all, the play counts for your copy; else once it has arrived.
 async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
+    // the places of the ids left out: a play's `time` is the one at its id's place, so theirs go too
+    let mut left_out = vec![];
+    let mut place = 0;
     for (k, v) in &c.p.0 {
         if k == "id" && is_dz(v) {
             let local: Option<String> = sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?")
@@ -515,16 +550,28 @@ async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
             match mine {
                 Some(m) => rest.0.push(("id".into(), m)), // you have it after all: the play counts for your copy
                 None => {
+                    left_out.push(place);
                     // playing a ⬇ song (any app reports "now playing"): it's downloaded on trial
-                    if let Err(e) = catalog::ask(&c.st, v, &c.user.id, false, None, true).await {
-                        tracing::warn!("couldn't start a trial download for {v}: {e:#}");
+                    match catalog::ask(&c.st, v, &c.user.id, false, None, true).await {
+                        Ok(true) if c.p.bool("submission").unwrap_or(true) => {
+                            let at = c.p.all("time").get(place).and_then(|t| t.parse::<i64>().ok()).map_or_else(crate::db::now, |ms| ms / 1000);
+                            crate::scrobble::wait_for_song(&c.st, &c.user.id, v, at, &c.client).await?;
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("couldn't start a trial download for {v}: {e:#}"),
                     }
                 }
             }
         } else {
             rest.0.push((k.clone(), v.clone()));
         }
+        place += usize::from(k == "id");
     }
+    let mut time = 0;
+    rest.0.retain(|(k, _)| {
+        time += usize::from(k == "time");
+        k != "time" || !left_out.contains(&(time - 1))
+    });
     if rest.0.iter().any(|(k, _)| k == "id") {
         return super::userdata::scrobble(&sub(c, rest)).await;
     }
@@ -567,13 +614,19 @@ fn instant_words(c: &Ctx, out: &mut [Value]) {
 /// fetch=true first asks for each one on trial (you're playing it, queued it, or autoplay / radio picked it);
 /// `ahead` gets songs about to play ready to play at once (instant.rs).
 async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
-    let keys: Vec<String> = c.p.all("id").into_iter().filter(|k| dz_id(k, 't').is_some()).take(100).map(String::from).collect();
+    let keys: Vec<String> = c.p.all("id").into_iter().filter(|k| dz_id(k, 't').is_some()).take(5000).map(String::from).collect();
     let fetch = c.p.bool("fetch") == Some(true);
     let mut stat = status_map(c, &keys).await;
     let mut out = vec![];
+    let mut asked = 0;
     for k in &keys {
         let mut v = status_json(k, stat.get(k));
         if fetch && (v["status"] == "none" || v["status"] == "notfound") {
+            // (each is a question to Deezer: so many at a time. The rest aren't in the answer, and an app asks again)
+            asked += 1;
+            if asked > 100 {
+                continue;
+            }
             let t = c.st.catalog.dz.get(&format!("track/{}", dz_id(k, 't').unwrap()), &[]).await;
             let mine = catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await;
             if let Some(m) = mine {

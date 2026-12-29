@@ -2,34 +2,43 @@
 
 The detailed list. The [README](../README.md) has the short version.
 
-- **Library**: scans music folders (FLAC, MP3, Opus, Ogg, M4A/AAC, WAV, AIFF, APE, WavPack, …), reads tags
+- **Library**: scans music folders (FLAC, MP3, Opus, Ogg, M4A/AAC, WAV, AIFF, APE, WavPack, WMA, DSF, …; a file with the
+  wrong ending is read as what it is), reads tags
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
-  Latin-1 is read as it was meant), and gives each song, album and artist an
+  Latin-1 is read as it was meant; of several artists each tagged by itself all are shown and found, and the song is
+  listed with the first's), and gives each song, album and artist an
   id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
   kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
   hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
   songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album
   name; albums and artists are spelt as most of their songs spell them. Unchanged files are skipped, so a rescan
-  takes milliseconds.
+  takes milliseconds. Folders that hold deleted files or old versions are left out: `.Trash`, `.Trash-1000`, `.Trashes`,
+  `$RECYCLE.BIN`, a NAS's `#recycle`, `@Recycle` and `.recycle`, Syncthing's `.stversions`, Resilio's `.sync`,
+  `.dropbox.cache` and snapshots (`.snapshots`, `.snapshot`, `#snapshot`); the log of each scan names those it left
+  out. Any other folder is read, one that starts with a dot too.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
-  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone.
+  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone,
+  until an admin says in Podium (Status, Music folders) that they were deleted. Songs in a folder that can't be read stay.
+  A file the drive gives an error for keeps what's known of it, and is read at the next scan.
   The server rescans as soon as the folder is back.
 - **Subsonic API** (`/rest/<method>`, JSON and XML, GET and form POST): `ping`, `getLicense`,
   `getOpenSubsonicExtensions`, `getMusicFolders` (each music folder; `musicFolderId`, once or more, keeps `getArtists`,
   `getIndexes`, `getAlbumList(2)`, `getRandomSongs`, `getSongsByGenre`, `getGenres`, `getStarred(2)` and `search2/3`
   to those folders, and a folder that isn't there is "not found"), `getArtists`, `getIndexes`, `getArtist`, `getAlbum`, `getSong`,
   `getMusicDirectory`, `getAlbumList(2)` (all list types), `getRandomSongs`, `getSongsByGenre`, `getGenres`,
-  `search2/3`, `getStarred(2)`, `star`, `unstar`, `setRating`, `scrobble`, `reportPlayback`, `getNowPlaying`,
+  `search2/3`, `getStarred(2)`, `star`, `unstar`, `setRating`, `scrobble`, `reportPlayback`, `getNowPlaying` (with `positionMs` from apps that report it),
   `getTopSongs`, `getSimilarSongs(2)` (AudioMuse's sound-alikes, then the artist's songs in turns with those of the
   artists that go with it, closest first, then the genre), `getArtistInfo(2)` (Wikipedia biography through MusicBrainz and
   Wikidata, pictures and similar artists from Deezer), `getAlbumInfo(2)` (Wikipedia notes, Cover Art Archive
   pictures; both looked up once when first asked, then kept; `info_online`, `info_lang`),
-  playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, internet radio (all), `getScanStatus`, `startScan`, `stream`
+  playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, `tokenInfo` (whose API key it is), internet radio (all), `getScanStatus`, `startScan`, `stream`
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
-  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached), `getLyrics`, `getLyricsBySongId`
-  (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
+  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached,
+  made again once a scan finds the picture changed), `getLyrics`, `getLyricsBySongId`
+  (`.lrc` files next to the song (UTF-8, UTF-16, western or cyrillic Windows; `[offset:]` counts), embedded lyrics, else
+  **LRCLIB** online, remembered; synced when timed).
 - **Search that forgives** (`search2/3`, so every app; the guest pages of Ensemble and Chorus; Recital): names are
   compared lower case, without accents or punctuation ("beyonce" finds Beyoncé, "acdc" AC/DC, "dont" Don't), a
   misspelt word is corrected against the words of your library ("beatls", "bohemain rapsody"), a word too many is
@@ -165,13 +174,14 @@ The detailed list. The [README](../README.md) has the short version.
   (`ignoreTagProblems`). In Podium's "Fix details" tab and in Encore. Every app hears `songsChanged`.
 - **Chorus** (collaborative playlists): `playlistShareStart/End`, `playlistShares`; friends open the link (on the Jam
   listener, `/jam/pl/<token>`), search your library and add songs to the real playlist; they can take out only
-  their own. Links last 30 days.
+  their own. Links last 30 days, and take up to 500 songs from friends, however long the playlist is.
 - **Repertoire**, your mixes (`getMixes`, `setMix`, `refreshMix`; per user, as real playlists): Discover Weekly (Mondays: 30
   songs you don't have, fetched on trial for a week), Release Radar (Fridays: new releases from followed and top
-  artists), Daily Mix 1–6 (your library around your top artists, ~30% new to you), Daylist (what you play at this
+  artists), Daily Mix 1–6 (your library around your top artists, ~30% new to you, picked anew every day), Daylist (what you play at this
   time of day). Discover and Radar need the catalog (Deezer + slskd).
 - **Marquee**, concerts near you (`getConcerts`, `refreshConcerts`): weekly, upcoming shows of the artists you play and follow
   near the town set in Encore; Ticketmaster with the key set there, else MusicBrainz events (`concerts`).
+  Artists that couldn't be looked up keep their shows, and are looked up again within a day.
 - **Libretto**, lyrics translation (`translateLyrics`, optional): translated or romanized line by line by a local **Ollama**
   (`ollama_url`, `translate_model`); kept once done.
 - **Interlude**, the DJ (`getDjLine` / `djAudio`, optional): before a song, a line or two about it written by the same Ollama
@@ -182,7 +192,8 @@ The detailed list. The [README](../README.md) has the short version.
   `info.jsonl` (`mixinfo_dir`); songs not measured yet are put first in its `wanted.txt`.
 - **Ensemble** (Jam): `jamStart/State/Poll/End` for the app; the guest page on its own listener (`jam_listen`, default
   127.0.0.1:4535: nothing else is served there), with rate limits and covers only from the queue or guests' searches.
-  Set `jam_public_url` to the address guests open (e.g. through Tailscale Funnel).
+  Set `jam_public_url` to the address guests open (e.g. through Tailscale Funnel). One per account: started on
+  another of your devices, it goes on there with the same link; 12 hours without a word from the app and it's over.
   **Listening along** (the host's choice, `jamStart` `listen`): guests hear the music on their own devices, in time
   with the host. The host's app sends a playhead (a position and the server's time it was that, `jamTime`); the page
   asks the server's clock (`/jam/<token>/time`), plays the song itself (`/jam/<token>/stream/<id>`: the playing
@@ -192,7 +203,8 @@ The detailed list. The [README](../README.md) has the short version.
 - **Podcasts**: the whole Subsonic podcast API; feeds checked every 2 hours; episodes stream through from the
   podcast's server (with seeking) unless saved on the server (`downloadPodcastEpisode`, or `podcast_keep` newest
   per show; a saved episode is converted like a song when the app asks for another format or a lower bitrate,
-  and kept in the same cache); played saved episodes go after `podcast_clean_days`; covers fetched once and kept; progress and
+  and kept in the same cache); played saved episodes go after `podcast_clean_days` (one
+  saved after it was played stays until it's played again); covers fetched once and kept; progress and
   bookmarks per user. Episode and show ids are the same as music-lookup's. Adding, removing, refreshing and saving
   shows is for admins. Feeds, episodes and covers are fetched only from the internet, redirects included, never this
   computer or your network (`podcast_local = true` allows those).
@@ -273,8 +285,9 @@ The detailed list. The [README](../README.md) has the short version.
   Set `lidarr_url`, `lidarr_api_key`, and `lidarr_downloads` when Lidarr sees the downloads folder at another path.
 - **AudioMuse-AI** (optional; set `audiomuse_url` / `audiomuse_token`): `getSonicSimilarTracks` and `findSonicPath`
   from AudioMuse's analysis, and Encore's read-only recommendation calls at `/rest/audiomuse/<endpoint>` (an
-  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know) Conductor's
-  own analysis answers, and only for a song not analysed yet do these say "not available" (apps fall back).
+  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know, or when it
+  hasn't answered in 8 seconds, and then for the next two minutes) Conductor's own analysis answers, and only for a
+  song not analysed yet do these say "not available" (apps fall back).
 - **Scrobbling, for everyone** (`encore.scrobbling`): each user links their own **ListenBrainz** (their token,
   checked with ListenBrainz) and **Last.fm** (approved on Last.fm's own page; the server needs `lastfm_api_key` and
   `lastfm_secret`), in Encore's settings. Plays and "playing now" go to every service they linked; plays a service
@@ -285,20 +298,22 @@ The detailed list. The [README](../README.md) has the short version.
   you have go straight in, the rest are downloaded into `Discovery/` and join as they arrive; when the next list
   comes, songs you didn't keep (heart, 4+, another playlist) are deleted and kept ones move to `Songs/`. (Explo's job.)
 - **Spotify sync** (spotify-sync + `music-download songs`): every 6 hours your Spotify Liked Songs and chosen playlists
-  become playlists here ("Synced from Spotify"), in Spotify's order, Liked Songs hearted; songs you don't have are
+  become playlists here ("Synced from Spotify"), in Spotify's order, Liked Songs hearted (one whose heart you
+  take off here stays so, though it's still in Spotify's Liked Songs); songs you don't have are
   matched on Deezer (ISRC first) and asked for. The login and choices come from spotify.py's folder via
   `import-music-lookup`.
 - **Imports waiting**: at most 5 per user (being read, or read and not started), each up to 2 GB; start or discard
   one to make room. Uploads not started are removed after a day.
 - **Transpose**, imports from other services (`conductor import`, Podium's Transpose tab, `encore.import`): your liked songs
   (→ hearts), saved albums (→ starred), followed artists (→ follows), playlists (in order), listening history (→ plays
-  with their times; under 30 s → skips), ratings, play counts and podcasts, from:
+  with their times; under 30 s → skips), ratings, play counts and podcasts (an admin's import only: they're the same for everyone), from:
   Spotify (account data, extended streaming history, Exportify CSVs, or the signed-in account), Apple Music / iTunes
   (Library.xml, Apple's privacy export), YouTube Music (Google Takeout; history as JSON), Last.fm (by user name;
   `lastfm_api_key`), ListenBrainz's export, Deezer (a public profile), and M3U / CSV playlists. The format is told
   from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name (a live, acoustic
   or remixed version only by the same version, else it's a song you don't have); you see what was found, the match
-  rate and what would change before anything does; plays already there aren't added twice;
+  rate and what would change before anything does; plays already there aren't added twice,
+  and the playlists an import made are updated by the next one from the same service;
   each import can be undone; songs you don't have can be asked for (off unless you give a number). Only music data is
   read: IP addresses, countries, devices and searches in the exports are never stored, and an upload is deleted
   once imported. `--to URL --as USER` sends an import to any Subsonic server instead (stars, playlists, past plays
@@ -317,14 +332,15 @@ The detailed list. The [README](../README.md) has the short version.
     added, songs removed there go, the order follows. Songs you added here by hand don't survive an update; unlink the
     playlist to keep it as it is.
   - *Kept up to date:* a linked playlist can be read again by itself every `link_sync_hours` (a day), for playlists
-    that change (a weekly one, a friend's). One that can't be read any more keeps its songs and says why.
+    that change (a weekly one, a friend's). One that can't be read any more, or only in part, keeps its songs
+    and says why.
   - *What it needs:* Spotify, Apple Music and Deezer need no account and no key. Only what's public (or shared by
     link) can be read. Spotify without a sign-in gives a playlist's first 100 songs (the server's own Spotify
     sign-in, when Spotify sync has one, gives them all, for its owner and admins); Apple Music's page gives about
     the first 100 as well; TIDAL needs its free API key on the server (`tidal_client_id`, `tidal_client_secret`).
     YouTube Music and Amazon Music links aren't read (their exports are).
   - Each is an import like the others: it can be undone, and each user's linked playlists are their own.
-- **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
+- **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; a song the browser can't play (Apple Lossless, say) is converted for it; phone and desktop, no outside files.
 - **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get (or saying which song you already have, or sending a file),
   where songs are downloaded from and whether each place is ready, fixing songs' details (the songs that look wrong, suggested fixes, undo), Lidarr albums,
   users (add, with their own library or the shared one; set password, new API key, change the library),

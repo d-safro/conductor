@@ -264,7 +264,7 @@ fn zips() {
 fn audio_tags() {
     // files a download could bring: random bytes and damaged real files, with audio names
     let dir = tempfile::tempdir().unwrap();
-    let seeds: Vec<(&str, Vec<u8>)> = ["mp3", "flac", "m4a", "ogg", "opus", "wav"]
+    let seeds: Vec<(&str, Vec<u8>)> = ["mp3", "flac", "m4a", "ogg", "opus", "wav", "wma", "oga"]
         .iter()
         .map(|ext| {
             let p = dir.path().join(format!("seed.{ext}"));

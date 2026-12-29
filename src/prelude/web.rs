@@ -61,13 +61,22 @@ async fn no_users(st: &Shared) -> bool {
     crate::auth::admin_count(&st.db).await.map(|n| n == 0).unwrap_or(false)
 }
 
-fn closed() -> Response {
-    (StatusCode::NOT_FOUND, "Conductor is set up: sign in at /admin. (Or run `conductor setup` on the server.)").into_response()
+/// Not open to this one: because there's an admin, or because there's none and it came without the link. (Docker's
+/// port mapping hands on every connection from its own address, so there the server's own browser needs the link too.)
+fn closed(no_users: bool) -> Response {
+    let why = if no_users {
+        "Conductor has no admin yet. From here, making the first one takes the one-time link: run `conductor setup link` on the server \
+         (with Docker: docker exec conductor conductor setup link)."
+    } else {
+        "Conductor is set up: sign in at /admin. (Or run `conductor setup` on the server.)"
+    };
+    (StatusCode::NOT_FOUND, why).into_response()
 }
 
 async fn page(State(st): State<Shared>, req: Request) -> Response {
-    if !allowed(no_users(&st).await, local(&req), token_of(&req).as_deref(), &st.setup_token) {
-        return closed();
+    let none = no_users(&st).await;
+    if !allowed(none, local(&req), token_of(&req).as_deref(), &st.setup_token) {
+        return closed(none);
     }
     static C: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::page::csp(PAGE, crate::page::ADMIN_POLICY));
     ([(header::CONTENT_SECURITY_POLICY, C.as_str()), (header::X_FRAME_OPTIONS, "DENY"), (header::CACHE_CONTROL, "no-store")], Html(PAGE))
@@ -75,8 +84,9 @@ async fn page(State(st): State<Shared>, req: Request) -> Response {
 }
 
 async fn status(State(st): State<Shared>, req: Request) -> Response {
-    if !allowed(no_users(&st).await, local(&req), token_of(&req).as_deref(), &st.setup_token) {
-        return closed();
+    let none = no_users(&st).await;
+    if !allowed(none, local(&req), token_of(&req).as_deref(), &st.setup_token) {
+        return closed(none);
     }
     let libs: Vec<Value> = st
         .libs
@@ -87,10 +97,11 @@ async fn status(State(st): State<Shared>, req: Request) -> Response {
 }
 
 async fn admin(State(st): State<Shared>, req: Request) -> Response {
-    let ok = allowed(no_users(&st).await, local(&req), token_of(&req).as_deref(), &st.setup_token);
+    let none = no_users(&st).await;
+    let ok = allowed(none, local(&req), token_of(&req).as_deref(), &st.setup_token);
     let header = req.headers().get("x-conductor").and_then(|v| v.to_str().ok()) == Some("1");
     if !ok {
-        return closed();
+        return closed(none);
     }
     if !header {
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "missing X-Conductor header" }))).into_response();
@@ -110,7 +121,7 @@ async fn admin(State(st): State<Shared>, req: Request) -> Response {
             let _ = std::fs::remove_file(st.cfg.data_dir.join(SETUP_TOKEN));
             Json(json!({ "ok": true })).into_response()
         }
-        Ok(None) => closed(),
+        Ok(None) => closed(false),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{e:#}") }))).into_response(),
     }
 }

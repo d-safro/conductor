@@ -374,6 +374,150 @@ async fn yes_with(config: &Path, args: &[&str], drives: Vec<Drive>) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// The music step again: each folder's name and settings stay (they were made up anew: "Music", "Music 2").
+#[tokio::test]
+async fn the_music_step_again_keeps_the_folders_names() {
+    let base = services().await;
+    let p = place(&base);
+    let (dl, new) = (p.root.join("dl"), p.root.join("new"));
+    for d in [&dl, &new] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("b.mp3"), b"x").unwrap();
+    }
+    let before = format!(
+        "import_library = \"Downloads\"\n[[libraries]]\nname = \"Main\"\npath = {:?}\nscan_threads = 4\n[[libraries]]\nname = \"Downloads\"\npath = {:?}\n",
+        p.music, dl
+    );
+    let libs = || -> Vec<(String, PathBuf, Option<usize>)> {
+        conductor::config::Config::load(Some(p.config.clone())).unwrap().libraries.into_iter().map(|l| (l.name, l.path, l.scan_threads)).collect()
+    };
+    let (main, downloads) = (("Main".to_string(), p.music.clone(), Some(4)), ("Downloads".to_string(), dl.clone(), None));
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &["", "", "", "", ""]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone()], "Enter to every question");
+    yes(&p.config, &["--yes", "music"]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone()], "--yes");
+    // one more folder gets a name of its own
+    scripted(&p.config, &["music"], &["", "", "", "", new.to_str().unwrap(), "", ""]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone(), ("Music 3".to_string(), new.clone(), None)]);
+    // in another order, and one taken out
+    yes(&p.config, &["--yes", "music", "--music", dl.to_str().unwrap()]).await;
+    assert_eq!(libs(), [downloads]);
+    // one whose place changed is the same folder still: the library goes by the name when its folder has moved
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &[new.to_str().unwrap(), "", p.music.to_str().unwrap(), "", ""]).await;
+    assert_eq!(libs().iter().map(|l| (l.0.as_str(), l.1.clone())).collect::<Vec<_>>(), [("Music", new.clone()), ("Main", p.music.clone())]);
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &[new.to_str().unwrap(), "", "", "", ""]).await;
+    assert_eq!(libs()[0], ("Main".to_string(), new, Some(4)));
+}
+
+/// Without `listen` Conductor answers on this computer only: setup says so, and never opens it to the network by itself.
+#[tokio::test]
+async fn no_address_set_is_this_computer_only() {
+    let base = services().await;
+    let p = place(&base);
+    let set = || conductor::config::Config::load(Some(p.config.clone())).unwrap().listen.to_string();
+    let out = yes(&p.config, &["--yes", "music", "--music", p.music.to_str().unwrap()]).await;
+    assert!(out.contains("Address: 127.0.0.1:4533 (this computer only"), "{out}");
+    let out = yes(&p.config, &["--yes", "server"]).await;
+    assert_eq!(set(), "127.0.0.1:4533", "running setup again changes nothing: {out}");
+    // a new server is offered to the devices at home, as always
+    let new = p.root.join("new/config.toml");
+    let out = yes(&new, &["--yes", "server"]).await;
+    assert!(out.contains("Address: 0.0.0.0:4533\n") && read(&new).contains("listen = \"0.0.0.0:4533\""), "{out}");
+}
+
+/// A container that doesn't start (Docker stopped, a wrong VPN key) ended the whole setup, before the answers were saved.
+#[cfg(unix)]
+#[test]
+fn a_downloader_that_does_not_start_keeps_the_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (music, data, bin) = (tmp.path().join("music"), tmp.path().join("data"), tmp.path().join("bin"));
+    for d in [&music, &bin] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(music.join("a.mp3"), b"x").unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$*\" in\n\"compose up\"*) echo 'container conductor-gluetun is unhealthy' >&2; exit 1;;\nesac\nexit 0\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let config = data.join("config.toml");
+    let dl = tmp.path().join("dl");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_conductor"))
+        .env("PATH", path)
+        .env("CONDUCTOR_VPN_KEY", "a-mistyped-key")
+        .args(["--config", config.to_str().unwrap(), "setup", "--yes", "--start", "--music", music.to_str().unwrap(), "--listen", "127.0.0.1:45961"])
+        .args(["--downloads", "docker", "--slsk-user", "someone", "--slsk-pass", "pw", "--downloads-dir", dl.to_str().unwrap()])
+        .args(["--vpn", "provider", "--vpn-provider", "protonvpn", "--no-domain", "--service", "none"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("conductor-gluetun is unhealthy") && out.contains("7. Reach Conductor"), "it says so and goes on: {out}");
+    let c = conductor::config::Config::load(Some(config)).unwrap();
+    assert_eq!((c.vpn.as_str(), c.downloads_require_vpn, c.slskd_url.is_some()), ("gluetun", true, true));
+}
+
+/// "No" to what's on takes it out (it left it on, and the summary said so of only some of it).
+#[tokio::test]
+async fn no_to_what_is_on_turns_it_off() {
+    let base = services().await;
+    let p = place(&base);
+    let cfg = || conductor::config::Config::load(Some(p.config.clone())).unwrap();
+    // Enter ("No") to Lidarr, AudioMuse, Pitch and Metronome; Last.fm asks for its key and its secret
+    let own = format!("{}listenbrainz_url = \"{base}\"\nlistenbrainz_user = \"me\"\n", read(&p.config));
+    std::fs::write(&p.config, own).unwrap();
+    let out = scripted(&p.config, &["services"], &["", "y", "tok-lb", "y", "key-lfm", "sec-lfm", "", "", "", "y", "https://jam.invalid", "n"]).await;
+    let c = cfg();
+    assert!(c.listenbrainz_token.is_some() && c.lastfm_secret.is_some() && c.jam_public_url.is_some(), "{out}");
+    assert!(out.contains("Also: ListenBrainz, Last.fm, Ensemble"), "{out}");
+    // Enter keeps them
+    scripted(&p.config, &["services"], &["", "", "", "", "", "", "", "", "", "", "", "n"]).await;
+    assert_eq!(cfg().jam_public_url.as_deref(), Some("https://jam.invalid"));
+    let out = scripted(&p.config, &["services"], &["", "n", "n", "", "", "", "n", "n"]).await;
+    let c = cfg();
+    assert_eq!((c.listenbrainz_token, c.listenbrainz_user, c.lastfm_api_key, c.lastfm_secret, c.jam_public_url), (None, None, None, None, None));
+    assert!(out.contains("Also: nothing else"), "{out}");
+    // yes, but nothing given: not a blank token (which counted as one)
+    scripted(&p.config, &["services"], &["", "y", "", "y", "", "", "", "", "", "y", "", "n"]).await;
+    let c = cfg();
+    assert_eq!((c.listenbrainz_token, c.lastfm_api_key, c.lastfm_secret, c.jam_public_url), (None, None, None, None));
+
+    // "No VPN" after a proxy: nothing goes through it any more
+    let px = proxy().await;
+    scripted(&p.config, &["vpn"], &["3", &px, "y", "y"]).await;
+    assert!(conductor::net::downloads_proxy(&cfg()).is_some());
+    scripted(&p.config, &["vpn"], &["4"]).await;
+    let c = cfg();
+    assert!(c.vpn == "none" && conductor::net::downloads_proxy(&c).is_none() && conductor::net::metadata_proxy(&c).is_none());
+    // one set by hand, without that step, stays unless you say so
+    std::fs::write(p.config.with_file_name("secrets.toml"), format!("proxy = \"{px}\"\n")).unwrap();
+    yes(&p.config, &["--yes", "vpn"]).await;
+    assert!(cfg().proxy.is_some());
+    scripted(&p.config, &["vpn"], &["4", "y"]).await;
+    assert!(cfg().proxy.is_none());
+}
+
+/// `docker compose up -d` starts Caddy again only when its entry changed: with only the Caddyfile changed it went on
+/// serving the old domain.
+#[tokio::test]
+async fn a_changed_domain_reaches_the_running_caddy() {
+    let base = services().await;
+    let p = place(&base);
+    let yml = || read(&p.root.join("data/services/caddy.yml")).lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+    yes(&p.config, &["--yes", "domain", "--domain", "old.invalid"]).await;
+    let old = yml();
+    yes(&p.config, &["--yes", "domain"]).await;
+    assert_eq!(yml(), old, "nothing changed: it runs on");
+    yes(&p.config, &["--yes", "domain", "--domain", "new.invalid"]).await;
+    assert_ne!(yml(), old, "a new domain");
+    let new = yml();
+    yes(&p.config, &["--yes", "domain", "--jam-domain", "jam.new.invalid"]).await;
+    assert_ne!(yml(), new, "a name for Jam");
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()

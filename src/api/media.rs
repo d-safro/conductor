@@ -6,7 +6,8 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode, header},
+    response::Response,
 };
 use lofty::prelude::*;
 use serde_json::{Value, json};
@@ -85,7 +86,7 @@ fn levelling(c: &Ctx, t: &items::TrackRow) -> Option<crate::loudness::Applied> {
 }
 
 /// What a stream of a file (its suffix and bitrate) is converted to, if anything: the format the app asks for, mp3
-/// under its `maxBitRate`, or (`timeOffset`) from the middle of it. A download, or `format=raw`, is the file itself.
+/// under its `maxBitRate` when it asks for none, or (`timeOffset`) from the middle of it. A download, or `format=raw`, is the file itself.
 pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) -> Option<(Transcode, i64)> {
     let max = c.p.int("maxBitRate").unwrap_or(0).max(0);
     let format = c.p.get("format").unwrap_or("").to_ascii_lowercase();
@@ -96,7 +97,8 @@ pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) ->
     } else if !format.is_empty() && format != suffix {
         target(&format).map(|x| (x, if max > 0 { max } else { 192 }))
     } else if max > 0 && bitrate > max {
-        target("mp3").map(|x| (x, max))
+        // the format it asked for, when that's what the file is already; mp3 when it asked for none
+        target(&format).or_else(|| target("mp3")).map(|x| (x, max))
     } else if offset > 0 {
         target(if format.is_empty() { "mp3" } else { &format }).map(|x| (x, if max > 0 { max } else { 320 }))
     } else {
@@ -112,17 +114,7 @@ pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) ->
 }
 
 async fn serve_file(c: &Ctx, path: &Path, t: &items::TrackRow, download: bool) -> Result<Reply, ApiError> {
-    let mut req = Request::builder().uri("/");
-    for h in [header::RANGE, header::IF_RANGE, header::IF_MODIFIED_SINCE, header::IF_NONE_MATCH] {
-        if let Some(v) = c.headers.get(&h) {
-            req = req.header(&h, v);
-        }
-    }
-    let req = req.body(Body::empty()).map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-    let resp = match ServeFile::new(path).oneshot(req).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
+    let resp = send_file(path, &c.headers, &[header::IF_MODIFIED_SINCE, header::IF_NONE_MATCH], None).await;
     let (mut parts, body) = resp.into_parts();
     if parts.status.is_success()
         && let Ok(v) = t.content_type.parse()
@@ -132,7 +124,48 @@ async fn serve_file(c: &Ctx, path: &Path, t: &items::TrackRow, download: bool) -
     if download && let Ok(v) = attachment(&format!("{} - {}.{}", t.artist_name, t.title, t.suffix)).parse() {
         parts.headers.insert(header::CONTENT_DISPOSITION, v);
     }
-    Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))))
+    Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)))
+}
+
+/// A file, or the part of it asked for (`Range`), given what an app or browser sent (`h`; of it also the headers in
+/// `more`). With `etag` that says which version it is, else its time does.
+///
+/// A download that goes on says which version it has the first part of (`If-Range`): when that's another one than
+/// there's now, the answer is the whole file. (`ServeFile` takes no notice of it: the old file's start was joined to
+/// the new one's end.)
+pub(crate) async fn send_file(path: &Path, h: &HeaderMap, more: &[HeaderName], etag: Option<String>) -> Response {
+    let mut req = Request::builder().uri("/");
+    let same = match h.get(header::IF_RANGE) {
+        None => true,
+        Some(had) => {
+            let now = match &etag {
+                Some(e) => Some(e.clone()),
+                None => tokio::fs::metadata(path).await.and_then(|m| m.modified()).ok().map(http_date),
+            };
+            now.is_some_and(|n| had.as_bytes() == n.as_bytes())
+        }
+    };
+    for k in more.iter().chain(same.then_some(&header::RANGE)) {
+        if let Some(v) = h.get(k) {
+            req = req.header(k, v);
+        }
+    }
+    // (a path and headers that were sent: always a request)
+    let req = req.body(Body::empty()).unwrap_or_default();
+    let mut resp = match ServeFile::new(path).oneshot(req).await {
+        Ok(r) => r.map(Body::new),
+        Err(never) => match never {},
+    };
+    if let Some(e) = etag.and_then(|e| HeaderValue::from_str(&e).ok()) {
+        resp.headers_mut().remove(header::LAST_MODIFIED);
+        resp.headers_mut().insert(header::ETAG, e);
+    }
+    resp
+}
+
+/// A time as `Last-Modified` says it.
+fn http_date(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t).format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// A name for a file or folder inside a zip: no slashes or characters Windows can't have, not empty.
@@ -252,8 +285,18 @@ pub fn attachment(name: &str) -> String {
 /// as far as its gain says).
 pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, level: Option<crate::loudness::Applied>) -> Result<Reply, ApiError> {
     let offset = c.p.int("timeOffset").unwrap_or(0).max(0);
+    converted(&c.st, &c.headers, path, x, kbps, level, offset).await
+}
+
+/// A file as MP3, for a browser that can't play it (a share link's page).
+pub(super) async fn as_mp3(st: &AppState, h: &HeaderMap, path: &Path) -> Result<Reply, ApiError> {
+    let x = target("mp3").ok_or_else(|| ApiError::not_found("Format"))?;
+    converted(st, h, path, x, 256, None, 0).await
+}
+
+async fn converted(st: &AppState, h: &HeaderMap, path: &Path, x: Transcode, kbps: i64, level: Option<crate::loudness::Applied>, offset: i64) -> Result<Reply, ApiError> {
     let gain = level.map(|l| l.gain);
-    let conv = crate::transcode::convert(&c.st.cfg, &c.st.transcode_slots, path, x, kbps, gain, offset).await.map_err(|e| {
+    let conv = crate::transcode::convert(&st.cfg, &st.transcode_slots, path, x, kbps, gain, offset).await.map_err(|e| {
         let m = e.to_string();
         let http = if m.contains("busy") { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR };
         ApiError { http, ..ApiError::new(0, m) }
@@ -266,17 +309,9 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
     let body = match conv {
         Converted::Cached(file, before) => {
             // from the cache: a plain file, so ranges (seeking) work
-            let mut req = Request::builder().uri("/");
-            for h in [header::RANGE, header::IF_RANGE] {
-                if let Some(v) = c.headers.get(&h) {
-                    req = req.header(h, v);
-                }
-            }
-            let req = req.body(Body::empty()).map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-            let resp = match ServeFile::new(&file).oneshot(req).await {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
+            // (its time is when it was last sent; its name says which song, as it is now, at what quality)
+            let version = file.file_name().map(|n| format!("\"{}\"", n.to_string_lossy()));
+            let resp = send_file(&file, h, &[], version).await;
             let (mut parts, body) = resp.into_parts();
             parts.headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(x.content_type));
             for (k, v) in [Some(&mark), levelled.as_ref()].into_iter().flatten() {
@@ -285,7 +320,7 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
                 }
             }
             parts.headers.insert(header::HeaderName::from_static("x-transcode-cache"), header::HeaderValue::from_static(if before { "hit" } else { "miss" }));
-            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))));
+            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)));
         }
         Converted::Growing(f, state, l) => Body::from_stream(crate::transcode::follow(f, state, l)),
         Converted::Piped(out, first) => {
@@ -303,29 +338,14 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
 
 // ── cover art ──
 
-const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
-const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp"];
-
+/// The cover picture in a folder, the best named one.
 fn folder_image(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(usize, PathBuf)> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        let (Some(stem), Some(ext)) = (p.file_stem(), p.extension()) else { continue };
-        let (stem, ext) = (stem.to_string_lossy().to_lowercase(), ext.to_string_lossy().to_lowercase());
-        if !IMAGE_EXT.contains(&ext.as_str()) {
-            continue;
-        }
-        if let Some(rank) = COVER_NAMES.iter().position(|n| *n == stem)
-            && best.as_ref().is_none_or(|(r, _)| rank < *r)
-        {
-            best = Some((rank, p));
-        }
-    }
-    best.map(|(_, p)| p)
+    let there = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path());
+    there.filter_map(|p| Some((library::cover_rank(&p)?, p))).min_by_key(|(rank, _)| *rank).map(|(_, p)| p)
 }
 
 fn embedded_image(file: &Path) -> Option<Vec<u8>> {
-    let tf = lofty::read_from_path(file).ok()?;
+    let tf = library::read_tagged(file, Default::default()).ok()?.ok()?;
     let mut pics: Vec<&lofty::picture::Picture> = tf.tags().iter().flat_map(|t| t.pictures()).collect();
     pics.sort_by_key(|p| if p.pic_type() == lofty::picture::PictureType::CoverFront { 0 } else { 1 });
     pics.first().map(|p| p.data().to_vec())
@@ -402,45 +422,94 @@ pub fn placeholder(size: u32) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Where a cover comes from.
+enum Source {
+    /// a song's folder, or the song's file
+    Song { library: i64, rel: String },
+    Playlist(PathBuf),
+    /// (its address)
+    Podcast(String),
+}
+
 /// A cover picture for any id (song, album, artist, `pl-<playlist>`), at most `size` pixels on a side.
 /// Navidrome-style ids (`al-<id>_<hash>`, `mf-…`, `ar-…`) work too, for apps that remember them.
+///
+/// Resized ones are kept, each with a time of its own that says which picture it was made from (`Source`, as the
+/// last scan found it; nothing on the music drive is looked at). Once that's another one it's made again. One whose
+/// picture can't be reached now (the drive isn't connected) is still sent.
 pub async fn cover_for(st: &AppState, id: &str, size: Option<u32>) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some((source, stamp)) = cover_source(st, id).await? else { return Ok(None) };
     let cache = size.map(|s| st.cfg.cache_dir().join("covers").join(cache_name(id, s)));
+    let made = made_at(stamp);
+    let mut kept = None;
     if let Some(p) = &cache
         && let Ok(b) = tokio::fs::read(p).await
+        && !b.is_empty()
     {
-        return Ok(Some(b));
-    }
-    let bytes = match id.strip_prefix("pl-") {
-        _ if super::podcasts::is_podcast_id(id) => super::podcasts::cover_bytes(st, id).await.unwrap_or(None),
-        Some(rest) => playlist_image(st, rest.split('_').next().unwrap_or(rest)).await?,
-        None => {
-            let bare = ["mf-", "al-", "ar-"]
-                .iter()
-                .find_map(|p| id.strip_prefix(p))
-                .map(|r| r.split('_').next().unwrap_or(r))
-                .unwrap_or(id);
-            song_image(st, bare).await?
+        if tokio::fs::metadata(p).await.and_then(|m| m.modified()).is_ok_and(|t| t == made) {
+            return Ok(Some(b));
         }
+        kept = Some(b);
+    }
+    let found = match source {
+        Source::Song { library, rel } => song_image(st, library, &rel, size).await,
+        Source::Playlist(p) => Ok(tokio::fs::read(p).await.ok().and_then(|b| sized(b, size))),
+        Source::Podcast(url) => match super::podcasts::cover_bytes(st, &url).await {
+            Ok(b) => Ok(sized(b, size)),
+            Err(_) => Err(ApiError::not_found("Cover art")),
+        },
     };
-    let Some(bytes) = bytes else { return Ok(None) };
-    let Some(size) = size else { return Ok(Some(bytes)) };
-    let resized = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let img = image::load_from_memory(&bytes)?;
-        let img = if img.width() > size || img.height() > size { img.thumbnail(size, size) } else { img };
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&img.to_rgb8())?;
-        Ok(out.into_inner())
-    })
-    .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
+    let picture = match found {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        Err(_) if kept.is_some() => return Ok(kept),
+        Err(e) if e.code == 70 => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if let Some(p) = cache {
-        if let Some(d) = p.parent() {
-            let _ = tokio::fs::create_dir_all(d).await;
-        }
-        let _ = tokio::fs::write(&p, &resized).await;
+        let b = picture.clone();
+        // (one that can't be kept is made again the next time)
+        let _ = tokio::task::spawn_blocking(move || keep_cover(&p, &b, made)).await;
     }
-    Ok(Some(resized))
+    Ok(Some(picture))
+}
+
+/// The time a cover's copy in the cache is given (even seconds from 1980 on, which every file system can keep).
+fn made_at(stamp: i64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(315_532_800 + stamp.rem_euclid(800_000_000) as u64 * 2)
+}
+
+/// A cover put in the cache, whole or not at all. (With the disk full, an empty file was kept and sent from then on.)
+fn keep_cover(to: &Path, b: &[u8], made: std::time::SystemTime) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let part = to.with_extension(format!("{}.part", crate::db::random_id()));
+    let write = || {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(b)?;
+        f.set_modified(made)?;
+        drop(f);
+        std::fs::rename(&part, to)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
+}
+
+/// A picture at most `size` pixels on a side, as a JPEG; as it is without a size. None when it isn't a picture (or one
+/// of a kind that can't be read).
+fn sized(b: Vec<u8>, size: Option<u32>) -> Option<Vec<u8>> {
+    let Some(size) = size else {
+        let read = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok()?;
+        return read.into_dimensions().is_ok().then_some(b);
+    };
+    let img = image::load_from_memory(&b).ok()?;
+    let img = if img.width() > size || img.height() > size { img.thumbnail(size, size) } else { img };
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&img.to_rgb8()).ok()?;
+    Some(out.into_inner())
 }
 
 /// The resized cover's file name for an id (any text an app sends): only letters, digits, "-" and "_", so it stays
@@ -451,45 +520,71 @@ fn cache_name(id: &str, size: u32) -> String {
     format!("{safe}_{size}.jpg")
 }
 
-/// A playlist's own picture (uploaded, or brought over from Navidrome).
-async fn playlist_image(st: &AppState, pid: &str) -> Result<Option<Vec<u8>>, ApiError> {
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT image_path FROM playlist WHERE id = ?").bind(pid).fetch_optional(&st.db).await?.flatten();
-    Ok(match path {
-        Some(p) => tokio::fs::read(st.cfg.playlist_image(&p)).await.ok(),
-        None => None,
-    })
-}
-
-/// The picture for a song, album or artist: an image file in the song's folder, else one inside the file.
-async fn song_image(st: &AppState, id: &str) -> Result<Option<Vec<u8>>, ApiError> {
+/// Where the picture for an id is, and a number that's another once it changes: a playlist's own (uploaded, or brought
+/// over from Navidrome), a podcast's, or for a song, album or artist one of its songs'.
+async fn cover_source(st: &AppState, id: &str) -> Result<Option<(Source, i64)>, ApiError> {
+    if super::podcasts::is_podcast_id(id) {
+        let url = super::podcasts::cover_url(st, id).await?;
+        return Ok(url.map(|u| (library::stamp_of(&u), u)).map(|(s, u)| (Source::Podcast(u), s)));
+    }
+    let bare = |rest: &str| rest.split('_').next().unwrap_or(rest).to_string();
+    if let Some(rest) = id.strip_prefix("pl-") {
+        let path: Option<String> =
+            sqlx::query_scalar("SELECT image_path FROM playlist WHERE id = ?").bind(bare(rest)).fetch_optional(&st.db).await?.flatten();
+        return Ok(path.map(|p| (Source::Playlist(st.cfg.playlist_image(&p)), library::stamp_of(&p))));
+    }
+    let id = ["mf-", "al-", "ar-"].iter().find_map(|p| id.strip_prefix(p)).map(bare).unwrap_or(id.to_string());
     const WHICH: [&str; 3] = [
-        "SELECT library_id, rel_path FROM track WHERE id = ?",
-        "SELECT t.library_id, t.rel_path FROM album al JOIN track t ON t.id = al.cover_track_id WHERE al.id = ?",
-        "SELECT t.library_id, t.rel_path FROM album al JOIN track t ON t.id = al.cover_track_id
+        "SELECT library_id, rel_path, id, size, mtime FROM track WHERE id = ?",
+        "SELECT t.library_id, t.rel_path, t.id, t.size, t.mtime FROM album al JOIN track t ON t.id = al.cover_track_id WHERE al.id = ?",
+        "SELECT t.library_id, t.rel_path, t.id, t.size, t.mtime FROM album al JOIN track t ON t.id = al.cover_track_id
           WHERE al.artist_id = ? AND al.song_count > 0 ORDER BY al.year DESC LIMIT 1",
     ];
-    let mut found = None;
     for q in WHICH {
-        if let Some(r) = sqlx::query_as::<_, (i64, String)>(q).bind(id).fetch_optional(&st.db).await? {
-            found = Some(r);
-            break;
+        if let Some((library, rel, track, len, mtime)) = sqlx::query_as::<_, (i64, String, String, i64, i64)>(q).bind(&id).fetch_optional(&st.db).await? {
+            let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            let folder: Option<i64> = sqlx::query_scalar("SELECT stamp FROM folder_picture WHERE library_id = ? AND dir = ?")
+                .bind(library)
+                .bind(dir)
+                .fetch_optional(&st.db)
+                .await?;
+            let stamp = library::stamp_of(&format!("{track}|{len}|{mtime}|{folder:?}"));
+            return Ok(Some((Source::Song { library, rel }, stamp)));
         }
     }
-    let Some((lib, rel)) = found else { return Ok(None) };
-    let file = library::track_path(&st.libs, lib, &rel).ok_or_else(|| ApiError::not_found("File"))?;
+    Ok(None)
+}
+
+/// A song's picture: an image file in its folder, else (also when that isn't a picture) one inside the file.
+async fn song_image(st: &AppState, lib: i64, rel: &str, size: Option<u32>) -> Result<Option<Vec<u8>>, ApiError> {
+    let file = library::track_path(&st.libs, lib, rel).ok_or_else(|| ApiError::not_found("File"))?;
     if !file.is_file() {
         return match st.libs.iter().find(|(l, _)| *l == lib) {
             Some((_, l)) if !library::is_online(l) => Err(ApiError::offline()),
-            _ => Ok(None),
+            _ => Err(ApiError::not_found("File")),
         };
     }
     tokio::task::spawn_blocking(move || {
-        let from_folder = file.parent().and_then(folder_image).and_then(|p| std::fs::read(p).ok());
-        from_folder.or_else(|| embedded_image(&file))
+        // a GIF or BMP can't be read here, but an app that asks for the picture as it is may show it
+        let other = |b: &[u8]| (size.is_none() && image::guess_format(b).is_ok_and(|f| !f.reading_enabled())).then(|| b.to_vec());
+        let mut last = None;
+        if let Some(p) = file.parent().and_then(folder_image) {
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            let b = match std::fs::read(p) {
+                Err(e) if !matches!(e.kind(), NotFound | PermissionDenied) => return Err(anyhow::Error::from(e).into()),
+                r => r.unwrap_or_default(),
+            };
+            last = other(&b);
+            if let Some(b) = sized(b, size) {
+                return Ok(Some(b));
+            }
+        }
+        let Some(b) = embedded_image(&file) else { return Ok(last) };
+        last = last.or_else(|| other(&b));
+        Ok(sized(b, size).or(last))
     })
     .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))
+    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 fn image_reply(b: Vec<u8>) -> Reply {
@@ -508,11 +603,13 @@ pub struct Line {
     pub text: String,
 }
 
-/// LRC ("[01:02.50]text") into lines; plain text into unsynced lines.
+/// LRC ("[01:02.50]text") into lines; plain text into unsynced lines. A time for each word ("<01:02.50>word") is left
+/// out, and an `[offset:…]` is taken into the lines' times.
 pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
     let mut out = vec![];
     let mut synced = false;
-    for raw in s.lines() {
+    let mut offset = 0;
+    for raw in s.trim_start_matches('\u{feff}').lines() {
         let mut rest = raw.trim();
         let mut stamps = vec![];
         while let Some(r) = rest.strip_prefix('[') {
@@ -522,6 +619,11 @@ pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
                 stamps.push(ms);
             } else if tag.contains(':') && stamps.is_empty() {
                 // metadata like [ar:Artist]
+                if let Some((k, v)) = tag.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("offset")
+                {
+                    offset = v.trim().parse::<i32>().unwrap_or(0) as i64;
+                }
                 rest = "";
                 break;
             } else {
@@ -529,47 +631,130 @@ pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
             }
             rest = r[end + 1..].trim_start();
         }
+        let text = without_word_times(rest);
         if stamps.is_empty() {
-            if !rest.is_empty() || !out.is_empty() {
-                out.push(Line { start_ms: None, text: rest.to_string() });
+            if !text.is_empty() || !out.is_empty() {
+                out.push(Line { start_ms: None, text });
             }
         } else {
             synced = true;
             for ms in stamps {
-                out.push(Line { start_ms: Some(ms), text: rest.to_string() });
+                out.push(Line { start_ms: Some(ms), text: text.clone() });
             }
         }
     }
     if synced {
         out.retain(|l| l.start_ms.is_some());
+        for l in &mut out {
+            // (a positive one: the lines come that much sooner)
+            l.start_ms = l.start_ms.map(|ms| (ms - offset).max(0));
+        }
         out.sort_by_key(|l| l.start_ms);
     }
     (synced, out)
 }
 
+/// A line without the times some programs put before each word of it.
+fn without_word_times(line: &str) -> String {
+    let (mut out, mut rest, mut had) = (String::new(), line, false);
+    while let Some(at) = rest.find('<') {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        match tag.find('>').filter(|end| parse_stamp(&tag[1..*end]).is_some()) {
+            Some(end) => {
+                had = true;
+                rest = &tag[end + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = &tag[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    if had { out.split_whitespace().collect::<Vec<_>>().join(" ") } else { out }
+}
+
+/// mm:ss, mm:ss.xx, mm:ss:xx (as some programs write it) or hh:mm:ss.xx, in milliseconds.
 fn parse_stamp(tag: &str) -> Option<i64> {
-    let (m, s) = tag.split_once(':')?;
-    let m: i64 = m.trim().parse().ok()?;
-    let s: f64 = s.trim().replace(',', ".").parse().ok()?;
-    Some(m * 60_000 + (s * 1000.0).round() as i64)
+    let number = |s: &str| (!s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok())?;
+    // (what's after the point: "5" is half a second)
+    let part = |s: &str| number(s).and_then(|_| number(&format!("{:0<3}", &s[..s.len().min(3)])));
+    let mut p = tag.trim().split(':').map(str::trim);
+    let (a, b, c) = (p.next()?, p.next()?, p.next());
+    if p.next().is_some() {
+        return None;
+    }
+    let seconds = |s: &str| match s.split_once(['.', ',']) {
+        Some((s, f)) => Some(number(s)? * 1000 + if f.is_empty() { 0 } else { part(f)? }),
+        None => Some(number(s)? * 1000),
+    };
+    match c {
+        None => Some(number(a)? * 60_000 + seconds(b)?),
+        Some(c) if c.contains(['.', ',']) => Some((number(a)? * 60 + number(b)?) * 60_000 + seconds(c)?),
+        Some(c) => Some(number(a)? * 60_000 + number(b)? * 1000 + part(c)?),
+    }
+}
+
+/// A lyrics file as text. Those not in UTF-8 are UTF-16 (Windows' "Unicode") or in an old Windows code page: the western
+/// or the cyrillic one, when what's there looks like it. None for anything else (a chinese one, say): better the lyrics
+/// from somewhere else than the wrong letters.
+fn lyrics_file(b: Vec<u8>) -> Option<String> {
+    let utf16 = |b: &[u8], unit: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect::<Vec<_>>());
+    match b.as_slice() {
+        [0xff, 0xfe, rest @ ..] => return Some(utf16(rest, u16::from_le_bytes)),
+        [0xfe, 0xff, rest @ ..] => return Some(utf16(rest, u16::from_be_bytes)),
+        _ => {}
+    }
+    let b = match String::from_utf8(b) {
+        Ok(s) => return Some(s),
+        Err(e) => e.into_bytes(),
+    };
+    const WESTERN: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    const CYRILLIC: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕї";
+    let high = |b: &&u8| **b >= 0x80;
+    let letters = |r: std::ops::RangeInclusive<u8>| b.iter().filter(|b| r.contains(b)).count();
+    let (all, upper, lower) = (b.iter().filter(high).count(), letters(0xc0..=0xdf), letters(0xe0..=0xff));
+    let longest = b.split(|b| *b < 0x80).map(<[u8]>::len).max().unwrap_or(0);
+    let page: Vec<char> = if longest <= 3 && all * 2 < b.iter().filter(|b| b.is_ascii_alphabetic()).count() {
+        // single letters among plain ones
+        WESTERN.chars().chain('\u{a0}'..='ÿ').collect()
+    } else if longest > 3 && lower > upper * 2 && (upper + lower) * 10 >= all * 9 {
+        // whole words of them, mostly small letters
+        CYRILLIC.chars().chain('А'..='я').collect()
+    } else {
+        return None;
+    };
+    Some(b.iter().map(|b| if *b < 0x80 { *b as char } else { page[(*b - 0x80) as usize] }).collect())
 }
 
 /// A song file's own lyrics: the .lrc beside it, else what its tags hold.
 pub fn own_lyrics(file: &std::path::Path) -> Option<String> {
-    if let Ok(s) = std::fs::read_to_string(file.with_extension("lrc"))
-        && !s.trim().is_empty()
+    if let Some(s) = std::fs::read(file.with_extension("lrc")).ok().and_then(lyrics_file)
+        && !s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').is_empty()
     {
         return Some(s);
     }
-    let tf = lofty::read_from_path(file).ok()?;
+    let tf = library::read_tagged(file, Default::default()).ok()?.ok()?;
     tf.tags().iter().find_map(|t| t.get_string(&ItemKey::Lyrics).map(str::to_string)).filter(|s| !s.trim().is_empty())
 }
 
 async fn lyrics_text(c: &Ctx, t: &items::TrackRow) -> Result<Option<String>, ApiError> {
-    let file = file_of(c, t)?;
-    let own = tokio::task::spawn_blocking(move || own_lyrics(&file)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-    if own.is_some() {
-        return Ok(own);
+    match file_of(c, t) {
+        Ok(file) => {
+            let own = tokio::task::spawn_blocking(move || own_lyrics(&file)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
+            if own.is_some() {
+                return Ok(own);
+            }
+        }
+        // the drive isn't connected: that's the answer only when the song has lyrics of its own there
+        Err(e) if e.http == StatusCode::SERVICE_UNAVAILABLE => {
+            let own: bool = sqlx::query_scalar("SELECT has_lyrics FROM track WHERE id = ?").bind(&t.id).fetch_one(&c.st.db).await?;
+            if own {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
     }
     // none of its own: LRCLIB (remembered)
     Ok(crate::online::lyrics(&c.st, &t.id, &t.title, &t.artist_name, &t.album_name, t.duration_ms / 1000).await)
@@ -602,8 +787,8 @@ pub async fn lyrics(c: &Ctx) -> Result<Reply, ApiError> {
     let title = c.p.get("title").unwrap_or("");
     let found = items::tracks_any(
         c,
-        "t.title = ? COLLATE NOCASE AND (? = '' OR t.artist_name = ? COLLATE NOCASE)",
-        &[title, artist, artist],
+        &format!("t.title = ? COLLATE NOCASE AND (? = '' OR t.artist_name = ? COLLATE NOCASE OR {} = ? COLLATE NOCASE)", library::artists_sql("t")),
+        &[title, artist, artist, artist],
         "ORDER BY t.has_lyrics DESC LIMIT 1",
     )
     .await?;
@@ -647,5 +832,32 @@ mod tests {
         let (s, l) = parse_lyrics("plain\nwords");
         assert!(!s);
         assert_eq!(l.len(), 2);
+    }
+
+    /// As other programs write them: each lost its first line, showed times in the words, ran early or wasn't used.
+    #[test]
+    fn lyrics_files_of_all_kinds() {
+        let read = |b: Vec<u8>| parse_lyrics(&lyrics_file(b).unwrap_or_default()).1.into_iter().map(|l| (l.start_ms.unwrap_or(-1), l.text)).collect::<Vec<_>>();
+        let text = "[00:01.00]déjà vu\n[00:02.50]c’est ça\n";
+        let right = [(1000, "déjà vu".to_string()), (2500, "c’est ça".to_string())];
+        let utf16 = |t: &str, le: bool| ("\u{feff}".to_string() + t).encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect::<Vec<u8>>();
+        let western: Vec<u8> = text.chars().map(|c| if c == '’' { 0x92 } else { c as u8 }).collect();
+        for b in [text.into(), format!("\u{feff}{text}").into_bytes(), utf16(text, true), utf16(text, false), western] {
+            assert_eq!(read(b), right);
+        }
+        let cyrillic: Vec<u8> =
+            "[00:01.00]Белый снег, серый лёд".chars().map(|c| if c == 'ё' { 0xb8 } else if c >= 'А' { (c as u32 - 'А' as u32) as u8 + 0xc0 } else { c as u8 }).collect();
+        assert_eq!(read(cyrillic), [(1000, "Белый снег, серый лёд".to_string())]);
+        // (GBK, which can't be told here: not used, as before)
+        assert_eq!(lyrics_file(b"[00:01.00]\xc4\xe3\xba\xc3\xca\xc0\xbd\xe7".to_vec()), None);
+
+        let lines = |t: &str| parse_lyrics(t).1.into_iter().map(|l| (l.start_ms.unwrap_or(-1), l.text)).collect::<Vec<_>>();
+        let two = |a, b| vec![(a, "first word".to_string()), (b, "I <3 you".to_string())];
+        assert_eq!(lines("[00:01.00]<00:01.00>first <00:01.50>word <00:02.00>\n[00:02.00]I <3 you"), two(1000, 2000));
+        assert_eq!(lines("[offset:+500]\n[00:01.00]first word\n[00:02.00]I <3 you"), two(500, 1500));
+        assert_eq!(lines("[00:01.00]first word\n[00:02.00]I <3 you\n[offset: -500]"), two(1500, 2500));
+        assert_eq!(lines("[00:01:50]first word\n[00:02:00]I <3 you"), two(1500, 2000));
+        assert_eq!(lines("[00:01:02.5]first word\n[01:00:00.000]I <3 you"), two(62_500, 3_600_000));
+        assert_eq!(parse_stamp("9999999999999:00"), None);
     }
 }

@@ -393,8 +393,8 @@ async fn serve(cfg: Config, pool: db::Db, secrets: Secrets, libs: Vec<(i64, Libr
             warn!("couldn't keep the setup link for `conductor setup link`: {e}");
         }
         info!(
-            "No admin yet. Make the first admin at http://127.0.0.1:{}/setup from this computer, from elsewhere with the \
-             one-time link `conductor setup link` shows, or with `conductor setup`",
+            "No admin yet. Make the first admin at http://127.0.0.1:{}/setup from this computer, from elsewhere (or with \
+             Conductor in Docker) with the one-time link `conductor setup link` shows, or with `conductor setup`",
             addr.port()
         );
         if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
@@ -458,7 +458,7 @@ fn setup_link(cfg: &Config) -> Result<()> {
         );
     }
     println!("Make the first admin at {}", setup_url(cfg.listen, &token));
-    println!("(from this computer: http://127.0.0.1:{}/setup; it works until there's an admin)", cfg.listen.port());
+    println!("(from this computer, when Conductor isn't in Docker: http://127.0.0.1:{}/setup; it works until there's an admin)", cfg.listen.port());
     Ok(())
 }
 
@@ -476,7 +476,7 @@ async fn scan_loop(st: Arc<AppState>) {
             if came_back && !first {
                 info!("a music folder is connected again: scanning");
             }
-            if let Err(e) = library::scan(&st.db, &st.libs, &st.scan, false).await {
+            if let Err(e) = library::scan_next(&st.db, &st.libs, &st.scan, false).await {
                 warn!("scan failed: {e:#}");
             }
             last = std::time::Instant::now();

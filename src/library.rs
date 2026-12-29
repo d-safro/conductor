@@ -2,13 +2,14 @@
 //!
 //! A library counts as connected only when its folder exists and either holds its sentinel file (if one is set)
 //! or holds anything at all. While it isn't connected nothing is scanned and nothing is marked missing. A scan
-//! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive).
+//! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive),
+//! until an admin says that those songs are really gone.
 
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::UNIX_EPOCH,
@@ -24,6 +25,7 @@ use crate::{
 };
 
 mod moved;
+mod other;
 
 pub const AUDIO: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "alac", "wav", "aif", "aiff", "ape", "wv", "mpc", "wma",
@@ -58,8 +60,33 @@ pub struct ScanStatus {
     /// how long the last scan took, and whether it re-read every file
     pub last_elapsed_ms: AtomicI64,
     pub last_full: AtomicBool,
+    /// a scan waits for the one that's running (or a tag edit) to be over, and whether it's a full one
+    next: AtomicBool,
+    next_full: AtomicBool,
+    /// songs left alone because most of a library seemed gone at once: library → (its missing songs' places, how many
+    /// there were), as the last scan found them
+    held: Mutex<HashMap<i64, (HashSet<String>, usize)>>,
+    /// those of them an admin said are really gone, for the next scan
+    really_gone: Mutex<HashMap<i64, HashSet<String>>>,
     /// woken when a scan starts, gets on (every 50 songs) or ends: the event streams' scan events
     pub changed: tokio::sync::Notify,
+}
+
+impl ScanStatus {
+    /// How many songs of a library are left alone though they seem gone, and of how many.
+    pub fn held(&self, library_id: i64) -> Option<(usize, usize)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(&library_id).map(|(gone, of)| (gone.len(), *of))
+    }
+
+    /// An admin says that the songs of a library that are left alone are really gone (`songs`: how many they were
+    /// told). The next scan lets those go, and only if no other is gone by then. False when there's nothing like it.
+    pub fn say_gone(&self, library_id: i64, songs: usize) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((gone, _)) = held.get(&library_id).filter(|h| h.0.len() == songs) else { return false };
+        self.really_gone.lock().unwrap_or_else(|e| e.into_inner()).insert(library_id, gone.clone());
+        true
+    }
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -72,6 +99,10 @@ pub struct ScanReport {
     pub missing: usize,
     pub unchanged: usize,
     pub skipped_missing_guard: bool,
+    /// files the drive gave an error for: what's known of them stays, and the next scan reads them
+    pub unreadable: usize,
+    /// folders with deleted songs or their old versions (a trash, Syncthing's `.stversions`), which aren't looked into
+    pub trash_folders: Vec<String>,
 }
 
 /// Is this library's folder really there (and not an empty mount point)?
@@ -93,7 +124,7 @@ fn trimmed_root(p: &str) -> &str {
 }
 
 /// Two spellings of one folder: the same once trimmed, and on Windows in any case and with either slash.
-fn same_root(a: &str, b: &str) -> bool {
+pub(crate) fn same_root(a: &str, b: &str) -> bool {
     let (a, b) = (trimmed_root(a), trimmed_root(b));
     if cfg!(windows) { a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\")) } else { a == b }
 }
@@ -167,6 +198,8 @@ struct FileStat {
 pub struct Meta {
     pub title: String,
     pub artist: String,
+    /// all of them, when the file names several artists each by itself (`artist` is the first)
+    pub artists: Vec<String>,
     pub album: String,
     pub album_artist: String,
     /// What albums are grouped by, as Navidrome groups them (PID albumartistid,album): every album artist tag
@@ -195,6 +228,31 @@ pub struct Meta {
     pub rg_track_peak: Option<f64>,
     pub rg_album_gain: Option<f64>,
     pub rg_album_peak: Option<f64>,
+}
+
+impl Meta {
+    /// What a song without an artist, an album or an album artist is filed under.
+    fn name_the_unknown(&mut self) {
+        if self.artist.is_empty() {
+            self.artist = if self.album_artist.is_empty() { "[Unknown Artist]".into() } else { self.album_artist.clone() };
+        }
+        if self.album_artist.is_empty() {
+            self.album_artist = if self.compilation { "Various Artists".into() } else { self.artist.clone() };
+        }
+        if self.album.is_empty() {
+            self.album = "[Unknown Album]".into();
+        }
+        if self.album_raw.trim().is_empty() {
+            self.album_raw = self.album.clone();
+        }
+        if self.album_group.trim().is_empty() {
+            self.album_group = if self.compilation {
+                "Various Artists".into()
+            } else {
+                self.artist.clone()
+            };
+        }
+    }
 }
 
 fn year_of(s: &str) -> Option<i64> {
@@ -259,23 +317,96 @@ pub(crate) fn cp1251_mojibake(s: &str) -> Option<String> {
 /// What a file whose tags can't be read is known by: its name.
 fn untagged(path: &Path) -> Meta {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    Meta { title: stem, ..Default::default() }
+    let mut m = Meta { title: stem, ..Default::default() };
+    m.name_the_unknown();
+    m
 }
 
 pub fn read_meta(path: &Path) -> Meta {
+    try_read_meta(path).unwrap_or_else(|_| untagged(path))
+}
+
+/// A song's file being read, which keeps the error the drive gave, if any: the tag reader passes some of them over
+/// (then a song has no length), or calls them damage.
+struct Reading<'a> {
+    file: std::fs::File,
+    failed: &'a std::cell::RefCell<Option<std::io::Error>>,
+}
+
+impl std::io::Read for Reading<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(b).inspect_err(|e| {
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                *self.failed.borrow_mut() = Some(std::io::Error::new(e.kind(), e.to_string()));
+            }
+        })
+    }
+}
+
+impl std::io::Seek for Reading<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// Something read from a song's file. An error when the drive gave one (or the file can't be opened).
+fn with_file<T>(path: &Path, read: impl FnOnce(&mut std::io::BufReader<Reading>) -> T) -> std::io::Result<T> {
+    let failed = std::cell::RefCell::new(None);
+    let got = read(&mut std::io::BufReader::new(Reading { file: std::fs::File::open(path)?, failed: &failed }));
+    failed.take().map_or(Ok(got), Err)
+}
+
+/// A file read by the tag library: as what its ending says it is, else as what's in it (Opus saved as .ogg, an M4A or
+/// a FLAC called .mp3, an ending it doesn't know). The outer error is the drive's, which says nothing about its tags.
+pub(crate) fn read_tagged(path: &Path, opts: lofty::config::ParseOptions) -> std::io::Result<lofty::error::Result<lofty::file::TaggedFile>> {
+    use lofty::{error::{ErrorKind, LoftyError}, file::FileType, probe::Probe};
+    let said = FileType::from_path(path);
+    let first = match said {
+        Some(kind) => with_file(path, |f| Probe::with_file_type(f, kind).options(opts).read())?,
+        None => Err(LoftyError::new(ErrorKind::UnknownFormat)),
+    };
+    if first.is_ok() {
+        return Ok(first);
+    }
+    let again = with_file(path, |f| {
+        if other::is(f) {
+            return None;
+        }
+        let p = Probe::new(f).options(opts).guess_file_type().ok()?;
+        (p.file_type().is_some() && p.file_type() != said).then(|| p.read())
+    })?;
+    Ok(again.filter(Result::is_ok).unwrap_or(first))
+}
+
+/// What a file's tags say. An error when the file itself couldn't be read: that says nothing about its tags.
+fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
     let mut m = untagged(path);
     // Pictures are skipped here (they're often most of a file's tag bytes); covers are read when asked for.
     let opts = lofty::config::ParseOptions::new().read_cover_art(false);
-    let Ok(tf) = lofty::probe::Probe::open(path).and_then(|p| p.options(opts).read()) else {
-        return m;
+    let read = read_tagged(path, opts)?;
+    let of_other;
+    let tag = match &read {
+        Ok(tf) => {
+            let p = tf.properties();
+            m.duration_ms = p.duration().as_millis() as i64;
+            m.bitrate = p.audio_bitrate().or(p.overall_bitrate()).unwrap_or(0) as i64;
+            m.sample_rate = p.sample_rate().unwrap_or(0) as i64;
+            m.bit_depth = p.bit_depth().map(|b| b as i64);
+            m.channels = p.channels().unwrap_or(0) as i64;
+            tf.primary_tag().or_else(|| tf.first_tag())
+        }
+        Err(_) => {
+            let Some((sound, tag)) = with_file(path, |f| other::read(f))? else { return Ok(m) };
+            m.duration_ms = sound.duration_ms;
+            m.bitrate = sound.bitrate;
+            m.sample_rate = sound.sample_rate;
+            m.bit_depth = sound.bit_depth;
+            m.channels = sound.channels;
+            of_other = tag;
+            of_other.as_ref()
+        }
     };
-    let p = tf.properties();
-    m.duration_ms = p.duration().as_millis() as i64;
-    m.bitrate = p.audio_bitrate().or(p.overall_bitrate()).unwrap_or(0) as i64;
-    m.sample_rate = p.sample_rate().unwrap_or(0) as i64;
-    m.bit_depth = p.bit_depth().map(|b| b as i64);
-    m.channels = p.channels().unwrap_or(0) as i64;
-    if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+    if let Some(tag) = tag {
         // only ID3 has text marked Latin-1 (Vorbis comments, MP4 and APE tags are always Unicode)
         let id3 = matches!(tag.tag_type(), lofty::tag::TagType::Id3v2 | lofty::tag::TagType::Id3v1);
         let fix = |s: &str| -> String {
@@ -285,7 +416,15 @@ pub fn read_meta(path: &Path) -> Meta {
         if let Some(t) = get(ItemKey::TrackTitle) {
             m.title = t;
         }
-        m.artist = get(ItemKey::TrackArtist).unwrap_or_default();
+        for a in tag.get_strings(&ItemKey::TrackArtist).map(|s| fix(s.trim())) {
+            if !a.is_empty() && !m.artists.contains(&a) {
+                m.artists.push(a);
+            }
+        }
+        m.artist = m.artists.first().cloned().unwrap_or_default();
+        if m.artists.len() < 2 {
+            m.artists.clear();
+        }
         m.album = get(ItemKey::AlbumTitle).unwrap_or_default();
         m.album_artist = get(ItemKey::AlbumArtist).unwrap_or_default();
         m.album_raw = fix(tag.get_string(&ItemKey::AlbumTitle).unwrap_or_default());
@@ -333,30 +472,20 @@ pub fn read_meta(path: &Path) -> Meta {
     if !m.has_lyrics {
         m.has_lyrics = path.with_extension("lrc").exists();
     }
-    if m.artist.is_empty() {
-        m.artist = if m.album_artist.is_empty() { "[Unknown Artist]".into() } else { m.album_artist.clone() };
-    }
-    if m.album_artist.is_empty() {
-        m.album_artist = if m.compilation { "Various Artists".into() } else { m.artist.clone() };
-    }
-    if m.album.is_empty() {
-        m.album = "[Unknown Album]".into();
-    }
-    if m.album_raw.trim().is_empty() {
-        m.album_raw = m.album.clone();
-    }
-    if m.album_group.trim().is_empty() {
-        m.album_group = if m.compilation {
-            "Various Artists".into()
-        } else {
-            m.artist.clone()
-        };
-    }
-    m
+    m.name_the_unknown();
+    Ok(m)
 }
 
 /// How Navidrome joins several artists into one name.
 pub const ARTIST_JOINER: &str = " • ";
+
+/// SQL for a song's artist as it's shown: all of them joined, when its file names several.
+pub fn artists_sql(t: &str) -> String {
+    format!(
+        "CASE WHEN {t}.artists IS NULL THEN {t}.artist_name
+              ELSE (SELECT group_concat(json_extract(value, '$.name'), '{ARTIST_JOINER}') FROM json_each({t}.artists)) END"
+    )
+}
 
 /// Navidrome's str.Clear: typographic quotes and dashes as plain ones, so "Ritchie Blackmore’s Rainbow" and
 /// "Ritchie Blackmore's Rainbow" are one album.
@@ -427,43 +556,122 @@ impl Ids {
     }
 }
 
-fn walk(root: &Path) -> Vec<FileStat> {
-    let mut out = vec![];
-    for e in walkdir::WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+/// A path in a music folder as the library writes it: its parts with "/" between them.
+fn rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// Folders that systems, NAS boxes and sync programs keep deleted files and old versions in, by their names. (Any
+/// other folder is read, one that starts with a dot too: people do keep music in those.)
+fn is_trash(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        ".trash", ".trashes", "$recycle.bin", "#recycle", "@recycle", ".recycle", ".stversions", ".sync", ".dropbox.cache", ".snapshots",
+        ".snapshot", "#snapshot",
+    ];
+    let name = name.to_lowercase();
+    // (".Trash-1000": the user's number)
+    NAMES.contains(&name.as_str()) || name.strip_prefix(".trash-").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A music folder as it's found.
+#[derive(Default)]
+struct Found {
+    /// the songs' files
+    files: Vec<FileStat>,
+    /// folders (and single files) the drive gave an error for
+    unread: HashSet<String>,
+    /// folders left out (`is_trash`)
+    trash: Vec<String>,
+    /// each folder's cover pictures, as one number that's another when one of them changes (`folder_picture`)
+    pictures: HashMap<String, i64>,
+}
+
+/// The name of a cover picture in an album's folder: which of them it is, the first the best.
+pub fn cover_rank(name: &Path) -> Option<usize> {
+    const NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
+    let ext = name.extension()?.to_string_lossy().to_lowercase();
+    if !["jpg", "jpeg", "png", "webp"].contains(&ext.as_str()) {
+        return None;
+    }
+    let stem = name.file_stem()?.to_string_lossy().to_lowercase();
+    NAMES.iter().position(|n| *n == stem)
+}
+
+/// A number made of these words (the same on every computer and version).
+pub fn stamp_of(of: &str) -> i64 {
+    use sha1::{Digest as _, Sha1};
+    i64::from_be_bytes(Sha1::digest(of.as_bytes())[..8].try_into().unwrap_or_default())
+}
+
+fn walk(root: &Path) -> Found {
+    let mut out = Found::default();
+    let mut all = walkdir::WalkDir::new(root).follow_links(true).into_iter();
+    while let Some(e) = all.next() {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => {
+                // (a link that leads nowhere, or round in a circle, isn't the drive's fault)
+                if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    warn!("a folder couldn't be read: {e}");
+                    out.unread.insert(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
+                }
+                continue;
+            }
+        };
+        let name = e.file_name().to_string_lossy();
+        if e.depth() > 0 && e.file_type().is_dir() && is_trash(&name) {
+            out.trash.push(rel_path(root, e.path()));
+            all.skip_current_dir();
+            continue;
+        }
         if !e.file_type().is_file() {
             continue;
         }
-        let name = e.file_name().to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
         let Some(ext) = e.path().extension().map(|x| x.to_string_lossy().to_lowercase()) else { continue };
-        if !AUDIO.contains(&ext.as_str()) {
+        let picture = cover_rank(e.path()).is_some();
+        if !picture && !AUDIO.contains(&ext.as_str()) {
             continue;
         }
-        let Ok(md) = e.metadata() else { continue };
+        let md = match e.metadata() {
+            Ok(md) => md,
+            Err(e) => {
+                if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    out.unread.insert(rel_path(root, e.path().unwrap_or(root)));
+                }
+                continue;
+            }
+        };
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let rel = e
-            .path()
-            .strip_prefix(root)
-            .unwrap_or(e.path())
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        out.push(FileStat { rel, abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
+        if picture {
+            let dir = e.path().parent().map(|d| rel_path(root, d)).unwrap_or_default();
+            let all = out.pictures.entry(dir).or_default();
+            // (added up: the order a folder is listed in doesn't matter)
+            *all = all.wrapping_add(stamp_of(&format!("{name}|{}|{mtime}", md.len())));
+            continue;
+        }
+        out.files.push(FileStat { rel: rel_path(root, e.path()), abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
     }
     out
 }
 
-/// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`).
-fn read_all(files: Vec<FileStat>, threads: usize) -> Vec<(FileStat, Meta)> {
-    read_all_with(files, threads, read_meta)
+/// Whether a file, or a folder it's in, is one of these (all as the library writes them; "" is the music folder itself).
+fn is_in(rel: &str, these: &HashSet<String>) -> bool {
+    these.contains("") || these.contains(rel) || rel.match_indices('/').any(|(i, _)| these.contains(&rel[..i]))
 }
 
-fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> Meta) -> Vec<(FileStat, Meta)> {
+/// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`). Those that couldn't
+/// be read are left out.
+fn read_all(files: Vec<FileStat>, threads: usize) -> Vec<(FileStat, Meta)> {
+    read_all_with(files, threads, try_read_meta)
+}
+
+fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> std::io::Result<Meta>) -> Vec<(FileStat, Meta)> {
     let threads = threads.clamp(1, 16);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<Meta>> = vec![None; files.len()];
     let slots: Vec<std::sync::Mutex<&mut Option<Meta>>> = out.iter_mut().map(std::sync::Mutex::new).collect();
     std::thread::scope(|s| {
@@ -476,16 +684,24 @@ fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> Meta) 
                     // scan goes on
                     let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&f.abs))).unwrap_or_else(|_| {
                         warn!(file = %f.abs.display(), "the tags couldn't be read (the reader failed)");
-                        untagged(&f.abs)
+                        Ok(untagged(&f.abs))
                     });
-                    **slots[i].lock().unwrap() = Some(m);
+                    match m {
+                        Ok(m) => **slots[i].lock().unwrap() = Some(m),
+                        // (a drive that drops: not a line for each of its songs)
+                        Err(e) if failed.fetch_add(1, Ordering::Relaxed) < 5 => warn!(file = %f.abs.display(), "couldn't be read: {e}"),
+                        Err(_) => {}
+                    }
                 }
             });
         }
     });
     drop(slots);
-    files.into_iter().zip(out).map(|(f, m)| (f, m.unwrap_or_default())).collect()
+    files.into_iter().zip(out).filter_map(|(f, m)| Some((f, m?))).collect()
 }
+
+/// Songs whose tags are read again for something new in what's read, at each scan (`track.reread` = 2).
+const REREAD_SCAN: usize = 2000;
 
 /// Songs written to the database per transaction while scanning.
 const SCAN_BATCH: usize = 500;
@@ -495,6 +711,29 @@ pub async fn scan(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatu
     if status.scanning.swap(true, Ordering::SeqCst) {
         return Ok(ScanReport::default());
     }
+    scan_held(db, libs, status, full).await
+}
+
+/// A scan that was asked for: when one is running already (it may have looked at the folder before what's new was
+/// there), or scans are held off for a tag edit, it runs after that. Asked for again while it waits, it's still one.
+pub async fn scan_next(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
+    if full {
+        status.next_full.store(true, Ordering::SeqCst);
+    }
+    if status.next.swap(true, Ordering::SeqCst) {
+        return Ok(ScanReport::default());
+    }
+    while status.scanning.swap(true, Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // (from here on what's asked for is for the one after this)
+    status.next.store(false, Ordering::SeqCst);
+    let full = status.next_full.swap(false, Ordering::SeqCst);
+    scan_held(db, libs, status, full).await
+}
+
+/// A scan, with `scanning` set for it by the caller.
+async fn scan_held(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
     status.changed.notify_waiters();
     if let Err(e) = normalize_genres(db).await {
         warn!("couldn't tidy genres: {e:#}");
@@ -531,23 +770,27 @@ pub async fn hold_scans(status: &ScanStatus) -> Option<ScanHold<'_>> {
     None
 }
 
+type Known = (i64, i64, Option<i64>, i64);
+
 /// A connected library, as its folder and the database have it.
 struct Walked<'a> {
     lib_id: i64,
     lib: &'a LibraryConfig,
     files: Vec<FileStat>,
-    /// its songs by their place: (size, time, missing since)
-    known: HashMap<String, (i64, i64, Option<i64>)>,
+    /// its songs by their place: (size, time, missing since, to be read again: `track.reread`)
+    known: HashMap<String, Known>,
     /// how many of them were there before this scan
     present_before: usize,
     /// the places of those that aren't any more
     gone: HashSet<String>,
+    /// an admin said that all of those are really gone
+    really: bool,
 }
 
 impl Walked<'_> {
     /// Most of the library seems to have vanished at once (a drive half there).
     fn half_there(&self, gone: usize) -> bool {
-        self.present_before >= 20 && gone * 2 > self.present_before
+        self.present_before >= 20 && gone * 2 > self.present_before && !self.really
     }
 }
 
@@ -557,6 +800,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     let mut ids = Ids::load(db).await?;
     // every folder is looked through first: a song gone from one may be in another
     let mut walked = vec![];
+    let mut said = std::mem::take(&mut *status.really_gone.lock().unwrap_or_else(|e| e.into_inner()));
     for (lib_id, lib) in libs {
         let online = is_online(lib);
         sqlx::query("UPDATE library SET online = ? WHERE id = ?").bind(online).bind(lib_id).execute(db).await?;
@@ -565,27 +809,37 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             continue;
         }
         let root = lib.path.clone();
-        let files = tokio::task::spawn_blocking(move || walk(&root)).await?;
-        let known: HashMap<String, (i64, i64, Option<i64>)> = sqlx::query_as::<_, (String, i64, i64, Option<i64>)>(
-            "SELECT rel_path, size, mtime, missing_since FROM track WHERE library_id = ?",
+        let Found { files, unread, trash, pictures } = tokio::task::spawn_blocking(move || walk(&root)).await?;
+        rep.trash_folders.extend(trash);
+        note_pictures(db, *lib_id, pictures, unread.is_empty()).await?;
+        let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, i64)>(
+            "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
         .bind(lib_id)
         .fetch_all(db)
         .await?
         .into_iter()
-        .map(|(r, s, m, x)| (r, (s, m, x)))
+        .map(|(r, s, m, x, again)| (r, (s, m, x, again)))
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
         let seen: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let gone = known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
-        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone });
+        // (what's in a folder that couldn't be read isn't known to be gone)
+        let gone: HashSet<String> = known
+            .iter()
+            .filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str()) && !is_in(r, &unread))
+            .map(|(r, _)| r.clone())
+            .collect();
+        // (only the songs that were gone when it was said: a drive that drops now takes others with it)
+        let really = said.remove(lib_id).is_some_and(|s| gone.is_subset(&s));
+        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone, really });
     }
     let left_out = left_out(db, libs).await?;
+    let mut some_again = REREAD_SCAN;
 
     // the places songs were followed from
     let mut followed: HashSet<(i64, String)> = HashSet::new();
     for at in 0..walked.len() {
-        let Walked { lib_id, lib, files, known, present_before, gone } = &walked[at];
+        let Walked { lib_id, lib, files, known, present_before, gone, .. } = &walked[at];
         if !is_online(lib) {
             // (it went away while the others were read)
             offline(&mut rep, lib);
@@ -596,11 +850,19 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
 
         let changed: Vec<FileStat> = files
             .iter()
-            .filter(|f| full || known.get(&f.rel).is_none_or(|k| k.0 != f.size || k.1 != f.mtime || k.2.is_some()))
+            .filter(|f| {
+                full || known.get(&f.rel).is_none_or(|k| {
+                    let again = k.3 == 1 || k.3 == 2 && some_again > 0;
+                    some_again -= (again && k.3 == 2) as usize;
+                    again || k.0 != f.size || k.1 != f.mtime || k.2.is_some()
+                })
+            })
             .cloned()
             .collect();
         rep.unchanged += files.len() - changed.len();
+        let to_read = changed.len();
         let metas = tokio::task::spawn_blocking(move || read_all(changed, threads)).await?;
+        rep.unreadable += to_read - metas.len();
         let mut moved = find_moved(db, &walked, at, &metas, &followed, &left_out).await?;
 
         let now = db::now();
@@ -639,12 +901,22 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             store(&mut tx, &ids, *lib_id, f, over.as_ref().unwrap_or(m), now).await?;
         }
 
+        if metas.len() < to_read && !is_online(lib) {
+            // (it went away while its files were read: those that were are kept, the others wait for the next scan)
+            tx.commit().await?;
+            offline(&mut rep, lib);
+            continue;
+        }
+
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
         let gone: Vec<&String> = gone.iter().filter(|r| !followed.contains(&(*lib_id, r.to_string()))).collect();
         if walked[at].half_there(gone.len()) {
-            warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (drive half-connected?)");
+            warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (a drive half-connected? if they were deleted, say so in Podium, under Music folders)");
             rep.skipped_missing_guard = true;
+            let held = (gone.into_iter().cloned().collect(), *present_before);
+            status.held.lock().unwrap_or_else(|e| e.into_inner()).insert(*lib_id, held);
         } else {
+            status.held.lock().unwrap_or_else(|e| e.into_inner()).remove(lib_id);
             for r in gone {
                 sqlx::query("UPDATE track SET missing_since = ? WHERE library_id = ? AND rel_path = ?")
                     .bind(now)
@@ -663,6 +935,31 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+/// Each folder's cover pictures as they are now (those that aren't there any more only when `all` was seen).
+async fn note_pictures(db: &Db, lib_id: i64, now: HashMap<String, i64>, all: bool) -> Result<()> {
+    let had: HashMap<String, i64> =
+        sqlx::query_as("SELECT dir, stamp FROM folder_picture WHERE library_id = ?").bind(lib_id).fetch_all(db).await?.into_iter().collect();
+    let changed: Vec<_> = now.iter().filter(|(d, s)| had.get(*d) != Some(s)).collect();
+    let gone: Vec<_> = had.keys().filter(|d| all && !now.contains_key(*d)).collect();
+    if changed.is_empty() && gone.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    for (dir, stamp) in changed {
+        sqlx::query("INSERT INTO folder_picture (library_id, dir, stamp) VALUES (?,?,?) ON CONFLICT DO UPDATE SET stamp = excluded.stamp")
+            .bind(lib_id)
+            .bind(dir)
+            .bind(stamp)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for dir in gone {
+        sqlx::query("DELETE FROM folder_picture WHERE library_id = ? AND dir = ?").bind(lib_id).bind(dir).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The libraries that aren't in the settings any more. (None when the settings have no music folder at all.)
@@ -783,11 +1080,13 @@ async fn find_moved(
 async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &FileStat, m: &Meta, now: i64) -> Result<()> {
     let suffix = Path::new(&f.rel).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
     let id = ids.track(lib_id, &f.rel);
+    let all: Vec<_> = m.artists.iter().map(|a| serde_json::json!({ "id": ids.artist(a), "name": a })).collect();
+    let all = (!all.is_empty()).then(|| serde_json::Value::from(all).to_string());
     sqlx::query(
         "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
             duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
-            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, missing_since)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, artists, missing_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
          ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
             content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
             bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
@@ -796,7 +1095,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
             year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
             has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
             rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL",
+            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, artists=excluded.artists, missing_since=NULL, reread=0",
     )
     .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
     .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
@@ -805,9 +1104,11 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
     .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
     .bind(m.album_group.trim())
+    .bind(all)
     .execute(&mut *tx)
     .await?;
-    for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
+    let others = m.artists.iter().skip(1).map(|a| (a, &None));
+    for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)].into_iter().chain(others) {
         sqlx::query(
             "INSERT INTO artist (id, name, sort_name, mbid) VALUES (?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET mbid = COALESCE(excluded.mbid, artist.mbid)",
@@ -847,9 +1148,9 @@ pub async fn reread_file(db: &Db, lib_id: i64, root: &Path, rel: &str, over: Opt
     let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
     let f = FileStat { rel: rel.to_string(), abs: abs.clone(), size: md.len() as i64, mtime };
     let mut m = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_meta(&abs))).unwrap_or_else(|_| untagged(&abs))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_read_meta(&abs))).unwrap_or_else(|_| Ok(untagged(&abs)))
     })
-    .await?;
+    .await??;
     if let Some(o) = over {
         crate::tags::put_over(&mut m, o);
     }
@@ -1057,11 +1358,11 @@ mod genre_tests {
 
     #[test]
     fn a_reader_that_falls_over_is_one_unreadable_file() {
-        fn picky(p: &Path) -> Meta {
+        fn picky(p: &Path) -> std::io::Result<Meta> {
             if p.ends_with("bad.mp3") {
                 panic!("strange file");
             }
-            Meta { title: "fine".into(), ..Default::default() }
+            Ok(Meta { title: "fine".into(), ..Default::default() })
         }
         let f = |name: &str| FileStat { rel: name.into(), abs: PathBuf::from("/m").join(name), size: 1, mtime: 1 };
         let out = read_all_with(vec![f("a.mp3"), f("bad.mp3"), f("c.mp3")], 2, picky);

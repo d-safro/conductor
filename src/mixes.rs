@@ -6,7 +6,8 @@
 //! - **Release Radar** (Fridays from 04:00): new releases (last 14 days) from the artists you follow in Encore and
 //!   your top artists. Ones you have are added; ones you don't are fetched on trial.
 //! - **Daily Mix 1–6** (daily from 04:00): your library only. Each starts from one of your top artists and adds
-//!   songs that sound like them (AudioMuse; the same genre without it): about 70% songs you play, 30% new to you.
+//!   songs that sound like them (AudioMuse; the same genre without it): about 70% songs you play, 30% new to you,
+//!   picked anew every day.
 //! - **Daylist** (through the day): what you play at this time of day (and on this weekday), named after it.
 //!
 //!   getMixes → {"mixes": {"kind": [{kind, name, enabled, updated}], "mix": [{kind, slot, playlistId, name,
@@ -368,12 +369,13 @@ async fn set_playlist(st: &AppState, uid: &str, slot: &str, name: &str, ids: &[S
             .execute(&mut *tx)
             .await?;
     }
-    sqlx::query("INSERT OR REPLACE INTO mix_playlist (user_id, slot, playlist_id, song_count, made_at) VALUES (?, ?, ?, ?, ?)")
+    sqlx::query("INSERT OR REPLACE INTO mix_playlist (user_id, slot, playlist_id, song_count, made_at, songs_json) VALUES (?, ?, ?, ?, ?, ?)")
         .bind(uid)
         .bind(slot)
         .bind(&pid)
         .bind(ids.len() as i64)
         .bind(now())
+        .bind(json!(ids).to_string())
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
@@ -403,18 +405,22 @@ async fn delete_playlists(st: &AppState, uid: &str, prefix: &str) {
 
 // ───────────── the mixes ─────────────
 
-/// Ask for this mix's Deezer songs on trial for a week; let last time's unkept ones go.
-async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand]) -> Vec<String> {
-    let keys: Vec<String> = picked.iter().map(|c| c.key.clone()).collect();
-    for old in list_of(st, uid, kind, "current_json").await {
-        if old.starts_with("dz-") && !keys.contains(&old) {
-            let _ = catalog::let_go_of_mix_song(st, &old, kind).await;
+/// Ask for this mix's Deezer songs on trial for a week; let last time's unkept ones go. False when Deezer doesn't
+/// answer (`failed`: its failed calls before the mix was begun) and there's nothing: last time's stay, for another try.
+async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand], failed: u64) -> bool {
+    let keys: Vec<&String> = picked.iter().map(|c| &c.key).collect();
+    let mut asked = vec![];
+    for k in &keys {
+        if !k.starts_with("dz-") || catalog::ask_for_mix(st, k, uid, kind, WEEK_HOURS).await.unwrap_or(false) {
+            asked.push(k.to_string());
         }
     }
-    let mut asked = vec![];
-    for k in keys {
-        if !k.starts_with("dz-") || catalog::ask_for_mix(st, &k, uid, kind, WEEK_HOURS).await.unwrap_or(false) {
-            asked.push(k);
+    if asked.is_empty() && st.catalog.dz.failures() > failed {
+        return false;
+    }
+    for old in list_of(st, uid, kind, "current_json").await {
+        if old.starts_with("dz-") && !keys.contains(&&old) {
+            let _ = catalog::let_go_of_mix_song(st, &old, kind).await;
         }
     }
     let mut hist = list_of(st, uid, kind, "history_json").await;
@@ -432,7 +438,7 @@ async fn fetch_on_trial(st: &AppState, uid: &str, kind: &str, picked: &[Cand]) -
         .bind(kind)
         .execute(&st.db)
         .await;
-    asked
+    true
 }
 
 /// The playlist of a fetching mix: its songs that have arrived (or that you had), in order.
@@ -455,8 +461,9 @@ async fn fill_fetched(st: &AppState, uid: &str, kind: &str) {
             ids.push(id);
         }
     }
-    let had: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT m.song_count, (SELECT COUNT(*) FROM playlist p WHERE p.id = m.playlist_id) FROM mix_playlist m
+    // written when the songs aren't the ones it was last filled with (so a song taken out of it by hand stays out)
+    let had: Option<(Option<String>, i64, i64)> = sqlx::query_as(
+        "SELECT m.songs_json, m.song_count, (SELECT COUNT(*) FROM playlist p WHERE p.id = m.playlist_id) FROM mix_playlist m
          WHERE m.user_id = ? AND m.slot = ?",
     )
     .bind(uid)
@@ -465,7 +472,9 @@ async fn fill_fetched(st: &AppState, uid: &str, kind: &str) {
     .await
     .ok()
     .flatten();
-    if !ids.is_empty() && had.is_none_or(|(n, exists)| n != ids.len() as i64 || exists == 0) {
+    let songs = json!(ids).to_string();
+    let same = |had: Option<String>, n: i64| had.map_or(n == ids.len() as i64, |s| s == songs);
+    if !ids.is_empty() && had.is_none_or(|(had, n, exists)| !same(had, n) || exists == 0) {
         let note = if kind == "discover" { DISCOVER_NOTE } else { RADAR_NOTE };
         let _ = set_playlist(st, uid, kind, label(kind), &ids, note).await;
     }
@@ -491,38 +500,59 @@ fn cand_of(v: &Value) -> Option<Cand> {
     Some(Cand { key: format!("dz-t-{id}"), artist: v["artist"]["name"].as_str().unwrap_or("").to_string() })
 }
 
-async fn make_discover(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// How many songs were picked; None when Deezer doesn't answer (made later, then).
+async fn make_discover(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     if !st.cfg.catalog {
-        return 0;
+        return Some(0);
     }
+    let failed = st.catalog.dz.failures();
     let mut cands: Vec<Cand> = vec![];
     for (_, _, songs) in catalog::discoveries(st, uid).await.into_iter().take(8) {
         cands.extend(songs.iter().filter_map(cand_of));
     }
     for i in lib.top_songs(30, 5) {
+        if cands.is_empty() && st.catalog.dz.failures() >= failed + 3 {
+            return None;
+        }
         let s = &lib.songs[i];
         cands.extend(catalog::song_discoveries(st, &s.title, &s.artist, 10).await.iter().filter_map(cand_of));
     }
     let skip: HashSet<String> = list_of(st, uid, "discover", "history_json").await.into_iter().collect();
     let week = Local::now().iso_week();
     let picked = pick_spread(&cands, DISCOVER_SIZE, 2, &skip, (week.year() * 100 + week.week() as i32) as u64);
-    fetch_on_trial(st, uid, "discover", &picked).await;
+    if !fetch_on_trial(st, uid, "discover", &picked, failed).await {
+        return None;
+    }
     fill_fetched(st, uid, "discover").await;
-    picked.len()
+    Some(picked.len())
 }
 
-async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// (None as for Discover.)
+async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     if !st.cfg.catalog {
-        return 0;
+        return Some(0);
     }
+    let failed = st.catalog.dz.failures();
     let today = Local::now().date_naive();
     let mut names = followed(st, uid).await;
     names.extend(lib.top_artists(180, 50));
     let mut seen = HashSet::new();
     names.retain(|n| seen.insert(n.to_lowercase()));
     names.truncate(100);
+    // albums there only for songs on trial, such as last week's from here: they're not yours yet
+    let on_trial: HashSet<String> = sqlx::query_scalar(
+        "SELECT album_id FROM track WHERE missing_since IS NULL GROUP BY album_id HAVING MIN(rel_path LIKE 'Trial/%') = 1",
+    )
+    .fetch_all(&st.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
     let mut out: Vec<Cand> = vec![];
     for name in names {
+        if out.is_empty() && st.catalog.dz.failures() >= failed + 3 {
+            return None;
+        }
         let Some(a) = catalog::dz_artist(st, &name).await else { continue };
         let aid = a["id"].as_i64().unwrap_or(0);
         for al in st.catalog.dz.list(&format!("artist/{aid}/albums"), &[("limit", "30")]).await {
@@ -530,7 +560,8 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
                 continue;
             }
             let title = al["title"].as_str().unwrap_or("");
-            if let Some(album_id) = catalog::library_album(st, &name, title).await {
+            let album = catalog::library_album(st, &name, title).await;
+            if let Some(album_id) = album.filter(|a| !on_trial.contains(a)) {
                 let mine = lib.songs.iter().filter(|s| s.album_id == album_id).take(3);
                 out.extend(mine.map(|s| Cand { key: format!("lib:{}", s.id), artist: name.clone() }));
             } else {
@@ -550,12 +581,19 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> usize {
         }
     }
     let picked = pick_spread(&out, RADAR_SIZE, 3, &HashSet::new(), today.num_days_from_ce() as u64);
-    fetch_on_trial(st, uid, "radar", &picked).await;
+    if !fetch_on_trial(st, uid, "radar", &picked, failed).await {
+        return None;
+    }
     fill_fetched(st, uid, "radar").await;
-    picked.len()
+    Some(picked.len())
 }
 
-async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// Your Daily Mixes for this day: other songs every day, the same ones when made twice in a day.
+pub async fn daily(st: &AppState, uid: &str, day: NaiveDate) -> usize {
+    make_daily(st, uid, &Lib::load(st, uid).await, day).await
+}
+
+async fn make_daily(st: &AppState, uid: &str, lib: &Lib, day: NaiveDate) -> usize {
     let songs = lib.top_songs(90, 1000);
     let played: HashSet<usize> = songs.iter().copied().collect();
     let mut by_artist: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -568,13 +606,17 @@ async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
             break;
         }
         let Some(mine) = by_artist.get(artist.as_str()).filter(|_| !used.contains(&artist)) else { continue };
+        // three of your ten most played by the artist to start from, and what's near them: a day's own pick and order
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed_of(&format!("{uid} {day} {artist}")));
+        let mut mine: Vec<usize> = mine.iter().take(10).copied().collect();
+        mine.shuffle(&mut rng);
         let seeds: Vec<usize> = mine.iter().take(3).copied().collect();
         let mut near = vec![];
         for sd in &seeds {
             near.extend(lib.sounds_like(st, *sd, 50).await);
         }
-        let mut familiar: Vec<usize> = seeds.clone();
-        familiar.extend(mine.iter().skip(3).take(7));
+        near.shuffle(&mut rng);
+        let mut familiar: Vec<usize> = mine;
         familiar.extend(near.iter().filter(|i| played.contains(i) || lib.songs[**i].plays > 0));
         let new: Vec<usize> = near.iter().copied().filter(|i| !played.contains(i) && lib.songs[*i].plays == 0).collect();
         let f: Vec<(&str, &str)> = familiar.iter().map(|i| lib.pair(*i)).collect();
@@ -605,14 +647,14 @@ async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
     made
 }
 
-async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
-    let now = Local::now();
-    let part = part_of_day(now.hour());
+/// What you played in the last 120 days, at this part of the day or (None) at any: (song, how often), and each song's
+/// place in that. This weekday's plays count twice.
+fn played_at(lib: &Lib, now: DateTime<Local>, part: Option<&str>) -> (Vec<(usize, i64)>, HashMap<usize, usize>) {
     let mut score: Vec<(usize, i64)> = vec![];
     let mut at: HashMap<usize, usize> = HashMap::new();
     for (t, i) in lib.plays_since(120) {
         let Some(d) = Local.timestamp_opt(*t, 0).single() else { continue };
-        if part_of_day(d.hour()) != part {
+        if part.is_some_and(|p| part_of_day(d.hour()) != p) {
             continue;
         }
         let w = if d.weekday() == now.weekday() { 2 } else { 1 };
@@ -624,8 +666,28 @@ async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
             }
         }
     }
-    if score.len() < 10 {
-        return 0; // not enough plays at this time of day yet
+    (score, at)
+}
+
+async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
+    let now = Local::now();
+    let part = part_of_day(now.hour());
+    let (mut score, mut at) = played_at(lib, now, Some(part));
+    let seldom = score.len() < 10;
+    if seldom {
+        // not enough plays at this time of day yet: there's no Daylist. One made at another time of day doesn't stay
+        // under that name, though: it's of what you play at any time
+        let had: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mix_playlist m JOIN playlist p ON p.id = m.playlist_id WHERE m.user_id = ? AND m.slot = 'daylist'",
+        )
+        .bind(uid)
+        .fetch_one(&st.db)
+        .await
+        .unwrap_or(0);
+        if had == 0 {
+            return 0;
+        }
+        (score, at) = played_at(lib, now, None);
     }
     score.sort_by_key(|x| std::cmp::Reverse(x.1));
     let mine: Vec<usize> = score.iter().take(35).map(|(i, _)| *i).collect();
@@ -649,32 +711,59 @@ async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
     let genres: Vec<String> = genres.into_iter().take(2).map(|(g, _)| g).collect();
     let name = daylist_name(&genres, now);
     let ids: Vec<String> = mix.iter().map(|s| s.to_string()).collect();
-    let note = format!("What you play on {} {part}s, and songs like them. Changes through the day.", now.format("%A"));
+    let when = if seldom { "at other times of the day".to_string() } else { format!("on {} {part}s", now.format("%A")) };
+    let note = format!("What you play {when}, and songs like them. Changes through the day.");
     let _ = set_playlist(st, uid, "daylist", &format!("Daylist · {name}"), &ids, &note).await;
     ids.len()
 }
 
-/// Make this mix now (one at a time per user and kind).
+async fn is_on(st: &AppState, uid: &str, kind: &str) -> bool {
+    let on: Option<bool> = sqlx::query_scalar("SELECT enabled FROM mix_state WHERE user_id = ? AND kind = ?")
+        .bind(uid)
+        .bind(kind)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    on.unwrap_or(true)
+}
+
+/// Make this mix now (one at a time per user and kind), unless it's switched off.
 pub async fn run(st: Arc<AppState>, uid: String, kind: String) {
     let key = (uid.clone(), kind.clone());
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return;
     }
-    let lib = Lib::load(&st, &uid).await;
-    let n = match kind.as_str() {
-        "discover" => make_discover(&st, &uid, &lib).await,
-        "radar" => make_radar(&st, &uid, &lib).await,
-        "daily" => make_daily(&st, &uid, &lib).await,
-        _ => make_daylist(&st, &uid, &lib).await,
-    };
-    tracing::info!(mix = label(&kind), songs = n, "mix made");
-    let _ = sqlx::query("UPDATE mix_state SET last_at = ? WHERE user_id = ? AND kind = ?")
-        .bind(now())
-        .bind(&uid)
-        .bind(&kind)
-        .execute(&st.db)
-        .await;
+    if is_on(&st, &uid, &kind).await {
+        make(&st, &uid, &kind).await;
+        if !is_on(&st, &uid, &kind).await {
+            delete_playlists(&st, &uid, &kind).await; // switched off meanwhile
+        }
+    }
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
+async fn make(st: &AppState, uid: &str, kind: &str) {
+    let lib = Lib::load(st, uid).await;
+    let n = match kind {
+        "discover" => make_discover(st, uid, &lib).await,
+        "radar" => make_radar(st, uid, &lib).await,
+        // (a day starts at 4)
+        "daily" => Some(make_daily(st, uid, &lib, (Local::now() - chrono::Duration::hours(4)).date_naive()).await),
+        _ => Some(make_daylist(st, uid, &lib).await),
+    };
+    if let Some(n) = n {
+        tracing::info!(mix = label(kind), songs = n, "mix made");
+        let _ = sqlx::query("UPDATE mix_state SET last_at = ? WHERE user_id = ? AND kind = ?")
+            .bind(now())
+            .bind(uid)
+            .bind(kind)
+            .execute(&st.db)
+            .await;
+    } else {
+        // (still due: tried again at the next tick)
+        tracing::warn!(mix = label(kind), "mix not made: Deezer doesn't answer");
+    }
 }
 
 /// Every 10 minutes: the mixes that are due, for users whose apps have asked for mixes; and the fetching mixes'
@@ -697,7 +786,8 @@ pub async fn tick(st: &Arc<AppState>) {
         if due(&kind, last, Local::now()) {
             run(st.clone(), uid.clone(), kind.clone()).await;
         }
-        if kind == "discover" || kind == "radar" {
+        // (it may have been switched off while the mixes before it were made)
+        if (kind == "discover" || kind == "radar") && is_on(st, &uid, &kind).await {
             fill_fetched(st, &uid, &kind).await;
         }
     }
@@ -770,7 +860,8 @@ pub async fn set_mix(c: &Ctx, refresh: bool) -> Result<Reply, ApiError> {
             tokio::spawn(run(c.st.clone(), c.user.id.clone(), kind.to_string()));
         } else {
             let on = c.p.get("enabled").unwrap_or("true").to_lowercase() != "false";
-            sqlx::query("UPDATE mix_state SET enabled = ? WHERE user_id = ? AND kind = ?")
+            // (on: due, so it's made at a later tick if it can't be now)
+            sqlx::query("UPDATE mix_state SET enabled = ?1, last_at = CASE WHEN ?1 THEN NULL ELSE last_at END WHERE user_id = ?2 AND kind = ?3")
                 .bind(on)
                 .bind(&c.user.id)
                 .bind(kind)

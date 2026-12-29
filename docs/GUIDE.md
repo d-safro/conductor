@@ -51,8 +51,8 @@ docker run -d --name conductor -p 4533:4533 -e TZ=Europe/London \
 
 With `TZ` set to your own time zone: without it, the Daylist, the mixes and your stats go by UTC.
 
-Then open `http://<server>:4533/setup` from the server itself (or with the one-time link
-`docker exec conductor conductor setup link` shows) to make the first admin, or start it with `-e CONDUCTOR_ADMIN_USER=me -e CONDUCTOR_ADMIN_PASSWORD=…`. Any setting can
+Then open the one-time link `docker exec conductor conductor setup link` shows (with your server's name or address in
+it) to make the first admin, or start it with `-e CONDUCTOR_ADMIN_USER=me -e CONDUCTOR_ADMIN_PASSWORD=…`. Any setting can
 be given the same way (`CONDUCTOR_<NAME>`, see [CONFIG.md](CONFIG.md)). Add `:ro` to the music folder if Conductor
 should never write there (then also `-e CONDUCTOR_READ_ONLY=1`).
 
@@ -201,6 +201,7 @@ computer, the restored settings' `data_dir` is set to where the data was restore
 Prelude offers it (`conductor setup import`), or by hand: stop Navidrome, copy its data folder, then
 `conductor import-navidrome /copy/navidrome.db --artwork /copy/artwork`. Songs keep their ids, so apps carry on where
 they were; plays, ratings, stars, playlists (with smart rules and pictures), play queues and passwords come along.
+It reads the database of Navidrome 0.53 and later (an older one: start a newer Navidrome once on the copy first).
 
 ## When something's off
 

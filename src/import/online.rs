@@ -228,18 +228,19 @@ pub(super) fn dz_song(t: &Value) -> Song {
     s
 }
 
-async fn dz_all(st: &AppState, path: &str) -> Vec<Value> {
+/// A list of Deezer's, page by page, and whether that's all of it (false: a page failed).
+async fn dz_all(st: &AppState, path: &str) -> (Vec<Value>, bool) {
     let mut out = vec![];
     for index in (0..20_000).step_by(100) {
         let page = st.catalog.dz.get(path, &[("index", &index.to_string()), ("limit", "100")]).await;
-        let data = page["data"].as_array().cloned().unwrap_or_default();
+        let Some(data) = page["data"].as_array().cloned() else { return (out, false) };
         let n = data.len();
         out.extend(data);
         if n < 100 || page["next"].is_null() {
             break;
         }
     }
-    out
+    (out, true)
 }
 
 /// A Deezer user's favourites and playlists (their profile must be public). Deezer gives no play history.
@@ -254,22 +255,28 @@ pub async fn deezer(st: &AppState, user: &str) -> Result<Parsed> {
     }
     let mut p = Parsed::default();
     p.sources.insert("Deezer".into());
-    for t in dz_all(st, &format!("user/{id}/tracks")).await {
+    for t in dz_all(st, &format!("user/{id}/tracks")).await.0 {
         let at = t["time_add"].as_i64();
         p.liked.push((dz_song(&t), at));
     }
-    for a in dz_all(st, &format!("user/{id}/albums")).await {
+    for a in dz_all(st, &format!("user/{id}/albums")).await.0 {
         p.albums.push(Album { title: a["title"].as_str().unwrap_or("").into(), artist: a["artist"]["name"].as_str().unwrap_or("").into() });
     }
-    p.artists.extend(dz_all(st, &format!("user/{id}/artists")).await.iter().filter_map(|a| a["name"].as_str().map(String::from)));
-    for pl in dz_all(st, &format!("user/{id}/playlists")).await {
+    p.artists.extend(dz_all(st, &format!("user/{id}/artists")).await.0.iter().filter_map(|a| a["name"].as_str().map(String::from)));
+    for pl in dz_all(st, &format!("user/{id}/playlists")).await.0 {
         if pl["is_loved_track"] == true {
             continue; // the same as the favourite songs
         }
-        let songs = dz_all(st, &format!("playlist/{}/tracks", pl["id"])).await.iter().map(dz_song).collect();
-        p.playlists.push(Playlist { name: pl["title"].as_str().unwrap_or("").into(), description: String::new(), songs, source: None });
+        let name = pl["title"].as_str().unwrap_or("");
+        let (songs, whole) = dz_all(st, &format!("playlist/{}/tracks", pl["id"])).await;
+        if !whole {
+            // (half of it would replace all of the one an earlier import made)
+            p.notes.push(format!("Deezer didn't give all of the playlist \"{name}\", so it's left out: import again later for it."));
+            continue;
+        }
+        p.playlists.push(Playlist { name: name.into(), description: String::new(), songs: songs.iter().map(dz_song).collect(), source: None });
     }
-    for pod in dz_all(st, &format!("user/{id}/podcasts")).await {
+    for pod in dz_all(st, &format!("user/{id}/podcasts")).await.0 {
         p.podcasts.push(Podcast { title: pod["title"].as_str().unwrap_or("").into(), publisher: String::new(), feed: None });
     }
     p.notes.push("Deezer doesn't share play history, so no plays come from it.".into());

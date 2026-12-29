@@ -93,6 +93,11 @@ impl Song {
         let version = if version.is_empty() { version } else { format!("|{version}") };
         format!("n:{}|{}{version}", tk(&self.title), ak(&self.artist))
     }
+    /// `key`, telling apart what it doesn't: the same song from another album (studio and live), of another length or
+    /// another file. Matching looks at those, so each is looked up by itself.
+    pub fn exact_key(&self) -> (String, String, String, i64, Option<String>) {
+        (self.key(), self.title.clone(), self.album.clone(), self.duration_ms / 1000, self.path.clone())
+    }
     /// Something to match on at all.
     pub fn usable(&self) -> bool {
         !self.title.trim().is_empty() || self.isrc.is_some() || self.mbid.is_some() || self.spotify.is_some() || self.path.is_some()
@@ -137,6 +142,9 @@ pub struct Source {
     pub url: String,
     /// spotify · apple · deezer · tidal
     pub service: String,
+    /// why only some of its songs could be read, when that's so: a longer playlist here isn't cut to them
+    #[serde(skip)]
+    pub partial: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -190,7 +198,7 @@ impl Parsed {
     /// Drop repeats (the same liked song twice, the same album, artist or podcast).
     pub fn tidy(&mut self) {
         let mut seen = std::collections::HashSet::new();
-        self.liked.retain(|(s, _)| s.usable() && seen.insert(s.key()));
+        self.liked.retain(|(s, _)| s.usable() && seen.insert(s.exact_key()));
         let mut seen = std::collections::HashSet::new();
         self.albums.retain(|a| !a.title.is_empty() && seen.insert((a.title.to_lowercase(), a.artist.to_lowercase())));
         let mut seen = std::collections::HashSet::new();
@@ -305,7 +313,8 @@ pub fn stem(path: &str) -> &str {
     b.rsplit_once('.').map(|(s, _)| s).unwrap_or(b)
 }
 
-/// Text of a file, without a byte-order mark.
+/// Text of a file, without a byte-order mark. Older Windows programs (a .m3u, Excel's plain "CSV") write it in the
+/// computer's own code page.
 pub fn text(b: &[u8]) -> String {
     let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
     if b.starts_with(b"\xff\xfe") {
@@ -313,7 +322,35 @@ pub fn text(b: &[u8]) -> String {
         let u: Vec<u16> = b[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&u);
     }
-    String::from_utf8_lossy(b).into_owned()
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_string();
+    }
+    // UTF-8 with a few broken places in it, or not UTF-8 at all
+    let (mut good, mut bad) = (0, 0);
+    for c in b.utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += !c.invalid().is_empty() as usize;
+    }
+    if good >= bad {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    let page = if looks_cyrillic(b) { encoding_rs::WINDOWS_1251 } else { encoding_rs::WINDOWS_1252 };
+    page.decode_without_bom_handling(b).0.into_owned()
+}
+
+/// The code page's letters come as whole words (Cyrillic, Windows-1251), not as accents among ASCII letters
+/// (Western, Windows-1252).
+fn looks_cyrillic(b: &[u8]) -> bool {
+    let (mut words, mut accents) = (0, 0);
+    for word in b.split(|c| !c.is_ascii_alphabetic() && !matches!(c, 0xa8 | 0xb8 | 0xc0..)) {
+        let high = word.iter().filter(|c| !c.is_ascii()).count();
+        if high == word.len() && high > 1 {
+            words += high;
+        } else if high < word.len() {
+            accents += high;
+        }
+    }
+    words > accents
 }
 
 /// "2024-01-02 13:45", "2024-01-02T13:45:10Z", "2024-01-02T13:45:10.123+02:00", "2024-01-02" → seconds (UTC).
@@ -428,5 +465,25 @@ mod tests {
         assert_eq!(a.key(), "n:movinout|billyyoel");
         assert_ne!(a.key(), Song::named("Movin' Out - Live", "Billy Joel", "").key());
         assert_eq!(text(b"\xef\xbb\xbfhi"), "hi");
+    }
+
+    /// Playlists written by older Windows programs, which use the computer's code page instead of UTF-8.
+    #[test]
+    fn a_playlist_in_a_windows_code_page_keeps_its_letters() {
+        let western = "#EXTM3U\r\n#EXTINF:200,Beyoncé - Déjà Vu\r\nC:\\Music\\Beyoncé\\B’Day\\Déjà Vu.mp3\r\n#EXTINF:200,Die Ärzte - Große Straße\r\nC:\\Music\\x.mp3\r\n";
+        let russian = "#EXTM3U\r\n#EXTINF:200,Кино - Группа крови\r\nC:\\Music\\Кино\\Ёлка\\Группа крови.mp3\r\n#EXTINF:200,Beatles - Yesterday\r\nC:\\Music\\y.mp3\r\n";
+        let csv = "Title;Artist\r\nDéjà Vu;Beyoncé\r\nYesterday;The Beatles\r\n";
+        for (name, t, page) in [("a.m3u", western, encoding_rs::WINDOWS_1252), ("a.m3u", russian, encoding_rs::WINDOWS_1251), ("a.csv", csv, encoding_rs::WINDOWS_1252)] {
+            let songs = |b: &[u8]| -> Vec<(String, String)> {
+                let p = parse_files(&Files { files: vec![(name.into(), b.to_vec())] }).unwrap();
+                p.playlists[0].songs.iter().map(|s| (s.artist.clone(), s.title.clone())).collect()
+            };
+            let b = page.encode(t).0;
+            assert!(std::str::from_utf8(&b).is_err());
+            assert_eq!(songs(&b), songs(t.as_bytes()));
+            assert_eq!(text(&b), t);
+        }
+        // UTF-8 with one broken place stays UTF-8
+        assert_eq!(text(b"Beyonc\xc3\xa9, Bj\xc3\xb6rk, \xff"), "Beyoncé, Björk, \u{fffd}");
     }
 }

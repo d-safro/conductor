@@ -143,7 +143,11 @@ pub struct Jam {
     pub token: String,
     pub owner_id: String,
     pub host_name: String,
+    /// which of the host's devices it's on ("": not known, see `api::encore`)
+    pub host_device: String,
     pub seen_ms: i64,
+    /// when it was last written to the database (`jam::save`)
+    pub saved_ms: i64,
     pub state: Map<String, Value>,
     pub cmds: Vec<Value>,
     pub seq: i64,

@@ -113,8 +113,14 @@ pub struct Missing {
     #[serde(flatten)]
     pub song: Song,
     pub liked: bool,
+    /// when it was liked, if known
+    #[serde(skip)]
+    pub liked_at: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub playlists: Vec<String>,
+    /// the same playlists, by their place in the plan's (two can have one name)
+    #[serde(skip)]
+    pub lists: Vec<usize>,
     pub plays: usize,
     /// a song of an album asked for by its link
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -199,15 +205,15 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
 /// `plan`, also knowing the songs an earlier import asked for that have arrived since (`arrived`: `Song::key` →
 /// the library song): a download's file needn't be named as the other service names the song.
 pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, String>, arrived: &HashMap<String, String>) -> Plan {
-    let mut cache: HashMap<String, Option<(usize, How)>> = HashMap::new();
+    let mut cache: HashMap<_, Option<(usize, How)>> = HashMap::new(); // by `Song::exact_key`
     let mut missing: HashMap<String, Missing> = HashMap::new();
     let mut out = Plan { source: p.sources.iter().cloned().collect::<Vec<_>>().join(", "), ..Default::default() };
     let r = &mut out.report;
     r.sources = p.sources.iter().cloned().collect();
     r.notes = p.notes.clone();
     let mut find = |s: &Song| -> Option<usize> {
-        let k = s.key();
-        let hit = *cache.entry(k.clone()).or_insert_with(|| {
+        let hit = *cache.entry(s.exact_key()).or_insert_with(|| {
+            let k = s.key();
             lib.find(s)
                 .or_else(|| {
                     let isrc = isrcs.get(&k)?;
@@ -220,7 +226,7 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
         hit.map(|(i, _)| i)
     };
     let mut want = |s: &Song, f: &dyn Fn(&mut Missing)| {
-        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], plays: 0, of_album: false });
+        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, liked_at: None, playlists: vec![], lists: vec![], plays: 0, of_album: false });
         f(m);
     };
     let note = |out: &mut Plan, i: usize| {
@@ -240,7 +246,10 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
                         out.stars.push((id, *at));
                     }
                 }
-                None => want(s, &|m| m.liked = true),
+                None => want(s, &|m| {
+                    m.liked = true;
+                    m.liked_at = m.liked_at.or(*at);
+                }),
             }
         }
     }
@@ -280,10 +289,13 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
                     }
                     None => {
                         l.order.push(Slot::Missing(s.key()));
-                        let name = pl.name.clone();
+                        let (name, n) = (pl.name.clone(), out.playlists.len());
                         want(s, &|m| {
                             if !m.playlists.contains(&name) {
                                 m.playlists.push(name.clone())
+                            }
+                            if !m.lists.contains(&n) {
+                                m.lists.push(n)
                             }
                         });
                         l.missing.push(s.clone());
@@ -372,9 +384,14 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
         podcasts: out.podcasts.len(),
         album_songs: album_songs_have,
     };
-    r.songs = cache.len();
-    r.songs_matched = cache.values().filter(|v| v.is_some()).count();
-    for (_, how) in cache.values().flatten() {
+    let mut songs: HashMap<&str, Option<How>> = HashMap::new(); // counted once each, whatever albums they're on
+    for (k, hit) in &cache {
+        let e = songs.entry(&k.0).or_insert(None);
+        *e = e.or(hit.map(|(_, how)| how));
+    }
+    r.songs = songs.len();
+    r.songs_matched = songs.values().filter(|v| v.is_some()).count();
+    for how in songs.values().flatten() {
         *r.by.entry(*how).or_insert(0) += 1;
     }
     r.match_rate = if r.songs == 0 { 1.0 } else { (r.songs_matched as f64 / r.songs as f64 * 1000.0).round() / 1000.0 };
@@ -499,19 +516,45 @@ async fn set_followed(db: impl sqlx::SqliteExecutor<'_>, user: &str, list: &[Val
     Ok(())
 }
 
-async fn imported_playlist(db: &Db, user: &str, name: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT id FROM playlist WHERE owner_id = ? AND name = ? AND comment LIKE ? ORDER BY created_at LIMIT 1")
-        .bind(user)
-        .bind(name)
-        .bind(format!("{MARK} %"))
-        .fetch_optional(db)
-        .await?)
+/// The services a source or an "Imported from …" names: one export of Spotify's is called another thing than the next.
+fn services(source: &str) -> Vec<&'static str> {
+    [("Spotify", "Spotify"), ("Apple", "Apple"), ("iTunes", "Apple"), ("YouTube", "YouTube"), ("Deezer", "Deezer"), ("TIDAL", "TIDAL"), ("M3U", "M3U"), ("CSV", "CSV")]
+        .into_iter()
+        .filter(|(word, _)| source.contains(word))
+        .map(|(_, service)| service)
+        .collect()
+}
+
+/// The playlist an earlier import from this service made for one of this name ("Road", or "Road (imported)" when you
+/// had a Road already): the import's mark is the last line of its comment, under the playlist's own description.
+async fn imported_playlist(db: &Db, user: &str, name: &str, source: &str, taken: &HashSet<String>) -> Result<Option<String>> {
+    let named: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, comment FROM playlist WHERE owner_id = ?1 AND name IN (?2, ?3) AND instr(comment, ?4) > 0 ORDER BY name != ?2, created_at, rowid",
+    )
+    .bind(user)
+    .bind(name)
+    .bind(imported_name(name))
+    .bind(format!("{MARK} "))
+    .fetch_all(db)
+    .await?;
+    let from = services(source);
+    let its = |comment: &str| {
+        let mark = comment.lines().last().filter(|l| l.starts_with(MARK));
+        mark.map(services).is_some_and(|s| s.is_empty() || from.is_empty() || s.iter().any(|x| from.contains(x)))
+    };
+    Ok(named.into_iter().find(|(id, comment)| !taken.contains(id) && its(comment)).map(|(id, _)| id))
+}
+
+/// What an imported playlist is called when you have one of its name.
+fn imported_name(name: &str) -> String {
+    format!("{name} (imported)")
 }
 
 /// The playlist here for one being imported: the one made from the same link before (whatever it's called now);
-/// else one imported under its name, unless that one came from another link.
-async fn playlist_for(db: &Db, user: &str, l: &PlanList) -> Result<Option<String>> {
-    let Some(src) = &l.source else { return imported_playlist(db, user, &l.name).await };
+/// else one imported under its name from the same service, unless that one came from another link. `taken`: the ones this import has made or
+/// updated already (an export can have two playlists of one name).
+async fn playlist_for(db: &Db, user: &str, l: &PlanList, source: &str, taken: &HashSet<String>) -> Result<Option<String>> {
+    let Some(src) = &l.source else { return imported_playlist(db, user, &l.name, source, taken).await };
     let linked: Option<String> = sqlx::query_scalar(
         "SELECT s.playlist_id FROM playlist_source s JOIN playlist p ON p.id = s.playlist_id WHERE s.user_id = ? AND s.link = ? AND p.owner_id = ?",
     )
@@ -520,12 +563,20 @@ async fn playlist_for(db: &Db, user: &str, l: &PlanList) -> Result<Option<String
     .bind(user)
     .fetch_optional(db)
     .await?;
-    if linked.is_some() {
-        return Ok(linked);
+    if let Some(pid) = linked {
+        let songs: i64 = sqlx::query_scalar("SELECT songs FROM playlist_source WHERE playlist_id = ?").bind(&pid).fetch_one(db).await?;
+        if let Some(why) = &src.partial
+            && songs > (l.ids.len() + l.missing.len()) as i64
+        {
+            anyhow::bail!("{why} The playlist here has {songs} songs, so it's left as it is.");
+        }
+        return Ok(Some(pid));
     }
-    let Some(named) = imported_playlist(db, user, &l.name).await? else { return Ok(None) };
+    let Some(named) = imported_playlist(db, user, &l.name, source, taken).await? else { return Ok(None) };
     let elsewhere: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_source WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
-    Ok((elsewhere == 0).then_some(named))
+    let songs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_entry WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
+    let cut = src.partial.is_some() && songs > l.ids.len() as i64;
+    Ok((elsewhere == 0 && !cut).then_some(named))
 }
 
 /// What importing the plan would change for this user (nothing is written).
@@ -542,13 +593,15 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     c.albums = plan.album_stars.iter().filter(|id| !starred.contains(&("album".into(), (*id).clone()))).count();
     let have: HashSet<String> = followed(db, user).await?.iter().filter_map(|f| f["id"].as_str().map(String::from)).collect();
     c.follows = plan.follows.iter().filter(|(id, _)| !have.contains(id)).count();
+    let mut taken: HashSet<String> = HashSet::new();
     for l in &plan.playlists {
-        let there = playlist_for(db, user, l).await?;
+        let there = playlist_for(db, user, l, &plan.source, &taken).await?;
         if there.is_some() {
             c.playlists_updated += 1;
         } else {
             c.playlists_new += 1;
         }
+        taken.extend(there.clone());
         c.lists.push(ListChange { new: there.is_none(), id: there.unwrap_or_default(), name: l.name.clone(), songs: l.ids.len(), missing: l.missing.len() });
     }
     let mut plays = plays_of(db, "play", "played_at", user).await?;
@@ -570,7 +623,7 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
             .collect();
     c.ratings = plan.ratings.iter().filter(|(id, r)| ratings.get(id).copied().unwrap_or(0) != *r as i64).count();
     let counted: HashSet<String> = sqlx::query_scalar(
-        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status = 'done'",
+        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status IN ('done', 'failed')",
     )
     .bind(user)
     .fetch_all(db)
@@ -578,11 +631,22 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     .into_iter()
     .collect();
     c.counts = plan.counts.iter().filter(|(id, _, _)| !counted.contains(id)).count();
-    c.podcasts = plan.podcasts.len();
+    c.podcasts = if may_add_podcasts(db, user).await? { plan.podcasts.len() } else { 0 };
     Ok(c)
 }
 
-async fn record(db: &Db, batch: &str, kind: &str, item: &str, before: Option<String>) -> Result<()> {
+/// Podcasts are the same for everyone here, so only an admin's import adds them (as when adding one by its address).
+async fn may_add_podcasts(db: &Db, user: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT is_admin FROM user WHERE id = ?").bind(user).fetch_optional(db).await?.unwrap_or(false))
+}
+
+/// For the report, when there are podcasts that this user's import doesn't add.
+pub async fn podcast_note(db: &Db, user: &str, plan: &Plan) -> Result<Option<String>> {
+    let left_out = !plan.podcasts.is_empty() && !may_add_podcasts(db, user).await?;
+    Ok(left_out.then(|| "The podcasts are left out: everyone here has the same ones, so only an admin can add them.".into()))
+}
+
+async fn record(db: impl sqlx::SqliteExecutor<'_>, batch: &str, kind: &str, item: &str, before: Option<String>) -> Result<()> {
     sqlx::query("INSERT INTO import_change (batch_id, kind, item, before) VALUES (?, ?, ?, ?)")
         .bind(batch)
         .bind(kind)
@@ -652,9 +716,10 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         }
     }
     let label = format!("{MARK} {} on {}", if plan.source.is_empty() { "another service" } else { &plan.source }, chrono::Local::now().format("%Y-%m-%d"));
-    let mut list_ids: HashMap<String, String> = HashMap::new();
+    let mut list_ids: Vec<String> = vec![]; // each of the plan's playlists here
+    let mut taken: HashSet<String> = HashSet::new();
     for l in &plan.playlists {
-        let there = playlist_for(db, user, l).await?;
+        let there = playlist_for(db, user, l, &plan.source, &taken).await?;
         let new = there.is_none();
         let id = match there {
             Some(id) => {
@@ -668,7 +733,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 let clash: i64 =
                     sqlx::query_scalar("SELECT COUNT(*) FROM playlist WHERE owner_id = ? AND name = ?").bind(user).bind(&l.name).fetch_one(db).await?;
                 let id = db::random_id();
-                let name = if clash > 0 { format!("{} (imported)", l.name) } else { l.name.clone() };
+                let name = if clash > 0 { imported_name(&l.name) } else { l.name.clone() };
                 let comment = if l.description.is_empty() { label.clone() } else { format!("{}\n{label}", l.description) };
                 sqlx::query("INSERT INTO playlist (id, owner_id, name, comment, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
                     .bind(&id)
@@ -724,16 +789,19 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         crate::shelf::add_and_tell(st, user, &l.ids).await?;
         st.live.playlist_changed(user, &id, false);
         c.lists.push(ListChange { id: id.clone(), name: l.name.clone(), new, songs: l.ids.len(), missing: l.missing.len() });
-        list_ids.insert(l.name.clone(), id);
+        taken.insert(id.clone());
+        list_ids.push(id);
     }
     done += plan.playlists.len() as f64;
     set_progress(db, batch, done / total).await;
 
-    // plays: in chunks, counts added up per song / album / artist
+    // plays: in chunks, each with its counts added up per song / album / artist (stopped after any of them, the plays
+    // that are there are counted: undo takes back both)
     let client = format!("import:{batch}");
     let mut have = plays_of(db, "play", "played_at", user).await?;
-    let mut bump: HashMap<(&str, String), (i64, i64)> = HashMap::new();
+    let mut noted: HashSet<(&str, String)> = HashSet::new(); // when each was last played before this, kept for undo
     for chunk in plan.plays.chunks(2000) {
+        let mut bump: HashMap<(&str, String), (i64, i64)> = HashMap::new();
         let mut tx = db.begin().await?;
         for (id, at) in chunk {
             if seen_near(&mut have, id, *at) {
@@ -758,26 +826,34 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 e.1 = e.1.max(*at);
             }
         }
+        for ((kind, id), (n, last)) in bump {
+            sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, ?, ?)").bind(user).bind(kind).bind(&id).execute(&mut *tx).await?;
+            if !noted.contains(&(kind, id.clone())) {
+                let before: Option<i64> = sqlx::query_scalar("SELECT last_played FROM annotation WHERE user_id = ? AND item_kind = ? AND item_id = ?")
+                    .bind(user)
+                    .bind(kind)
+                    .bind(&id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                record(&mut *tx, batch, "played", &format!("{kind}:{id}"), before.map(|t| t.to_string())).await?;
+            }
+            sqlx::query(
+                "UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?)
+                 WHERE user_id = ? AND item_kind = ? AND item_id = ?",
+            )
+            .bind(n)
+            .bind(last)
+            .bind(user)
+            .bind(kind)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            noted.insert((kind, id));
+        }
         tx.commit().await?;
         done += chunk.len() as f64;
         set_progress(db, batch, done / total).await;
     }
-    let mut tx = db.begin().await?;
-    for ((kind, id), (n, last)) in &bump {
-        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, ?, ?)").bind(user).bind(kind).bind(id).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?)
-             WHERE user_id = ? AND item_kind = ? AND item_id = ?",
-        )
-        .bind(n)
-        .bind(last)
-        .bind(user)
-        .bind(kind)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
     let mut skipped = plays_of(db, "skip", "skipped_at", user).await?;
     let mut tx = db.begin().await?;
     for (id, at) in &plan.skips {
@@ -803,7 +879,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         c.ratings += 1;
     }
     let counted: HashSet<String> = sqlx::query_scalar(
-        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status = 'done'",
+        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status IN ('done', 'failed')",
     )
     .bind(user)
     .fetch_all(db)
@@ -814,23 +890,25 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         if counted.contains(id) {
             continue; // counted by an earlier import
         }
+        let mut tx = db.begin().await?;
         let before: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT play_count, last_played FROM annotation WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
             .bind(user)
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?;
-        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)").bind(user).bind(id).execute(db).await?;
-        sqlx::query("UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
+        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)").bind(user).bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE annotation SET play_count = play_count + ?, last_played = NULLIF(MAX(COALESCE(last_played, 0), ?), 0) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
             .bind(n)
             .bind(last.unwrap_or(0))
             .bind(user)
             .bind(id)
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
-        record(db, batch, "count", id, Some(json!({ "n": n, "last": before.and_then(|b| b.1) }).to_string())).await?;
+        record(&mut *tx, batch, "count", id, Some(json!({ "n": n, "last": before.and_then(|b| b.1), "to": last.unwrap_or(0) }).to_string())).await?;
+        tx.commit().await?;
         c.counts += 1;
     }
-    if !plan.podcasts.is_empty() && !st.cfg.read_only {
+    if !plan.podcasts.is_empty() && !st.cfg.read_only && may_add_podcasts(db, user).await? {
         for p in &plan.podcasts {
             let feed = match &p.feed {
                 Some(f) => Some(f.clone()),
@@ -862,14 +940,27 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             sqlx::query("INSERT OR REPLACE INTO import_song (song_key, request_key) VALUES (?, ?)").bind(m.song.key()).bind(&key).execute(db).await?;
             request_of.insert(m.song.key(), key.clone());
             let existed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(&key).fetch_one(db).await?;
-            let pl = m.playlists.first().and_then(|n| list_ids.get(n)).map(String::as_str);
+            let mut lists = m.lists.iter().filter_map(|n| list_ids.get(*n)).map(String::as_str);
+            let pl = lists.next();
             let asked = if m.of_album && !m.liked && pl.is_none() {
                 crate::catalog::ask_for_album(st, &key, user).await?
             } else if opts.auto {
                 crate::catalog::ask_synced(st, &key, user, m.liked, pl, None).await?
+            } else if m.liked {
+                crate::catalog::ask_liked(st, &key, user, m.liked_at, pl).await?
             } else {
-                crate::catalog::ask(st, &key, user, m.liked, pl, false).await?
+                crate::catalog::ask(st, &key, user, false, pl, false).await?
             };
+            if asked {
+                // it joins each of its playlists when it arrives
+                for pl in lists {
+                    if opts.auto {
+                        crate::catalog::ask_synced(st, &key, user, false, Some(pl), None).await?;
+                    } else {
+                        crate::catalog::ask(st, &key, user, false, Some(pl), false).await?;
+                    }
+                }
+            }
             if asked && existed == 0 {
                 record(db, batch, "request", &key, None).await?;
                 c.requests += 1;
@@ -879,8 +970,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     }
     // each linked playlist's songs in their order there, the ones asked for among them: when one arrives it's put
     // in its place (`place_arrived`)
-    for l in plan.playlists.iter().filter(|l| l.source.is_some()) {
-        let Some(id) = list_ids.get(&l.name) else { continue };
+    for (l, id) in plan.playlists.iter().zip(&list_ids).filter(|(l, _)| l.source.is_some()) {
         let order: Vec<Value> = l
             .order
             .iter()
@@ -895,6 +985,36 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     Ok(c)
 }
 
+/// "Last played" of a song, album or artist without what an import did to it: `before` (None: an import from before that
+/// was noted), or a play that's here still. Played later than `newest`, the latest the import brought: it stays.
+async fn put_back_last_played(tx: &mut sqlx::SqliteConnection, user: &str, kind: &str, id: &str, before: Option<Option<i64>>, newest: i64) -> Result<()> {
+    let col = match kind {
+        "track" => "t.id",
+        "album" => "t.album_id",
+        _ => "t.artist_id",
+    };
+    let here: Option<i64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT MAX(p.played_at) FROM track t JOIN play p ON p.track_id = t.id AND p.user_id = ? WHERE {col} = ?")))
+            .bind(user)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    // not noted, and no play to tell by: the time that's there is nearer than "never", if it was played at all
+    sqlx::query(
+        "UPDATE annotation SET last_played = COALESCE(?1, CASE WHEN ?2 AND play_count > 0 THEN last_played END)
+         WHERE user_id = ?3 AND item_kind = ?4 AND item_id = ?5 AND COALESCE(last_played, 0) <= ?6",
+    )
+    .bind(here.max(before.flatten()))
+    .bind(before.is_none())
+    .bind(user)
+    .bind(kind)
+    .bind(id)
+    .bind(newest)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// Put back what a batch changed. Plays you've played since stay; hearts, follows, playlists, ratings and counts
 /// it added go; playlists it updated get their songs back (unless they were deleted since); songs it asked for that
 /// haven't arrived are cancelled, unless someone else wants them too. All or nothing: a batch is never left half
@@ -904,6 +1024,20 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     let user: String = sqlx::query_scalar("SELECT user_id FROM import_batch WHERE id = ?").bind(batch).fetch_one(db).await?;
     let client = format!("import:{batch}");
     let mut tx = db.begin().await?;
+    let changes: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT kind, item, before FROM import_change WHERE batch_id = ? ORDER BY rowid DESC").bind(batch).fetch_all(&mut *tx).await?;
+    // play counts brought in as a number, then the plays: the other way round from how they came. "Last played" is what
+    // it was before the import, or a play here since
+    for (_, item, before) in changes.iter().filter(|c| c.0 == "count") {
+        let b: Value = before.as_deref().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
+        sqlx::query("UPDATE annotation SET play_count = MAX(0, play_count - ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
+            .bind(b["n"].as_i64().unwrap_or(0))
+            .bind(&user)
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+        put_back_last_played(&mut tx, &user, "track", item, Some(b["last"].as_i64()), b["to"].as_i64().unwrap_or(i64::MAX)).await?;
+    }
     // plays: counts back down, then the plays go
     for (kind, col) in [("track", "p.track_id"), ("album", "t.album_id"), ("artist", "t.artist_id")] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -917,25 +1051,29 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     }
-    let touched: Vec<String> = sqlx::query_scalar("SELECT DISTINCT track_id FROM play WHERE client = ?").bind(&client).fetch_all(&mut *tx).await?;
-    sqlx::query("DELETE FROM play WHERE client = ?").bind(&client).execute(&mut *tx).await?;
-    for t in &touched {
-        sqlx::query(
-            "UPDATE annotation SET last_played = (SELECT MAX(played_at) FROM play WHERE user_id = ?1 AND track_id = ?2)
-             WHERE user_id = ?1 AND item_kind = 'track' AND item_id = ?2",
-        )
-        .bind(&user)
-        .bind(t)
-        .execute(&mut *tx)
+    let mut touched: Vec<(&str, String, i64)> = vec![]; // each with the newest play the import brought it
+    for (kind, col) in [("track", "p.track_id"), ("album", "t.album_id"), ("artist", "t.artist_id")] {
+        let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {col}, MAX(p.played_at) FROM play p LEFT JOIN track t ON t.id = p.track_id WHERE p.client = ? AND {col} IS NOT NULL GROUP BY 1"
+        )))
+        .bind(&client)
+        .fetch_all(&mut *tx)
         .await?;
+        touched.extend(rows.into_iter().map(|(id, at)| (kind, id, at)));
+    }
+    sqlx::query("DELETE FROM play WHERE client = ?").bind(&client).execute(&mut *tx).await?;
+    let played: HashMap<&str, Option<i64>> =
+        changes.iter().filter(|c| c.0 == "played").map(|(_, item, before)| (item.as_str(), before.as_deref().and_then(|b| b.parse().ok()))).collect();
+    for (kind, id, newest) in &touched {
+        put_back_last_played(&mut tx, &user, kind, id, played.get(format!("{kind}:{id}").as_str()).copied(), *newest).await?;
     }
     sqlx::query("DELETE FROM skip WHERE client = ?").bind(&client).execute(&mut *tx).await?;
-    let changes: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT kind, item, before FROM import_change WHERE batch_id = ? ORDER BY rowid DESC").bind(batch).fetch_all(&mut *tx).await?;
     // the playlists it made or filled (songs it asked for were to go into them)
     let lists: HashSet<&str> = changes.iter().filter(|c| c.0 == "playlist" || c.0 == "playlist_songs").map(|c| c.1.as_str()).collect();
     let mut unfollow = HashSet::new();
     let mut podcasts = vec![];
+    // songs it asked for that slskd is downloading
+    let mut coming = vec![];
     // the playlists this put back or deleted, for the owner's apps once it's all undone
     let mut changed_lists: Vec<(String, bool)> = vec![];
     for (kind, item, before) in &changes {
@@ -967,16 +1105,6 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
                 let b: i64 = before.as_deref().and_then(|b| b.parse().ok()).unwrap_or(0);
                 sqlx::query("UPDATE annotation SET rating = ? WHERE user_id = ? AND item_kind = 'track' AND item_id = ?").bind(b).bind(&user).bind(item).execute(&mut *tx).await?;
             }
-            "count" => {
-                let b: Value = before.as_deref().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
-                sqlx::query("UPDATE annotation SET play_count = MAX(0, play_count - ?), last_played = ? WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
-                    .bind(b["n"].as_i64().unwrap_or(0))
-                    .bind(b["last"].as_i64())
-                    .bind(&user)
-                    .bind(item)
-                    .execute(&mut *tx)
-                    .await?;
-            }
             "request" => {
                 // only what this import wanted goes; the song stays asked for if anyone else wants it now
                 let arrived: Option<Option<String>> =
@@ -991,11 +1119,13 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
                         sqlx::query("DELETE FROM request_want WHERE key = ? AND user_id = ? AND playlist_id = ?").bind(item).bind(u).bind(pl).execute(&mut *tx).await?;
                     }
                 }
-                sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL AND NOT EXISTS (SELECT 1 FROM request_want WHERE key = ?)")
+                let from = crate::catalog::acquire::on_its_way(&mut *tx, item).await;
+                let gone = sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL AND NOT EXISTS (SELECT 1 FROM request_want WHERE key = ?)")
                     .bind(item)
                     .bind(item)
                     .execute(&mut *tx)
                     .await?;
+                coming.extend(from.filter(|_| gone.rows_affected() > 0));
             }
             "podcast" => podcasts.push(item.clone()),
             _ => {}
@@ -1008,6 +1138,7 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     sqlx::query("DELETE FROM import_change WHERE batch_id = ?").bind(batch).execute(&mut *tx).await?;
     sqlx::query("UPDATE import_batch SET status = 'undone', done_at = ? WHERE id = ?").bind(now()).bind(batch).execute(&mut *tx).await?;
     tx.commit().await?;
+    crate::catalog::acquire::stop(st, coming);
     for (id, deleted) in &changed_lists {
         st.live.playlist_changed(&user, id, *deleted);
     }

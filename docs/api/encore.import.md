@@ -463,7 +463,7 @@ Answers "ok" with no fields.
 
 ## `getLinkedPlaylists`
 
-Your playlists that came from a link (id: only that playlist), each with where from, how many songs it has there and here, and how many are on their way; the services whose links this server reads (ready, or a note saying what's missing); canAsk: songs you don't have can be asked for. Version 2.
+Your playlists that came from a link (id: only that playlist), each with where from, how many songs it has there and here, and how many are on their way; the services whose links this server reads (ready, or a note saying what's missing); canAsk: songs you don't have can be asked for. `synced`: when it was last read, in milliseconds. Version 2.
 
 Parameters: `id`.
 

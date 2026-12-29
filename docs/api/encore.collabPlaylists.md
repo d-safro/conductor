@@ -2,7 +2,7 @@
 
 <!-- Written by tools/api_docs.py from its EXTENSIONS, the handlers in src/ and docs/api/shapes/: edit those, then run it. -->
 
-Chorus: friends add songs to your playlist through a link on the Jam listener (`/jam/pl/<token>`); they can take out only their own. Links last 30 days.
+Chorus: friends add songs to your playlist through a link on the Jam listener (`/jam/pl/<token>`); they can take out only their own. Links last 30 days, and take 500 songs from friends, however long the playlist is.
 
 ## `playlistShareStart`
 

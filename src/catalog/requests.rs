@@ -90,24 +90,36 @@ pub fn note(st: &AppState, key: &str, status: &str, manual: bool, tried: bool) -
 
 // ───────────── what an admin can do ─────────────
 
-/// Look for a song again from the start (any file, any peer). False when it's already here or unknown.
+/// Look for a song again from the start (any file, any peer). False when it's already here (or filed, and the
+/// library has it after the next scan) or unknown.
 pub async fn retry(st: &AppState, key: &str) -> bool {
+    // (it may come from someone else now: what's under way would be a file nobody files)
+    let from = acquire::on_its_way(&st.db, key).await;
     let r = sqlx::query(
         "UPDATE request SET status = 'retry', searches = 0, last_search = 0, tried_json = '[]', youtube_tries = 0, youtube_at = 0,
             tidal_tries = 0, tidal_at = 0
-         WHERE key = ? AND local_id IS NULL",
+         WHERE key = ? AND local_id IS NULL AND status != 'done'",
     )
     .bind(key)
     .execute(&st.db)
     .await;
+    let again = r.is_ok_and(|r| r.rows_affected() > 0);
+    if again {
+        acquire::stop(st, from);
+    }
     st.acquire_wake.notify_one();
-    r.is_ok_and(|r| r.rows_affected() > 0)
+    again
 }
 
-/// Stop asking for a song that isn't here yet. False when it's already here or unknown.
+/// Stop asking for a song that isn't here yet. False when it's already here (or filed) or unknown.
 pub async fn cancel(st: &AppState, key: &str) -> bool {
-    let r = sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await;
-    r.is_ok_and(|r| r.rows_affected() > 0)
+    let from = acquire::on_its_way(&st.db, key).await;
+    let r = sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL AND status != 'done'").bind(key).execute(&st.db).await;
+    let gone = r.is_ok_and(|r| r.rows_affected() > 0);
+    if gone {
+        acquire::stop(st, from);
+    }
+    gone
 }
 
 /// Set a song aside (no more automatic searches, out of the list to pick), or bring it back. False when it isn't
@@ -443,8 +455,8 @@ fn song_state(status: &str, found: bool, live: Option<&(String, f64)>) -> (&'sta
     }
 }
 
-/// The list as `encore.requests` gives it, newest first (songs by when they were asked for, Lidarr's albums by their
-/// last search or download), and a page of it. `viewer` decides what's in it: an admin sees everything (and who
+/// The list as `encore.requests` gives it, newest first (songs by when they were asked for, or by when they arrived
+/// when only the arrived ones are asked for; Lidarr's albums by their last search or download), and a page of it. `viewer` decides what's in it: an admin sees everything (and who
 /// asked, the peers, the files); anyone else only what they asked for, and only their own name.
 pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, count: usize) -> Result<Value> {
     let admin = viewer.is_admin;
@@ -492,6 +504,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
     let can_pick = admin && slskd(st).is_some() && !st.cfg.read_only;
     let can_file = admin && !st.cfg.read_only && acquire::import_root(st).is_some();
 
+    let arrivals = !f.states.is_empty() && f.states.iter().all(|s| *s == "done");
     // (sort key, state, item)
     let mut all: Vec<(i64, &'static str, Value)> = vec![];
     for r in songs {
@@ -536,7 +549,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
         let here = r.local_id.is_some();
         let mut actions = vec![];
         if admin {
-            if !here {
+            if !here && r.status != "done" {
                 actions.extend(["retry", "cancel"]);
             }
             if TO_PICK.contains(&r.status.as_str()) {
@@ -582,7 +595,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             v["file"] = file.as_deref().map(file_name).unwrap_or_default().into();
             v["path"] = r.rel.clone().unwrap_or_default().into();
         }
-        all.push((r.asked_at, state, v));
+        all.push((r.arrived_at.filter(|_| arrivals).unwrap_or(r.asked_at), state, v));
     }
     for a in albums {
         let files: Vec<String> = serde_json::from_str(&a.files_json).unwrap_or_default();

@@ -3620,11 +3620,11 @@ fn slskds_incomplete_file_is_found() {
     // slskd now: under the person's name, their folders below, names made safe
     let theirs = put("some_one/@@abc/Music/AC_DC/Back in Black/01 Hells Bells.flac");
     let other = put("another/Stuff/01 Hells Bells.flac");
-    put("another/Stuff/02 Shoot to Thrill.flac");
+    let older = put("Stuff/02 Shoot to Thrill.flac");
     assert_eq!(part_file(tmp.path(), "some one", r"@@abc\Music\AC/DC\Back in Black\01 Hells Bells.flac"), Some(theirs));
     assert_eq!(part_file(tmp.path(), "another", r"Stuff\01 Hells Bells.flac"), Some(other));
-    // an older slskd: under the last folder only. Found when it's the only one of that name
-    assert!(part_file(tmp.path(), "third", r"Stuff\02 Shoot to Thrill.flac").is_some());
+    // an older slskd: under the last folder only
+    assert_eq!(part_file(tmp.path(), "third", r"Music\Stuff\02 Shoot to Thrill.flac"), Some(older));
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\01 Hells Bells.flac"), None, "two of that name, neither theirs");
     assert_eq!(part_file(tmp.path(), "third", r"Stuff\09 Not There.flac"), None);
 }
@@ -4879,7 +4879,9 @@ async fn setup_page_only_before_anyone_has_an_account() {
     let url = |p: &str| format!("{}{p}", s.base);
     let token = s.st.setup_token.clone();
     // someone has an account: closed, token or not
-    assert_eq!(s.http.get(url("/setup")).send().await.unwrap().status(), 404);
+    let shut = s.http.get(url("/setup")).send().await.unwrap();
+    assert_eq!(shut.status(), 404);
+    assert!(shut.text().await.unwrap().contains("Conductor is set up"));
     assert_eq!(s.http.get(url(&format!("/setup?token={token}"))).send().await.unwrap().status(), 404);
     // nobody yet: open from this computer
     sqlx::query("DELETE FROM user").execute(&s.st.db).await.unwrap();
@@ -4893,6 +4895,8 @@ async fn setup_page_only_before_anyone_has_an_account() {
     assert_eq!(rebound.status(), 404, "DNS rebinding: another site's name");
     let proxied = s.http.get(url("/setup")).header("X-Forwarded-For", "203.0.113.9").send().await.unwrap();
     assert_eq!(proxied.status(), 404, "passed on by a proxy on this computer");
+    let said = proxied.text().await.unwrap();
+    assert!(!said.contains("is set up") && said.contains("conductor setup link"), "it says how to get in: {said}");
     let rebound = s.http.post(url("/setup/api/admin")).header("Host", "evil.example").header("X-Conductor", "1")
         .json(&json!({ "name": "evil", "password": "longenough" })).send().await.unwrap();
     assert_eq!(rebound.status(), 404);
@@ -5660,6 +5664,11 @@ async fn shares_work_without_an_account() {
     let song = s.http.get(format!("{jam}/jam/s/{token}/stream/0")).header("range", "bytes=0-99").send().await.unwrap();
     assert_eq!(song.status(), 206);
     assert_eq!(song.bytes().await.unwrap().len(), 100);
+    // for a browser that can't play the file: as MP3
+    let song = s.http.get(format!("{jam}/jam/s/{token}/stream/0?as=mp3")).send().await.unwrap();
+    assert_eq!((song.status().as_u16(), song.headers()["content-type"].to_str().unwrap()), (200, "audio/mpeg"));
+    let mp3 = song.bytes().await.unwrap();
+    assert!(mp3.starts_with(b"ID3") || mp3.starts_with(&[0xff, 0xfb]), "{:?}", &mp3[..4]);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/cover/0")).send().await.unwrap().status(), 200);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/2")).send().await.unwrap().status(), 404, "only the shared songs");
     assert_eq!(s.ok("getShares", &[]).await["shares"]["share"][0]["visitCount"], 1);
@@ -5668,6 +5677,7 @@ async fn shares_work_without_an_account() {
     s.ok("updateShare", &[("id", &token), ("expires", "1000")]).await;
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/state")).send().await.unwrap().status(), 410);
     assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/0")).send().await.unwrap().status(), 404);
+    assert_eq!(s.http.get(format!("{jam}/jam/s/{token}/stream/0?as=mp3")).send().await.unwrap().status(), 404);
     s.ok("deleteShare", &[("id", &token)]).await;
     assert!(s.ok("getShares", &[]).await["shares"]["share"].as_array().unwrap().is_empty());
     assert_eq!(s.call("createShare", &[("id", "nope")]).await["error"]["code"], 70);
@@ -6090,6 +6100,26 @@ async fn web_apps_from_elsewhere_can_use_the_api() {
     assert_eq!(pre.headers()["access-control-allow-origin"], "*");
     let r = s.http.get(s.url("ping", &[])).header("origin", "http://player.example").send().await.unwrap();
     assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    // live updates that broke off are picked up where they were; smart playlists and playlist pictures have calls
+    // outside /rest: the browser asks first whether each may be sent as the app sends it
+    let list = s.ok("createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    let may = async |path: &str, method: &str, head: &str| {
+        let r = s.http.request(reqwest::Method::OPTIONS, format!("{}{path}", s.base)).header("origin", "http://player.example");
+        let r = r.header("access-control-request-method", method).header("access-control-request-headers", head).send().await.unwrap();
+        let says = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_lowercase()).unwrap_or_default();
+        let named = |k: &str, v: &str| says(k).split(',').any(|x| x.trim() == v);
+        says("access-control-allow-origin") == "*" && named("access-control-allow-methods", &method.to_lowercase()) && named("access-control-allow-headers", head)
+    };
+    assert!(may("/rest/eventStream", "POST", "last-event-id").await, "live updates stop for good at the first break");
+    let (one, image) = (format!("/api/playlist/{list}"), format!("/api/playlist/{list}/image"));
+    let token = "x-nd-authorization";
+    for (path, method, head) in [("/auth/login", "POST", "content-type"), ("/api/playlist", "POST", token), (&one, "GET", token), (&one, "PUT", token), (&image, "POST", token), (&image, "DELETE", token)] {
+        assert!(may(path, method, head).await, "{method} {path}");
+    }
+    let r = s.http.get(format!("{}{one}", s.base)).header("origin", "http://player.example").send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers().get("access-control-allow-origin").is_some()), (401, true));
+    // nothing else opens with them
+    assert!(!may(&one, "DELETE", token).await && !may("/admin/api/login", "POST", "content-type").await);
     // the admin page (signed in with a cookie) keeps the same-address rule
     let a = s.http.get(format!("{}/admin/api/status", s.base)).header("origin", "http://player.example").send().await.unwrap();
     assert!(a.headers().get("access-control-allow-origin").is_none());
@@ -7055,6 +7085,7 @@ async fn every_call_has_a_recorded_shape() {
         ("getSimilarSongs", vec![("id", one.as_str())]),
         ("getLyrics", vec![("artist", "Alpha"), ("title", "One")]),
         ("reportPlayback", vec![("mediaId", one.as_str()), ("mediaType", "song"), ("positionMs", "1000"), ("state", "playing")]),
+        ("getNowPlaying", vec![]),
         ("createInternetRadioStation", vec![("streamUrl", "http://radio.example/s"), ("name", "Test FM")]),
         ("createBookmark", vec![("id", one.as_str()), ("position", "1000")]),
         ("deleteBookmark", vec![("id", one.as_str())]),

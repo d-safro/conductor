@@ -653,7 +653,8 @@ pub mod youtube {
             home.push(work);
             cmd.args(["-f", "bestaudio/best", "-x", "-o", "song.%(ext)s", "-P"]).arg(home).arg("--").arg(&url);
             let ran = run_ytdlp(&st.cfg, cmd, 900).await?;
-            let Some(file) = audio_in(work) else {
+            // (a file there isn't enough: when its last step breaks off, half the song has its last name already)
+            let Some(file) = audio_in(work).filter(|_| ran.ok) else {
                 bail!("YouTube Music's download failed: {}", ran.problem());
             };
             let (album, year) = album_and_year(&info);

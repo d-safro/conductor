@@ -313,17 +313,49 @@ pub fn tk(title: &str) -> String {
 pub fn ak(name: &str) -> String {
     loose(&norm(&translit(name)))
 }
-/// Album key.
+/// Album key: the same for the editions of one album ("(Deluxe)", "[2009 Remaster]", "- EP"). Whatever else is in brackets
+/// or behind a dash tells two albums apart ("1989 (Taylor's Version)", "Weezer (Teal Album)", "Alive (Live)"), and so do
+/// the signs of a name that's nothing else ("÷", "=").
 pub fn alk(name: &str) -> String {
-    norm(&clean_album(name))
+    static BRACKETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[(\[][^()\[\]]*[)\]]").unwrap());
+    let all: String = name.nfkd().filter(|c| !is_combining_mark(*c)).collect::<String>().to_lowercase();
+    let mut s = BRACKETS
+        .replace_all(&all, |c: &regex::Captures| if only_edition(&c[0]) { String::new() } else { c[0].to_string() })
+        .trim()
+        .to_string();
+    while let Some((album, tail)) = s.rsplit_once(" - ")
+        && !album.trim().is_empty()
+        && only_edition(tail)
+    {
+        s = album.trim_end().to_string();
+    }
+    let s = FEAT.replace(&s, "").replace('&', "and");
+    let words = NON_WORD.replace_all(&s, "");
+    if !words.is_empty() {
+        return words.into_owned();
+    }
+    if s.trim().is_empty() { all.trim().to_string() } else { s.trim().to_string() }
+}
+
+/// Does this part of an album's name (lower case, its brackets still on) only say which edition of it this is?
+fn only_edition(part: &str) -> bool {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(deluxe|edition|expanded|remaster(ed)?|re-master(ed)?|reissued?|version|explicit|clean|edited|bonus|anniversary|legacy|special|collector|mono|stereo|mix|feat|ft|with|ep|single|dis[ck]|cd ?\d*|box ?set|ost|soundtrack|motion picture|cast recording)\b|\b(music|songs) from\b|^\W*(19|20)\d\d\W*$|ремастер|переиздани|издание|делюкс",
+        )
+        .unwrap()
+    });
+    // (an artist's own version is the album recorded again)
+    static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"['’]s version\b").unwrap());
+    WORDS.is_match(part) && !OWN.is_match(part)
 }
 
 /// The first-named of artists credited together ("Андрей Макаревич & Папоротник", "A и группа 'B'", "A feat. B",
 /// "A, B", "A x B"), which is often the only name a catalog has the record under; None for one name.
 pub fn lead_artist(name: &str) -> Option<String> {
-    const JOINS: [&str; 17] = [
+    const JOINS: [&str; 18] = [
         " & ", " and ", " и ", " feat. ", " feat ", " ft. ", " featuring ", " x ", " × ", ", ", " / ", " + ", " with ",
-        " vs. ", " vs ", " при участии ", " при уч. ",
+        " vs. ", " vs ", " при участии ", " при уч. ", crate::library::ARTIST_JOINER,
     ];
     let lower = name.to_lowercase();
     if lower.len() != name.len() {
@@ -449,6 +481,39 @@ mod tests {
         assert_eq!(same_recording((layla, "Unplugged", 286), ("Layla", "Layla and Other Assorted Love Songs", 423)), None);
         assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 281)), Some(false));
         assert_eq!(same_recording(("Time", "Clocks", 280), ("Time (Part 1)", "Clocks", 500)), None);
+    }
+
+    #[test]
+    fn albums_that_only_share_their_first_words_are_two_albums() {
+        for all in [
+            &["1989", "1989 (Taylor's Version)"][..],
+            &["Weezer", "Weezer (Blue Album)", "Weezer (Teal Album)"],
+            &["+", "-", "=", "÷", "x"],
+            &["Alive", "Alive (Live)", "Alive - Acoustic"],
+            &["American Recordings - Vol. 1", "American Recordings - Vol. 2"],
+            &["(What's the Story)", "(What's the Story) Morning Glory?"],
+        ] {
+            let keys: std::collections::HashSet<String> = all.iter().map(|a| alk(a)).collect();
+            assert!(keys.len() == all.len() && !keys.contains(""), "{keys:?}");
+        }
+        for (a, b) in [
+            ("Red", "RED (Deluxe Edition)"),
+            ("Red", "Red [2012 Remaster]"),
+            ("Red", "Red (Explicit)"),
+            ("Red", "Red - Deluxe Version"),
+            ("Red", "Red (feat. Someone) - EP"),
+            ("Red", "Red - Remastered 2011 - Single"),
+            ("Red", "Red (2012)"),
+            ("Red (Taylor’s Version)", "Red (Taylor's Version) [Deluxe]"),
+            ("÷", "÷ (Deluxe)"),
+            ("Frozen", "Frozen (Original Motion Picture Soundtrack)"),
+            ("Sticky Fingers (Super Deluxe)", "Sticky Fingers (2009 Re-Mastered)"),
+            ("Beyoncé", "Beyonce [Platinum Edition]"),
+            ("Группа крови", "Группа крови (Переиздание)"),
+        ] {
+            assert_eq!(alk(a), alk(b), "{a}, {b}");
+        }
+        assert_eq!((alk("(Deluxe)").as_str(), alk("")), ("(deluxe)", String::new()));
     }
 
     #[test]

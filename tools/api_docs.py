@@ -38,19 +38,25 @@ EXTENSIONS = {
                    "listener (`jam_listen`, `jam_public_url`), search, add and reorder songs. From version 2 they can "
                    "also hear the music on their own devices, in time with the host.",
                    [("jamStart", "Start one; its link and token. `listen` (true / false): guests may hear the music "
-                     "on their own devices. Asked again by the host, it's the same Jam, with `listen` changed."),
+                     "on their own devices. Asked again by the host, it's the same Jam, with `listen` changed. "
+                     "`id`: the device (as in deviceHello), said with every call about the Jam except jamTime. An "
+                     "account has one Jam: started on another of its devices, it goes on there with the same link, "
+                     "and the device it was on gets error 70. `token`: about the Jam this device has; it never takes "
+                     "one over (error 70 if it's over here). Without `id`, it's refused while a device that said its own has "
+                     "it on."),
                     ("jamTime", "The server's clock (`now`, ms), for the playhead. Asked a few times; the answer "
                      "that came back fastest is the one to keep (half its round trip is the most it's wrong by)."),
                     ("jamState", "The host's queue and position, sent for the guests. For listening along it "
                      "carries the playhead, `play`: `id` (the song), `positionMs`, `at` (the server's time that "
                      "position was true, by jamTime's clock), `playing`, `durationMs` and `n` (goes up with every "
-                     "change); and `listen` again, so a restarted server knows."),
+                     "change: one said before what the server has, by both `n` and `at`, is left out); and `listen` again, so a restarted server knows."),
                     ("jamPoll", "Wait for what guests did. With `people` (the `peopleRev` of an earlier answer), "
                      "the wait also ends when the people change: who is here, who listens, and where each is "
                      "(`state` here / playing / buffering / paused, the song's `id`, `positionMs` at the server's "
                      "time `at`, and `diffMs`, how far from the host they measured themselves)."),
                     ("jamEnd", "End it: the link stops working.")],
-                   "Guests, on the Jam listener (no login, the link is the key; each limited per address): "
+                   "Guests, on the Jam listener (no login, the link is the key; each limited per address, and per guest by "
+                   "the id their page gives itself, `g`): "
                    "`GET /jam/<token>/state` (also `listen`, `now`, `rev` and `people`), `GET /jam/<token>/time`, "
                    "`GET /jam/<token>/events` (server-sent events: `state`, the same answer again whenever it "
                    "changes; `ended`), `GET /jam/<token>/stream/<id>` (the file of the playing song, one of the "
@@ -68,7 +74,8 @@ EXTENSIONS = {
                        "getAlbum and getArtist answers with `dz-…` ids (accepted everywhere an id is); hearting or "
                        "adding one asks for it. Only with a downloader (or `catalog = true`). A library album's list from Deezer is looked up once and kept; a ⬇ song from it is filed into that album when it's downloaded (tagged with the album's name, artist, year, genre, disc and track).",
                        [("lookupSongs", "Where songs asked for are (status, and the song id once here); "
-                         "fetch=true asks for them. `ahead` (one or two ids: the songs that play next in the app's "
+                         "fetch=true asks for them, at most 100 new ones a call (the rest aren't in the answer: ask "
+                         "about them again; up to 1.15, no song after the 100th was, new or not). `ahead` (one or two ids: the songs that play next in the app's "
                          "queue) gets them ready to play at once now, from YouTube Music, so they start with no wait "
                          "when their turn comes; nothing is kept or asked for by it, and a song YouTube Music doesn't "
                          "have gets no `instant` until someone listens to it (Conductor 1.15)."),
@@ -97,7 +104,8 @@ EXTENSIONS = {
                      [("getSonicSimilarTracks", "Songs that sound like this one."),
                       ("findSonicPath", "A path of songs from one to another.")], ""),
     "encore.collabPlaylists": ("Chorus: friends add songs to your playlist through a link on the Jam listener "
-                               "(`/jam/pl/<token>`); they can take out only their own. Links last 30 days.",
+                               "(`/jam/pl/<token>`); they can take out only their own. Links last 30 days, and "
+                               "take 500 songs from friends, however long the playlist is.",
                                [("playlistShareStart", "A link for a playlist."), ("playlistShareEnd", "Stop it."),
                                 ("playlistShares", "Your playlists' links.")], ""),
     "encore.mixes": ("Repertoire: your mixes, as real playlists, per user: Discover Weekly, Release Radar, Daily Mix "
@@ -131,7 +139,8 @@ EXTENSIONS = {
                        ("getLinkedPlaylists", "Your playlists that came from a link (id: only that playlist), each "
                         "with where from, how many songs it has there and here, and how many are on their way; the "
                         "services whose links this server reads (ready, or a note saying what's missing); canAsk: "
-                        "songs you don't have can be asked for. Version 2."),
+                        "songs you don't have can be asked for. `synced`: when it was last read, in milliseconds. "
+                        "Version 2."),
                        ("updateLinkedPlaylist", "id (the playlist), keepSynced: keep it up to date, or stop; sync = "
                         "true: read it again now (the import doing it is in the answer). Version 2."),
                        ("unlinkPlaylist", "id: forget where the playlist came from (it stays as it is). Version 2.")],
@@ -271,8 +280,8 @@ EXTENSIONS = {
                         "Songs come from Soulseek, YouTube Music and TIDAL, whichever the server has turned on: "
                         "`sources` lists them in the order they're asked (soulseek, youtube, tidal), and each "
                         "request's `source` says where its file is from (\"\" while it's still looked for).",
-                        [("getRequests", "Newest first (songs by when they were asked for, Lidarr albums by their last "
-                          "search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
+                        [("getRequests", "Newest first (songs by when they were asked for, or, with `state=done` alone, by "
+                          "when they arrived; Lidarr albums by their last search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
                           "downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what "
                           "this user asked for (an admin; anyone else only their own). `offset`, `count` (default 50, "
                           "at most 500, 0 for the counts alone). `counts` and `onTrial` are of everything the filters "
