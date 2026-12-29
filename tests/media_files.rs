@@ -322,3 +322,23 @@ async fn a_download_that_goes_on_after_its_file_changed_starts_again() {
     s.get("stream", &at("128"), &[]).await;
     assert_eq!(s.get("stream", &at("128"), &rest).await.status, 200);
 }
+
+/// A download that broke off goes on with the rest of another conversion, so they have to be the same.
+#[tokio::test]
+async fn a_song_converts_to_the_same_bytes_each_time() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // (nothing kept: each time it's converted)
+    let s = Server::start(|m| noise(&m.join("Song.flac"), 3, &[]), |c| c.transcode_cache_mb = 0).await;
+    let (id, _) = s.song("Song").await;
+    for format in ["opus", "ogg", "mp3", "aac"] {
+        let ask = [("id", id.as_str()), ("format", format), ("maxBitRate", "96")];
+        let first = s.get("stream", &ask, &[]).await.body.unwrap();
+        // (the first is over a moment after its last byte is sent)
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let again = s.get("stream", &ask, &[]).await.body.unwrap();
+        assert!(!first.is_empty() && first == again, "{format}: not the same");
+    }
+    assert_eq!(s.st.transcode_slots.started(), 8);
+}

@@ -218,7 +218,9 @@ fn args(cmd: &mut tokio::process::Command, src: &Path, x: Target, kbps: i64, gai
     // each packet written as it's made: by itself ffmpeg kept a few hundred KB before its first write, so an app
     // waited for 15 s or so of the song to be converted before it got anything (2 s on a Raspberry Pi 4 core, 0.9 s
     // with this; 8 apps converting at once on it: seconds more)
-    cmd.args(["-c:a", x.codec, "-b:a", &format!("{kbps}k"), "-f", x.container, "-flush_packets", "1"]);
+    // bitexact: the same bytes each time (Ogg's serial number was a random one), as a download that goes on where it
+    // broke off may get the rest from another conversion of the song; joined, players stopped where the two met
+    cmd.args(["-c:a", x.codec, "-b:a", &format!("{kbps}k"), "-f", x.container, "-flush_packets", "1", "-fflags", "+bitexact"]);
 }
 
 fn dir(cfg: &Config) -> PathBuf {
