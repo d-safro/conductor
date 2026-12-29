@@ -340,6 +340,76 @@ async fn a_liked_song_that_was_downloaded_keeps_the_date_it_was_liked() {
     assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-02-03T00:00:00Z"));
 }
 
+/// A play count that came without the plays behind it (from Navidrome, or iTunes), for a song and its album.
+async fn counted(s: &State, title: &str, n: i64, last: i64) -> (String, String) {
+    let id = s.track(title).await;
+    let album: String = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(&id).fetch_one(&s.st.db).await.unwrap();
+    for (kind, id) in [("track", &id), ("album", &album)] {
+        sqlx::query("INSERT INTO annotation (user_id, item_kind, item_id, play_count, last_played) VALUES (?, ?, ?, ?, ?)")
+            .bind(&s.user).bind(kind).bind(id).bind(n).bind(last).execute(&s.st.db).await.unwrap();
+    }
+    (id, album)
+}
+
+#[tokio::test]
+async fn an_undone_import_leaves_the_play_numbers_as_they_were() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let of = |s: &State, id: &str, album: &str| [(id.to_string(), (album.to_string(), s.user.clone()))].into();
+    // the import's play is older than your last one; then newer; then you play it once more before undoing
+    for (at, since) in [(1_600_000_000, None), (1_750_000_000, None), (1_750_000_000, Some(1_760_000_000))] {
+        // with a play count (iTunes) as well, or the play only
+        for more in [0, 5] {
+            let what = format!("{at}, {since:?}, {more}");
+            let s = state(AB, |_| {}).await;
+            let (one, album) = counted(&s, "One", 10, 1_700_000_000).await;
+            let b = s.batch(&json!({})).await;
+            let counts = if more > 0 { vec![(one.clone(), more, Some(at + 5))] } else { vec![] };
+            let plan = Plan { plays: vec![(one.clone(), at)], counts, of: of(&s, &one, &album), ..Plan::default() };
+            apply::apply(&s.st, &b, &s.user, &plan, &Options::default()).await.unwrap();
+            assert_eq!(s.played("track", &one).await.0, 11 + more, "{what}");
+            if let Some(t) = since {
+                sqlx::query("INSERT INTO play (user_id, track_id, played_at, client) VALUES (?, ?, ?, 'app')").bind(&s.user).bind(&one).bind(t).execute(&s.st.db).await.unwrap();
+                sqlx::query("UPDATE annotation SET play_count = play_count + 1, last_played = ?").bind(t).execute(&s.st.db).await.unwrap();
+            }
+            apply::undo(&s.st, &b).await.unwrap();
+            let want = (10 + i64::from(since.is_some()), Some(since.unwrap_or(1_700_000_000)));
+            assert_eq!(s.played("track", &one).await, want, "the song: {what}");
+            assert_eq!(s.played("album", &album).await, want, "its album: {what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_import_that_stopped_part_way_can_be_undone_or_done_again() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for again in [false, true] {
+        let s = state(AB, |_| {}).await;
+        let (one, _) = counted(&s, "One", 10, 1_700_000_000).await;
+        let two = s.track("Two").await;
+        let mut plays: Vec<(String, i64)> = (0..8).map(|i| (one.clone(), 1_600_000_000 + i * 1000)).collect();
+        plays.extend((0..2100).map(|i| (two.clone(), 1_500_000_000 + i * 1000)));
+        let plan = Plan { plays, ..Plan::default() };
+        // the disk is full after the first 2000 plays
+        sqlx::raw_sql("CREATE TRIGGER full BEFORE INSERT ON play WHEN (SELECT COUNT(*) FROM play) >= 2050 BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&s.st.db).await.unwrap();
+        let b = s.batch(&json!({})).await;
+        assert!(apply::apply(&s.st, &b, &s.user, &plan, &Options::default()).await.is_err());
+        sqlx::raw_sql("DROP TRIGGER full; UPDATE import_batch SET status = 'failed'").execute(&s.st.db).await.unwrap();
+        if again {
+            let b = s.batch(&json!({})).await;
+            let c = apply::apply(&s.st, &b, &s.user, &plan, &Options::default()).await.unwrap();
+            assert_eq!(c.plays_already_there, 2000);
+            assert_eq!((s.played("track", &one).await.0, s.played("track", &two).await.0), (18, 2100));
+        } else {
+            jobs::undo(&s.st, &b).await.unwrap();
+            assert_eq!(s.played("track", &one).await, (10, Some(1_700_000_000)), "as before the import");
+        }
+    }
+}
+
 const LONG: &str = "37i9dQZF1DXcBWIGoYBM5M";
 
 /// A signed-in Spotify with a playlist of 250 songs, whose public page shows the first 100. `bad`: the paths that

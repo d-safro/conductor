@@ -623,7 +623,7 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
             .collect();
     c.ratings = plan.ratings.iter().filter(|(id, r)| ratings.get(id).copied().unwrap_or(0) != *r as i64).count();
     let counted: HashSet<String> = sqlx::query_scalar(
-        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status = 'done'",
+        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status IN ('done', 'failed')",
     )
     .bind(user)
     .fetch_all(db)
@@ -635,7 +635,7 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     Ok(c)
 }
 
-async fn record(db: &Db, batch: &str, kind: &str, item: &str, before: Option<String>) -> Result<()> {
+async fn record(db: impl sqlx::SqliteExecutor<'_>, batch: &str, kind: &str, item: &str, before: Option<String>) -> Result<()> {
     sqlx::query("INSERT INTO import_change (batch_id, kind, item, before) VALUES (?, ?, ?, ?)")
         .bind(batch)
         .bind(kind)
@@ -784,11 +784,13 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     done += plan.playlists.len() as f64;
     set_progress(db, batch, done / total).await;
 
-    // plays: in chunks, counts added up per song / album / artist
+    // plays: in chunks, each with its counts added up per song / album / artist (stopped after any of them, the plays
+    // that are there are counted: undo takes back both)
     let client = format!("import:{batch}");
     let mut have = plays_of(db, "play", "played_at", user).await?;
-    let mut bump: HashMap<(&str, String), (i64, i64)> = HashMap::new();
+    let mut noted: HashSet<(&str, String)> = HashSet::new(); // when each was last played before this, kept for undo
     for chunk in plan.plays.chunks(2000) {
+        let mut bump: HashMap<(&str, String), (i64, i64)> = HashMap::new();
         let mut tx = db.begin().await?;
         for (id, at) in chunk {
             if seen_near(&mut have, id, *at) {
@@ -813,26 +815,34 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 e.1 = e.1.max(*at);
             }
         }
+        for ((kind, id), (n, last)) in bump {
+            sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, ?, ?)").bind(user).bind(kind).bind(&id).execute(&mut *tx).await?;
+            if !noted.contains(&(kind, id.clone())) {
+                let before: Option<i64> = sqlx::query_scalar("SELECT last_played FROM annotation WHERE user_id = ? AND item_kind = ? AND item_id = ?")
+                    .bind(user)
+                    .bind(kind)
+                    .bind(&id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                record(&mut *tx, batch, "played", &format!("{kind}:{id}"), before.map(|t| t.to_string())).await?;
+            }
+            sqlx::query(
+                "UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?)
+                 WHERE user_id = ? AND item_kind = ? AND item_id = ?",
+            )
+            .bind(n)
+            .bind(last)
+            .bind(user)
+            .bind(kind)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+            noted.insert((kind, id));
+        }
         tx.commit().await?;
         done += chunk.len() as f64;
         set_progress(db, batch, done / total).await;
     }
-    let mut tx = db.begin().await?;
-    for ((kind, id), (n, last)) in &bump {
-        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, ?, ?)").bind(user).bind(kind).bind(id).execute(&mut *tx).await?;
-        sqlx::query(
-            "UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?)
-             WHERE user_id = ? AND item_kind = ? AND item_id = ?",
-        )
-        .bind(n)
-        .bind(last)
-        .bind(user)
-        .bind(kind)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
     let mut skipped = plays_of(db, "skip", "skipped_at", user).await?;
     let mut tx = db.begin().await?;
     for (id, at) in &plan.skips {
@@ -858,7 +868,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         c.ratings += 1;
     }
     let counted: HashSet<String> = sqlx::query_scalar(
-        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status = 'done'",
+        "SELECT ch.item FROM import_change ch JOIN import_batch b ON b.id = ch.batch_id WHERE ch.kind = 'count' AND b.user_id = ? AND b.status IN ('done', 'failed')",
     )
     .bind(user)
     .fetch_all(db)
@@ -869,20 +879,22 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         if counted.contains(id) {
             continue; // counted by an earlier import
         }
+        let mut tx = db.begin().await?;
         let before: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT play_count, last_played FROM annotation WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
             .bind(user)
             .bind(id)
-            .fetch_optional(db)
+            .fetch_optional(&mut *tx)
             .await?;
-        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)").bind(user).bind(id).execute(db).await?;
-        sqlx::query("UPDATE annotation SET play_count = play_count + ?, last_played = MAX(COALESCE(last_played, 0), ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
+        sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)").bind(user).bind(id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE annotation SET play_count = play_count + ?, last_played = NULLIF(MAX(COALESCE(last_played, 0), ?), 0) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
             .bind(n)
             .bind(last.unwrap_or(0))
             .bind(user)
             .bind(id)
-            .execute(db)
+            .execute(&mut *tx)
             .await?;
-        record(db, batch, "count", id, Some(json!({ "n": n, "last": before.and_then(|b| b.1) }).to_string())).await?;
+        record(&mut *tx, batch, "count", id, Some(json!({ "n": n, "last": before.and_then(|b| b.1), "to": last.unwrap_or(0) }).to_string())).await?;
+        tx.commit().await?;
         c.counts += 1;
     }
     if !plan.podcasts.is_empty() && !st.cfg.read_only {
@@ -962,6 +974,36 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
     Ok(c)
 }
 
+/// "Last played" of a song, album or artist without what an import did to it: `before` (None: an import from before that
+/// was noted), or a play that's here still. Played later than `newest`, the latest the import brought: it stays.
+async fn put_back_last_played(tx: &mut sqlx::SqliteConnection, user: &str, kind: &str, id: &str, before: Option<Option<i64>>, newest: i64) -> Result<()> {
+    let col = match kind {
+        "track" => "t.id",
+        "album" => "t.album_id",
+        _ => "t.artist_id",
+    };
+    let here: Option<i64> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT MAX(p.played_at) FROM track t JOIN play p ON p.track_id = t.id AND p.user_id = ? WHERE {col} = ?")))
+            .bind(user)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    // not noted, and no play to tell by: the time that's there is nearer than "never", if it was played at all
+    sqlx::query(
+        "UPDATE annotation SET last_played = COALESCE(?1, CASE WHEN ?2 AND play_count > 0 THEN last_played END)
+         WHERE user_id = ?3 AND item_kind = ?4 AND item_id = ?5 AND COALESCE(last_played, 0) <= ?6",
+    )
+    .bind(here.max(before.flatten()))
+    .bind(before.is_none())
+    .bind(user)
+    .bind(kind)
+    .bind(id)
+    .bind(newest)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// Put back what a batch changed. Plays you've played since stay; hearts, follows, playlists, ratings and counts
 /// it added go; playlists it updated get their songs back (unless they were deleted since); songs it asked for that
 /// haven't arrived are cancelled, unless someone else wants them too. All or nothing: a batch is never left half
@@ -971,6 +1013,20 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     let user: String = sqlx::query_scalar("SELECT user_id FROM import_batch WHERE id = ?").bind(batch).fetch_one(db).await?;
     let client = format!("import:{batch}");
     let mut tx = db.begin().await?;
+    let changes: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT kind, item, before FROM import_change WHERE batch_id = ? ORDER BY rowid DESC").bind(batch).fetch_all(&mut *tx).await?;
+    // play counts brought in as a number, then the plays: the other way round from how they came. "Last played" is what
+    // it was before the import, or a play here since
+    for (_, item, before) in changes.iter().filter(|c| c.0 == "count") {
+        let b: Value = before.as_deref().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
+        sqlx::query("UPDATE annotation SET play_count = MAX(0, play_count - ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
+            .bind(b["n"].as_i64().unwrap_or(0))
+            .bind(&user)
+            .bind(item)
+            .execute(&mut *tx)
+            .await?;
+        put_back_last_played(&mut tx, &user, "track", item, Some(b["last"].as_i64()), b["to"].as_i64().unwrap_or(i64::MAX)).await?;
+    }
     // plays: counts back down, then the plays go
     for (kind, col) in [("track", "p.track_id"), ("album", "t.album_id"), ("artist", "t.artist_id")] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -984,21 +1040,23 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     }
-    let touched: Vec<String> = sqlx::query_scalar("SELECT DISTINCT track_id FROM play WHERE client = ?").bind(&client).fetch_all(&mut *tx).await?;
-    sqlx::query("DELETE FROM play WHERE client = ?").bind(&client).execute(&mut *tx).await?;
-    for t in &touched {
-        sqlx::query(
-            "UPDATE annotation SET last_played = (SELECT MAX(played_at) FROM play WHERE user_id = ?1 AND track_id = ?2)
-             WHERE user_id = ?1 AND item_kind = 'track' AND item_id = ?2",
-        )
-        .bind(&user)
-        .bind(t)
-        .execute(&mut *tx)
+    let mut touched: Vec<(&str, String, i64)> = vec![]; // each with the newest play the import brought it
+    for (kind, col) in [("track", "p.track_id"), ("album", "t.album_id"), ("artist", "t.artist_id")] {
+        let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {col}, MAX(p.played_at) FROM play p LEFT JOIN track t ON t.id = p.track_id WHERE p.client = ? AND {col} IS NOT NULL GROUP BY 1"
+        )))
+        .bind(&client)
+        .fetch_all(&mut *tx)
         .await?;
+        touched.extend(rows.into_iter().map(|(id, at)| (kind, id, at)));
+    }
+    sqlx::query("DELETE FROM play WHERE client = ?").bind(&client).execute(&mut *tx).await?;
+    let played: HashMap<&str, Option<i64>> =
+        changes.iter().filter(|c| c.0 == "played").map(|(_, item, before)| (item.as_str(), before.as_deref().and_then(|b| b.parse().ok()))).collect();
+    for (kind, id, newest) in &touched {
+        put_back_last_played(&mut tx, &user, kind, id, played.get(format!("{kind}:{id}").as_str()).copied(), *newest).await?;
     }
     sqlx::query("DELETE FROM skip WHERE client = ?").bind(&client).execute(&mut *tx).await?;
-    let changes: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT kind, item, before FROM import_change WHERE batch_id = ? ORDER BY rowid DESC").bind(batch).fetch_all(&mut *tx).await?;
     // the playlists it made or filled (songs it asked for were to go into them)
     let lists: HashSet<&str> = changes.iter().filter(|c| c.0 == "playlist" || c.0 == "playlist_songs").map(|c| c.1.as_str()).collect();
     let mut unfollow = HashSet::new();
@@ -1035,16 +1093,6 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
             "rating" => {
                 let b: i64 = before.as_deref().and_then(|b| b.parse().ok()).unwrap_or(0);
                 sqlx::query("UPDATE annotation SET rating = ? WHERE user_id = ? AND item_kind = 'track' AND item_id = ?").bind(b).bind(&user).bind(item).execute(&mut *tx).await?;
-            }
-            "count" => {
-                let b: Value = before.as_deref().and_then(|b| serde_json::from_str(b).ok()).unwrap_or_default();
-                sqlx::query("UPDATE annotation SET play_count = MAX(0, play_count - ?), last_played = ? WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
-                    .bind(b["n"].as_i64().unwrap_or(0))
-                    .bind(b["last"].as_i64())
-                    .bind(&user)
-                    .bind(item)
-                    .execute(&mut *tx)
-                    .await?;
             }
             "request" => {
                 // only what this import wanted goes; the song stays asked for if anyone else wants it now
