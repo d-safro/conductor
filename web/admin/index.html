@@ -587,8 +587,10 @@ async function openFix(id, query) {
     if (fixOpen === mine) { fixSug = g; showSug(); }
   } catch (x) { if (fixOpen === mine && $('fixSug')) $('fixSug').innerHTML = `<p class="err">${esc(x.message)}</p>`; }
 }
-function fixSaid(r, id) {
-  $('fixOk').innerHTML = `${r.changed === 1 ? 'Changed.' : `Changed ${r.changed} songs.`} ${esc(r.note || '')} <button class="act" data-undo="${esc(id)}">Undo</button>`;
+let fixUndo = []; // the last change's songs, and what was changed in each (Undo beside it takes back all of them)
+function fixSaid(r) {
+  fixUndo = r.undo;
+  $('fixOk').innerHTML = `${r.changed === 1 ? 'Changed.' : `Changed ${r.changed} songs.`} ${esc(r.note || '')} <button class="act" data-undoall>Undo</button>`;
 }
 function showFound() {
   $('fixFound').innerHTML = !fixFound ? '' : fixFound.length ? '<table class="results">' + fixFound.map((x) =>
@@ -612,14 +614,14 @@ document.addEventListener('submit', async (e) => {
       if (!Object.keys(tags).length) { $('fixErr').textContent = 'Nothing was changed.'; return; }
       const id = fixOpen.id;
       const r = await api('tags/' + encodeURIComponent(id), { method: 'POST', body: JSON.stringify({ tags, wholeAlbum: whole }) });
-      fixSaid(r, id); fixFound = null; showFound();
+      fixSaid(r); fixFound = null; showFound();
       await openFix(id); loadFix();
     }
   } catch (x) { $('fixErr').textContent = x.message; }
 });
 document.addEventListener('click', async (e) => {
   const d = e.target.dataset || {};
-  if (!$('fix').contains(e.target) || !(d.kind !== undefined || d.fix || d.edit || d.fine || d.undo || d.use || d.close !== undefined || e.target.id === 'fixMore')) return;
+  if (!$('fix').contains(e.target) || !(d.kind !== undefined || d.fix || d.edit || d.fine || d.undo || d.undoall !== undefined || d.use || d.close !== undefined || e.target.id === 'fixMore')) return;
   $('fixErr').textContent = '';
   try {
     if (d.kind !== undefined) { fixIgnored = d.kind === 'ignored'; fixKind = fixIgnored ? '' : d.kind; fixCount = 50; await loadFix(); }
@@ -630,11 +632,18 @@ document.addEventListener('click', async (e) => {
     if (d.fix) {
       const x = fixSongs[+d.fix];
       e.target.disabled = true;
-      fixSaid(await api('tags/' + encodeURIComponent(x.id), { method: 'POST', body: JSON.stringify({ tags: x.fix }) }), x.id);
+      fixSaid(await api('tags/' + encodeURIComponent(x.id), { method: 'POST', body: JSON.stringify({ tags: x.fix }) }));
       if (fixOpen && fixOpen.id === x.id) await openFix(x.id);
       await loadFix();
     }
     if (d.fine) { await api(`tags/${encodeURIComponent(d.fine)}/ignore`, { method: 'POST', body: JSON.stringify({ on: d.on === 'true' }) }); await loadFix(); }
+    if (d.undoall !== undefined) {
+      e.target.disabled = true;
+      const r = await api('tags/undo', { method: 'POST', body: JSON.stringify({ songs: fixUndo }) });
+      $('fixOk').textContent = r.back === r.songs ? 'Changed back.' : `Changed ${r.back} of ${r.songs} songs back. ${r.note}`;
+      if (fixOpen && fixUndo.some(([id]) => id === fixOpen.id)) await openFix(fixOpen.id);
+      await loadFix();
+    }
     if (d.undo) {
       await api(`tags/${encodeURIComponent(d.undo)}/undo`, { method: 'POST' });
       $('fixOk').textContent = 'Changed back.';

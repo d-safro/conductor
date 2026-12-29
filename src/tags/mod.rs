@@ -410,6 +410,8 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
 pub struct Changed {
     /// the songs changed
     pub ids: Vec<String>,
+    /// each of them with the fields changed in it: what `undo_change` takes back
+    pub songs: Vec<(String, Vec<String>)>,
     /// songs whose files couldn't be written: their change is kept in the database
     pub kept_here: usize,
     /// why the first of those couldn't be written
@@ -637,6 +639,7 @@ pub async fn set(st: &AppState, by: &str, id: &str, given: &Patch, whole_album: 
         match change_one(st, by, t, path, p, &mut out.why).await {
             Ok(in_file) => {
                 out.ids.push(t.id.clone());
+                out.songs.push((t.id.clone(), p.keys().cloned().collect()));
                 out.kept_here += (!in_file) as usize;
                 let what = Value::Object(p.clone()).to_string();
                 info!(song = %format!("{} - {}", t.artist, t.title), file = %t.rel_path, by = %by, in_file, "details changed: {what}");
@@ -665,10 +668,37 @@ pub async fn set(st: &AppState, by: &str, id: &str, given: &Patch, whole_album: 
 
 /// Take a song's change back: its details are what the file said before the first one.
 pub async fn undo(st: &AppState, by: &str, id: &str) -> Result<(), Refusal> {
+    undo_fields(st, by, id, None).await
+}
+
+/// Take one change back in every song it was made in (`Changed::songs`), only what it changed there: other details
+/// fixed in them before stay. How many songs went back, and why the first of the others didn't.
+pub async fn undo_change(st: &AppState, by: &str, songs: &[(String, Vec<String>)]) -> Result<(usize, Option<Refusal>), Refusal> {
+    let (mut back, mut why) = (0, None);
+    for (id, fields) in songs {
+        match undo_fields(st, by, id, Some(fields)).await {
+            Ok(()) => back += 1,
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    match why {
+        Some(e) if back == 0 => Err(e),
+        why => Ok((back, why)),
+    }
+}
+
+/// `only`: these fields; else everything that was changed here.
+async fn undo_fields(st: &AppState, by: &str, id: &str, only: Option<&[String]>) -> Result<(), Refusal> {
     let Some(s) = song(&st.db, id).await? else { return Err(Refusal::NotFound) };
-    let Some((_, before, in_file)) = edit_of(&st.db, id).await? else {
+    let (mut fields, mut kept, in_file) = edit_of(&st.db, id).await?.unwrap_or_default();
+    let mut before = std::mem::take(&mut kept);
+    if let Some(only) = only {
+        (before, kept) = before.into_iter().partition(|(k, _)| only.iter().any(|f| k == f || *k == as_it_was(f)));
+        fields.retain(|k, _| !only.contains(k));
+    }
+    if before.is_empty() {
         return Err(Refusal::Conflict("This song's details weren't changed here: there's nothing to undo".into()));
-    };
+    }
     let path = place(st, &s)?;
     let Some(_hold) = library::hold_scans(&st.scan).await else {
         return Err(Refusal::Conflict("The library is being scanned: try again when it's done".into()));
@@ -678,15 +708,23 @@ pub async fn undo(st: &AppState, by: &str, id: &str) -> Result<(), Refusal> {
             return Err(Refusal::Conflict("The server is read-only now: the file can't be changed back".into()));
         }
         let p = path.clone();
-        let back = before.clone();
-        let wrote = tokio::task::spawn_blocking(move || write_file(&p, &back)).await.map_err(|e| Refusal::Server(e.into()))?;
+        let wrote = tokio::task::spawn_blocking(move || write_file(&p, &before)).await.map_err(|e| Refusal::Server(e.into()))?;
         if let Err(e) = wrote {
             return Err(Refusal::Conflict(format!("The file couldn't be changed back: {:#}", e.root_cause())));
         }
     }
-    sqlx::query("DELETE FROM tag_edit WHERE track_id = ?").bind(id).execute(&st.db).await?;
+    if kept.is_empty() {
+        sqlx::query("DELETE FROM tag_edit WHERE track_id = ?").bind(id).execute(&st.db).await?;
+    } else {
+        sqlx::query("UPDATE tag_edit SET fields_json = ?, before_json = ? WHERE track_id = ?")
+            .bind(Value::Object(fields.clone()).to_string())
+            .bind(Value::Object(kept.clone()).to_string())
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+    }
     let root = root(st, s.library_id).ok_or(Refusal::NotFound)?;
-    library::reread_file(&st.db, s.library_id, &root, &s.rel_path, None).await?;
+    library::reread_file(&st.db, s.library_id, &root, &s.rel_path, (!in_file && !kept.is_empty()).then_some(&fields)).await?;
     album_is_back(st, &s.album_id, &s.id).await?;
     info!(song = %format!("{} - {}", s.artist, s.title), file = %s.rel_path, by = %by, "details changed back");
     settle(st, std::slice::from_ref(&s.id)).await?;
