@@ -658,6 +658,22 @@ pub async fn delete_episode(c: &Ctx) -> Result<Reply, ApiError> {
 }
 
 async fn set_progress(c: &Ctx, id: &str, pos: Option<i64>, done: Option<bool>) -> Result<(), ApiError> {
+    // only opened: less than the apps offer to go on from
+    let opened = done.is_none() && pos.is_some_and(|p| p <= 15_000);
+    if let (Some(p), None, false) = (pos, done, opened) {
+        // a place in an episode you finished: you're hearing it again, so it goes on from there and isn't a played one.
+        // (Not its end, and not one marked played while it plays: apps go on sending its place, every 15 s or so.)
+        sqlx::query(
+            "UPDATE podcast_progress SET done = 0 WHERE user_id = ?1 AND episode_id = ?2 AND done = 1 AND at < ?3
+               AND NOT EXISTS (SELECT 1 FROM episode WHERE id = ?2 AND duration > 0 AND ?4 >= duration * 950)",
+        )
+        .bind(&c.user.id)
+        .bind(id)
+        .bind(now() - 60)
+        .bind(p)
+        .execute(&c.st.db)
+        .await?;
+    }
     sqlx::query("INSERT OR IGNORE INTO podcast_progress (user_id, episode_id, at) VALUES (?, ?, ?)")
         .bind(&c.user.id)
         .bind(id)
@@ -676,10 +692,12 @@ async fn set_progress(c: &Ctx, id: &str, pos: Option<i64>, done: Option<bool>) -
         sqlx::query("UPDATE podcast_progress SET done = ?, position_ms = CASE WHEN ? THEN 0 ELSE position_ms END WHERE user_id = ? AND episode_id = ?")
             .bind(d).bind(d).bind(&c.user.id).bind(id).execute(&c.st.db).await?;
     }
-    sqlx::query("UPDATE podcast_progress SET at = ? WHERE user_id = ? AND episode_id = ?")
+    // (opening a played one isn't hearing it: the next place still comes long after)
+    sqlx::query("UPDATE podcast_progress SET at = ? WHERE user_id = ? AND episode_id = ? AND (done = 0 OR NOT ?)")
         .bind(now())
         .bind(&c.user.id)
         .bind(id)
+        .bind(opened)
         .execute(&c.st.db)
         .await?;
     Ok(())

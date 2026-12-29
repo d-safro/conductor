@@ -197,3 +197,25 @@ async fn a_finished_episode_among_the_newest_isnt_fetched_over_and_over() {
     assert_eq!(s.episode(&ids[2]).await["downloaded"], false, "played over a week ago: gone");
     assert_eq!(s.episode(&ids[1]).await["downloaded"], true);
 }
+
+#[tokio::test]
+async fn an_episode_heard_again_goes_on_where_you_stopped() {
+    let (s, _h, ids) = weekly(|_| {}).await;
+    for (id, how) in [(&ids[0], "setPodcastProgress"), (&ids[1], "createBookmark")] {
+        s.finished(id, 3).await;
+        // tapped by mistake: still played
+        s.ok(how, &[("id", id), ("position", "8000")]).await;
+        assert_eq!(s.episode(id).await["played"], true);
+        // twenty minutes of it
+        s.ok(how, &[("id", id), ("position", "1200000")]).await;
+        let e = s.episode(id).await;
+        assert_eq!((e["position"].as_i64(), e["played"].as_bool()), (Some(1_200_000), Some(false)), "{how}");
+    }
+    assert_eq!(s.ok("getBookmarks", &[]).await["bookmarks"]["bookmark"].as_array().unwrap().len(), 2);
+    // marked played while it plays: the app goes on sending its place, and it stays played
+    let id = ids[2].as_str();
+    s.ok("setPodcastProgress", &[("id", id), ("position", "600000")]).await;
+    s.ok("setPodcastProgress", &[("id", id), ("played", "true")]).await;
+    s.ok("setPodcastProgress", &[("id", id), ("position", "615000")]).await;
+    assert_eq!(s.episode(id).await["played"], true);
+}
