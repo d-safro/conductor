@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use super::{ApiError, Ctx, NowPlaying, Reply, empty, items, ok, smart};
-use crate::db::{self, iso, now};
+use crate::db::{self, iso, now, now_ms};
 
 async fn annotate(c: &Ctx, kind: &str, id: &str, set: &str, bind: Option<i64>) -> Result<(), ApiError> {
     let sql = format!(
@@ -80,7 +80,7 @@ pub async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     for (i, id) in ids.iter().enumerate() {
         let t = items::track(c, id).await?;
         if !submission {
-            set_now_playing(c, &t.id).await;
+            set_now_playing(c, &t.id, None).await;
             out.push((t.id.clone(), now(), true));
             continue;
         }
@@ -111,15 +111,25 @@ pub async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     empty()
 }
 
-async fn set_now_playing(c: &Ctx, track_id: &str) {
+async fn set_now_playing(c: &Ctx, track_id: &str, playhead: Option<(i64, i64, f64)>) {
     let mut np = c.st.now_playing.lock().await;
-    let before = np.insert(
-        (c.user.id.clone(), c.client.clone()),
-        NowPlaying { track_id: track_id.to_string(), username: c.user.name.clone(), client: c.client.clone(), at: now() },
-    );
-    if before.is_none_or(|b| b.track_id != track_id) {
-        now_playing_changed(c); // (the same song reported again isn't news)
+    let key = (c.user.id.clone(), c.client.clone());
+    let before = np.get(&key).filter(|b| b.track_id == track_id);
+    // news: another song, or the same one somewhere else in it (a seek, a repeat); going on as before isn't
+    let news = before.is_none_or(|b| {
+        let expected = playhead_now(b).unwrap_or((now() - b.at) * 1000);
+        playhead.is_some_and(|(ms, ..)| (ms - expected).abs() > 5000)
+    });
+    let playhead = playhead.or(before.and_then(|b| b.playhead)); // (a scrobble's "playing now" says no position)
+    np.insert(key, NowPlaying { track_id: track_id.to_string(), username: c.user.name.clone(), client: c.client.clone(), at: now(), playhead });
+    if news {
+        now_playing_changed(c);
     }
+}
+
+/// Where in its song it is by now (ms), when the app said where it was.
+fn playhead_now(n: &NowPlaying) -> Option<i64> {
+    n.playhead.map(|(ms, at, rate)| ms + ((now_ms() - at) as f64 * rate) as i64)
 }
 
 /// What getNowPlaying shows changed: everyone sees it there, so every account's event stream hears.
@@ -127,7 +137,7 @@ fn now_playing_changed(c: &Ctx) {
     c.st.live.publish("nowPlaying", crate::live::Audience::Everyone, json!({}));
 }
 
-/// OpenSubsonic playback reports: we only keep "now playing" from them for now.
+/// OpenSubsonic playback reports: we only keep "now playing" and the position from them for now.
 pub async fn report_playback(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("mediaId")?;
     match c.p.get("state").unwrap_or("playing") {
@@ -137,7 +147,11 @@ pub async fn report_playback(c: &Ctx) -> Result<Reply, ApiError> {
                 now_playing_changed(c);
             }
         }
-        _ => set_now_playing(c, id).await,
+        _ => {
+            let rate = c.p.get("playbackRate").and_then(|r| r.parse::<f64>().ok()).filter(|r| (0.1..=10.0).contains(r));
+            let at = c.p.int("positionMs").map(|ms| (ms.clamp(0, 7 * 24 * 3_600_000), now_ms(), rate.unwrap_or(1.0)));
+            set_now_playing(c, id, at).await
+        }
     }
     empty()
 }
@@ -153,6 +167,11 @@ pub async fn now_playing(c: &Ctx) -> Result<Reply, ApiError> {
     for n in list {
         if let Ok(t) = items::track(c, &n.track_id).await {
             let mut v = items::song_json(&t);
+            if let (Some(ms), Some((_, _, rate))) = (playhead_now(&n), n.playhead) {
+                v["state"] = "playing".into();
+                v["positionMs"] = ms.into();
+                v["playbackRate"] = rate.into();
+            }
             v["username"] = n.username.into();
             v["playerName"] = n.client.into();
             v["minutesAgo"] = ((now() - n.at) / 60).into();

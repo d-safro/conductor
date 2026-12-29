@@ -503,6 +503,31 @@ async fn a_paused_song_isnt_now_playing() {
 }
 
 #[tokio::test]
+async fn now_playing_says_where_in_the_song_it_is() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    s.songs(&["a"]).await;
+    let at = async || s.ok("boss", "getNowPlaying", &[]).await["nowPlaying"]["entry"][0].clone();
+    let report = async |ms: &str| s.ok("ann", "reportPlayback", &[("mediaId", "a"), ("mediaType", "song"), ("positionMs", ms), ("state", "playing")]).await;
+    // an app that only says what it's playing: no position is made up
+    s.ok("ann", "scrobble", &[("id", "a"), ("submission", "false")]).await;
+    assert!(at().await["positionMs"].is_null());
+    report("50000").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let e = at().await;
+    assert_eq!(e["state"], "playing");
+    let ms = e["positionMs"].as_i64().unwrap();
+    assert!((50300..55000).contains(&ms), "it moves on: {ms}");
+    // and the same app's "playing now" for the song doesn't lose it; a repeat starts over
+    s.ok("ann", "scrobble", &[("id", "a"), ("submission", "false")]).await;
+    assert!(at().await["positionMs"].as_i64().unwrap() >= 50300);
+    report("0").await;
+    assert!(at().await["positionMs"].as_i64().unwrap() < 5000);
+}
+
+#[tokio::test]
 async fn arrived_songs_come_newest_arrival_first() {
     if !have_ffmpeg() {
         return;

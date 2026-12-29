@@ -28,7 +28,7 @@ The detailed list. The [README](../README.md) has the short version.
   `getIndexes`, `getAlbumList(2)`, `getRandomSongs`, `getSongsByGenre`, `getGenres`, `getStarred(2)` and `search2/3`
   to those folders, and a folder that isn't there is "not found"), `getArtists`, `getIndexes`, `getArtist`, `getAlbum`, `getSong`,
   `getMusicDirectory`, `getAlbumList(2)` (all list types), `getRandomSongs`, `getSongsByGenre`, `getGenres`,
-  `search2/3`, `getStarred(2)`, `star`, `unstar`, `setRating`, `scrobble`, `reportPlayback`, `getNowPlaying`,
+  `search2/3`, `getStarred(2)`, `star`, `unstar`, `setRating`, `scrobble`, `reportPlayback`, `getNowPlaying` (with `positionMs` from apps that report it),
   `getTopSongs`, `getSimilarSongs(2)` (AudioMuse's sound-alikes, then the artist's songs in turns with those of the
   artists that go with it, closest first, then the genre), `getArtistInfo(2)` (Wikipedia biography through MusicBrainz and
   Wikidata, pictures and similar artists from Deezer), `getAlbumInfo(2)` (Wikipedia notes, Cover Art Archive

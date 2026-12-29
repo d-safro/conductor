@@ -413,6 +413,8 @@ async fn each_kind_of_event_reaches_its_account() {
     s.ok("scrobble", &[("id", &one), ("submission", "false")]).await;
     laptop.until("nowPlaying").await;
     let (_, before) = other.until("nowPlaying").await;
+    // (the same song reported where it would be anyway is no news)
+    s.ok("reportPlayback", &[("mediaId", &one), ("mediaType", "song"), ("positionMs", "500"), ("state", "playing")]).await;
     // and that's all the other account heard: nothing of this one's devices, commands, sync, playlists or Jam
     assert!(before.is_empty(), "{before:?}");
 
@@ -425,6 +427,9 @@ async fn each_kind_of_event_reaches_its_account() {
     let (end, _) = other.until("scan").await;
     assert_eq!((end.data["state"].as_str(), end.data["scanning"].as_bool()), (Some("finished"), Some(false)));
     assert!(end.data["count"].is_number());
+    // somewhere else in the song: news again; so is its end
+    s.ok("reportPlayback", &[("mediaId", &one), ("mediaType", "song"), ("positionMs", "90000"), ("state", "playing")]).await;
+    other.until("nowPlaying").await;
     s.ok("reportPlayback", &[("mediaId", &one), ("mediaType", "song"), ("positionMs", "0"), ("state", "stopped")]).await;
     other.until("nowPlaying").await;
 

@@ -156,15 +156,14 @@ class Index:
         for path, h, t in self.pending:
             if path in known:
                 drop.add(known[path])              # analysed again (the file changed): the old one goes
+                self.paths[known[path]] = None
             known[path] = len(self.paths)
             self.paths.append(path)
             hs.append(np.asarray(h, np.uint32))
             ss.append(np.full(len(h), known[path], np.uint16))
             ts.append(np.minimum(np.asarray(t), 65535).astype(np.uint16))
         self.pending = []
-        if drop and len(self.h):
-            keep = ~np.isin(self.song, np.array(sorted(drop), np.uint16))
-            self.h, self.song, self.t = self.h[keep], self.song[keep], self.t[keep]
+        self._drop(drop)
         h, s, t = np.concatenate(hs), np.concatenate(ss), np.concatenate(ts)
         if drop:                                   # a song changed twice before a merge: only its latest
             keep = ~np.isin(s, np.array(sorted(drop), np.uint16))
@@ -176,12 +175,50 @@ class Index:
         self.song = np.insert(self.song, at, s)
         self.t = np.insert(self.t, at, t)
 
+    def _drop(self, numbers):
+        if len(numbers) and len(self.h):
+            keep = ~np.isin(self.song, np.array(sorted(numbers), np.uint16))
+            self.h = self.h[keep]                  # (one array at a time, as above)
+            self.song = self.song[keep]
+            self.t = self.t[keep]
+
     def flush(self):
         with self.lock:
             self._merge()
 
-    def identify(self, qh, qt):
-        """(path, offset in s, score, second best) or None."""
+    def songs(self):
+        with self.lock:
+            return sum(p is not None for p in self.paths) + len(self.pending)
+
+    def missing(self, rels):
+        """Those of these songs that aren't in it."""
+        with self.lock:
+            here = set(self.paths) | {p for p, _, _ in self.pending}
+        return [r for r in rels if r not in here]
+
+    def keep_only(self, rels):
+        """Songs that aren't among these any more (moved, deleted) go."""
+        with self.lock:
+            self._merge()
+            gone = [i for i, p in enumerate(self.paths) if p is not None and p not in rels]
+            self._drop(gone)
+            for i in gone:
+                self.paths[i] = None
+
+    def _same(self, a, b):
+        """Are these two songs one recording (a single and its album's copy)? Then many of their hashes lie at one offset
+        from each other: 14-90 % in copies of any kind, under 1 % in different songs."""
+        (ha, ta), (hb, tb) = [(self.h[m], self.t[m].astype(np.int32)) for m in (self.song == a, self.song == b)]
+        lo, hi = np.searchsorted(hb, ha, "left"), np.searchsorted(hb, ha, "right")
+        idx = np.concatenate([np.arange(x, y) for x, y in zip(lo, hi) if y > x] or [np.zeros(0, np.int64)])
+        if len(idx) == 0:
+            return False
+        n = np.unique(tb[idx] - np.repeat(ta, hi - lo), return_counts=True)[1].max()
+        return n >= 0.05 * min(len(ha), len(hb))
+
+    def identify(self, qh, qt, gone=lambda path: False):
+        """(path, offset in s, score, second best) or None. The second best is another song, not a copy of the best; a
+        song that is `gone` isn't considered."""
         with self.lock:
             self._merge()
             if len(self.h) == 0 or len(qh) == 0:
@@ -204,13 +241,19 @@ class Index:
                 if c > best.get(sng, (0, 0))[0]:
                     best[sng] = (int(c), int(v % 200000) - 100000)
             ranked = sorted(best.items(), key=lambda kv: -kv[1][0])
-            (sng, (score, off)) = ranked[0]
-            second = ranked[1][1][0] if len(ranked) > 1 else 0
+            ranked = iter((s, b) for s, b in ranked if not gone(self.paths[s]))
+            first = next(ranked, None)
+            if first is None:
+                return None
+            sng, (score, off) = first
+            # a copy only matters when it stands in the way (score < 2 * n + 3): the comparison takes a moment
+            second = next((n for s, (n, _) in ranked if score >= 2 * n + 3 or not self._same(sng, s)), 0)
             return self.paths[sng], max(0.0, off * HOP / SR), score, second
 
 
 INDEX = Index()
 STATUS = {"indexing": False}
+LOOK = threading.Event()                           # set: look at the library now (a song has moved)
 
 
 def fp_file(rel):
@@ -236,18 +279,40 @@ def load_saved():
     return n
 
 
+def readable(rel):
+    """Only names in UTF-8 can be saved here and found again by the server. Another one (from an old archive) is left out,
+    and said once."""
+    try:
+        rel.encode()
+        return True
+    except UnicodeEncodeError:
+        if rel not in _odd:
+            _odd.add(rel)
+            log(f"left out, its file name isn't UTF-8 (rename it): {rel.encode(errors='replace').decode()}")
+        return False
+
+
+_odd = set()
+
+
 def library():
     """Every song, newest files first."""
     files = []
     for root, _, names in os.walk(MUSIC):
         for n in names:
-            if n.lower().endswith(EXTS):
-                full = os.path.join(root, n)
+            full = os.path.join(root, n)
+            if n.lower().endswith(EXTS) and readable(os.path.relpath(full, MUSIC)):
                 try:
                     files.append((os.path.getmtime(full), os.path.relpath(full, MUSIC)))
                 except OSError:
                     pass
     return [rel for _, rel in sorted(files, reverse=True)]
+
+
+def load(rel):
+    """A song's saved fingerprint into the index."""
+    with np.load(fp_file(rel), allow_pickle=False) as z:
+        INDEX.add(rel, z["h"], z["t"])
 
 
 def indexer():
@@ -260,11 +325,17 @@ def indexer():
     while True:
         STATUS["indexing"] = True
         done = 0
-        for rel in library():
+        songs = library()
+        if songs:                                  # (none at all: the drive is away)
+            INDEX.keep_only(set(songs))
+        missing = set(INDEX.missing(songs))
+        for rel in songs:
             out = fp_file(rel)
             full = os.path.join(MUSIC, rel)
             try:
                 if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(full):
+                    if rel in missing:             # measured before, and back after a time away
+                        load(rel)
                     continue
                 h, t = fingerprint(decode(full, seconds=600))
                 tmp = out + ".tmp.npz"
@@ -278,13 +349,22 @@ def indexer():
         INDEX.flush()
         STATUS["indexing"] = False
         if done:
-            log(f"+{done} songs; {len(INDEX.paths)} in all")
-        time.sleep(3600)  # new songs are looked for every hour
+            log(f"+{done} songs; {INDEX.songs()} in all")
+        LOOK.wait(3600)                            # new songs are looked for every hour
+        LOOK.clear()
+
+
+def moved(rel):
+    """Is this song's file gone from where it was? (Then the library is looked at again right away.)"""
+    if not os.path.isdir(MUSIC) or os.path.exists(os.path.join(MUSIC, rel)):
+        return False
+    LOOK.set()
+    return True
 
 
 def identify(audio):
     qh, qt = fingerprint(decode(audio, seconds=30), QUERY_PEAKS, FAN)
-    r = INDEX.identify(qh, qt)
+    r = INDEX.identify(qh, qt, moved)
     if not r:
         return {"path": None, "score": 0}
     path, off, score, second = r
@@ -308,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/status"):
-            return self.reply({"songs": len(INDEX.paths), "hashes": int(len(INDEX.h)), "indexing": STATUS["indexing"],
+            return self.reply({"songs": INDEX.songs(), "hashes": int(len(INDEX.h)), "indexing": STATUS["indexing"],
                                **({"error": STATUS["error"]} if STATUS.get("error") else {})})
         self.reply({"error": "not here"}, 404)
 

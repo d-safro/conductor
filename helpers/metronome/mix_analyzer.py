@@ -142,12 +142,29 @@ def wanted():
     return list(dict.fromkeys(reversed(lines)))
 
 
+def readable(rel):
+    """Only names in UTF-8 can be saved here and found again by the server. Another one (from an old archive) is left out,
+    and said once."""
+    try:
+        rel.encode()
+        return True
+    except UnicodeEncodeError:
+        if rel not in _odd:
+            _odd.add(rel)
+            log(f"left out, its file name isn't UTF-8 (rename it): {rel.encode(errors='replace').decode()}")
+        return False
+
+
+_odd = set()
+
+
 def library():
     for root, dirs, files in os.walk(MUSIC):
         dirs.sort()
         for n in sorted(files):
-            if n.lower().endswith(EXTS):
-                yield os.path.relpath(os.path.join(root, n), MUSIC)
+            rel = os.path.relpath(os.path.join(root, n), MUSIC)
+            if n.lower().endswith(EXTS) and readable(rel):
+                yield rel
 
 
 def save(rel, mtime, info):

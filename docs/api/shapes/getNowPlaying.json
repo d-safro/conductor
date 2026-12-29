@@ -134,11 +134,17 @@
   "nowPlaying.entry[].playCount": [
     "number"
   ],
+  "nowPlaying.entry[].playbackRate": [
+    "number"
+  ],
   "nowPlaying.entry[].playerId": [
     "number"
   ],
   "nowPlaying.entry[].playerName": [
     "string"
+  ],
+  "nowPlaying.entry[].positionMs": [
+    "number"
   ],
   "nowPlaying.entry[].replayGain": [
     "object"
@@ -153,6 +159,9 @@
     "number"
   ],
   "nowPlaying.entry[].sortName": [
+    "string"
+  ],
+  "nowPlaying.entry[].state": [
     "string"
   ],
   "nowPlaying.entry[].suffix": [
