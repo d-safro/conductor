@@ -382,6 +382,34 @@ async fn an_albums_details_go_on_all_its_songs_and_it_stays_the_album_it_was() {
     assert_eq!((al["name"].as_str(), al["songCount"].as_i64()), (Some("The First"), Some(1)));
 }
 
+/// An album was half changed (and split in two) when the app hung up while its songs were being written.
+#[tokio::test]
+async fn an_album_is_changed_to_the_end_when_the_app_hangs_up() {
+    use tokio::io::AsyncWriteExt as _;
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.id("Alpha/First/01 One.flac").await;
+    // the change waits its turn; the app is gone before it comes
+    let hold = library::hold_scans(&s.st.scan).await.unwrap();
+    let mut app = tokio::net::TcpStream::connect(s.base.trim_start_matches("http://")).await.unwrap();
+    let url = s.url(USER, "setSongTags", &[("id", &one), ("album", "New"), ("wholeAlbum", "true")]);
+    app.write_all(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url.trim_start_matches(&s.base)).as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(app);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(hold);
+    let changed = || ["01 One", "02 Two"].iter().all(|n| s.file(&format!("Alpha/First/{n}.flac")).album == "New");
+    for _ in 0..100 {
+        if changed() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the album's songs weren't changed");
+}
+
 #[tokio::test]
 async fn the_songs_whose_details_look_wrong_are_listed_with_their_fix() {
     if !have_ffmpeg() {

@@ -2,19 +2,26 @@
 
 The detailed list. The [README](../README.md) has the short version.
 
-- **Library**: scans music folders (FLAC, MP3, Opus, Ogg, M4A/AAC, WAV, AIFF, APE, WavPack, …), reads tags
+- **Library**: scans music folders (FLAC, MP3, Opus, Ogg, M4A/AAC, WAV, AIFF, APE, WavPack, WMA, DSF, …; a file with the
+  wrong ending is read as what it is), reads tags
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
-  Latin-1 is read as it was meant), and gives each song, album and artist an
+  Latin-1 is read as it was meant; of several artists each tagged by itself all are shown and found, and the song is
+  listed with the first's), and gives each song, album and artist an
   id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
   kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
   hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
   songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album
   name; albums and artists are spelt as most of their songs spell them. Unchanged files are skipped, so a rescan
-  takes milliseconds.
+  takes milliseconds. Folders that hold deleted files or old versions are left out: `.Trash`, `.Trash-1000`, `.Trashes`,
+  `$RECYCLE.BIN`, a NAS's `#recycle`, `@Recycle` and `.recycle`, Syncthing's `.stversions`, Resilio's `.sync`,
+  `.dropbox.cache` and snapshots (`.snapshots`, `.snapshot`, `#snapshot`); the log of each scan names those it left
+  out. Any other folder is read, one that starts with a dot too.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
-  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone.
+  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone,
+  until an admin says in Podium (Status, Music folders) that they were deleted. Songs in a folder that can't be read stay.
+  A file the drive gives an error for keeps what's known of it, and is read at the next scan.
   The server rescans as soon as the folder is back.
 - **Subsonic API** (`/rest/<method>`, JSON and XML, GET and form POST): `ping`, `getLicense`,
   `getOpenSubsonicExtensions`, `getMusicFolders` (each music folder; `musicFolderId`, once or more, keeps `getArtists`,
@@ -28,8 +35,10 @@ The detailed list. The [README](../README.md) has the short version.
   pictures; both looked up once when first asked, then kept; `info_online`, `info_lang`),
   playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, `tokenInfo` (whose API key it is), internet radio (all), `getScanStatus`, `startScan`, `stream`
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
-  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached), `getLyrics`, `getLyricsBySongId`
-  (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
+  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached,
+  made again once a scan finds the picture changed), `getLyrics`, `getLyricsBySongId`
+  (`.lrc` files next to the song (UTF-8, UTF-16, western or cyrillic Windows; `[offset:]` counts), embedded lyrics, else
+  **LRCLIB** online, remembered; synced when timed).
 - **Search that forgives** (`search2/3`, so every app; the guest pages of Ensemble and Chorus; Recital): names are
   compared lower case, without accents or punctuation ("beyonce" finds Beyoncé, "acdc" AC/DC, "dont" Don't), a
   misspelt word is corrected against the words of your library ("beatls", "bohemain rapsody"), a word too many is

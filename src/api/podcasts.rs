@@ -18,14 +18,12 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{StatusCode, header},
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
-use tower::ServiceExt;
-use tower_http::services::ServeFile;
 use tracing::{info, warn};
 
 use super::{ApiError, AppState, Ctx, Reply, empty, ok, raw};
@@ -770,21 +768,12 @@ pub async fn stream(c: &Ctx, id: &str, download: bool) -> Result<Reply, ApiError
                 // (not levelled: an episode has no measured loudness)
                 return super::media::transcoded(c, &path, x, br, None).await;
             }
-            let mut req = Request::builder().uri("/");
-            for h in [header::RANGE, header::IF_RANGE] {
-                if let Some(v) = c.headers.get(&h) {
-                    req = req.header(&h, v);
-                }
-            }
-            let resp = match ServeFile::new(path).oneshot(req.body(Body::empty()).unwrap()).await {
-                Ok(r) => r,
-                Err(never) => match never {},
-            };
+            let resp = super::media::send_file(&path, &c.headers, &[], None).await;
             let (mut parts, body) = resp.into_parts();
             if let Ok(v) = e.content_type.parse() {
                 parts.headers.insert(header::CONTENT_TYPE, v);
             }
-            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, Body::new(body))));
+            return Ok(Reply::Raw(axum::response::Response::from_parts(parts, body)));
         }
     }
     // not saved here: pass the podcast's own server through (Range included, so seeking works)
@@ -803,9 +792,9 @@ pub async fn stream(c: &Ctx, id: &str, download: bool) -> Result<Reply, ApiError
     Ok(raw(status, &headers, Body::from_stream(r.bytes_stream())))
 }
 
-/// The picture for a show or an episode (the show's when the episode has none), fetched once and kept.
-pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
-    let mut url: Option<String> = if id.starts_with("pe-") {
+/// Where the picture for a show or an episode is (the show's when the episode has none).
+pub async fn cover_url(st: &AppState, id: &str) -> Result<Option<String>> {
+    let url: Option<String> = if id.starts_with("pe-") {
         sqlx::query_scalar("SELECT CASE WHEN e.image != '' THEN e.image ELSE p.image END FROM episode e JOIN podcast p ON p.id = e.podcast_id WHERE e.id = ?")
             .bind(id)
             .fetch_optional(&st.db)
@@ -813,13 +802,16 @@ pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
     } else {
         sqlx::query_scalar("SELECT image FROM podcast WHERE id = ?").bind(id).fetch_optional(&st.db).await?
     };
-    url = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let Some(url) = url else { return Ok(None) };
+    Ok(url.filter(|u| u.starts_with("http://") || u.starts_with("https://")))
+}
+
+/// That picture, fetched once and kept.
+pub async fn cover_bytes(st: &AppState, url: &str) -> Result<Vec<u8>> {
     let cache = st.cfg.cache_dir().join("podcast-covers").join(&hex::encode(Sha1::digest(url.as_bytes()))[..20]);
     if let Ok(b) = tokio::fs::read(&cache).await {
-        return Ok(Some(b));
+        return Ok(b);
     }
-    let r = get(st, &url)?.timeout(Duration::from_secs(20)).send().await?.error_for_status()?;
+    let r = get(st, url)?.timeout(Duration::from_secs(20)).send().await?.error_for_status()?;
     let b = read_capped(r, MAX_COVER).await?;
     if image::guess_format(&b).is_err() {
         bail!("not a picture");
@@ -828,7 +820,7 @@ pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
         tokio::fs::create_dir_all(d).await?;
     }
     tokio::fs::write(&cache, &b).await?;
-    Ok(Some(b))
+    Ok(b)
 }
 
 #[cfg(test)]

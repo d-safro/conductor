@@ -54,6 +54,7 @@ pub fn routes() -> Router<Shared> {
         .route("/admin/api/settings", get(settings).post(set_setting))
         .route("/admin/api/status", get(status))
         .route("/admin/api/scan", post(scan))
+        .route("/admin/api/libraries/{id}/gone", post(songs_gone))
         .route("/admin/api/requests", get(requests))
         .route("/admin/api/requests/{key}/retry", post(retry))
         .route("/admin/api/requests/{key}", delete(cancel))
@@ -189,7 +190,11 @@ async fn status(State(st): State<Shared>, h: HeaderMap) -> Response {
     let libs: Vec<Value> = st
         .libs
         .iter()
-        .map(|(id, l)| json!({ "id": id, "name": l.name, "path": l.path.to_string_lossy(), "connected": library::is_online(l) }))
+        .map(|(id, l)| {
+            // (most of its songs seem gone at once: they're left alone until someone says they are)
+            let seem_gone = st.scan.held(*id).map(|(songs, of)| json!({ "songs": songs, "of": of }));
+            json!({ "id": id, "name": l.name, "path": l.path.to_string_lossy(), "connected": library::is_online(l), "seemGone": seem_gone })
+        })
         .collect();
     let by_status: Vec<(String, i64)> =
         sqlx::query_as("SELECT status, COUNT(*) FROM request GROUP BY status").fetch_all(&st.db).await.unwrap_or_default();
@@ -238,7 +243,30 @@ async fn scan(State(st): State<Shared>, h: HeaderMap) -> Response {
     need_admin!(st, h, true);
     let s = st.clone();
     tokio::spawn(async move {
-        let _ = library::scan(&s.db, &s.libs, &s.scan, false).await;
+        let _ = library::scan_next(&s.db, &s.libs, &s.scan, false).await;
+    });
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct Gone {
+    /// how many the admin was told
+    songs: usize,
+}
+
+/// The songs of a music folder that seem gone (most of it at once) were deleted: the next scan lets them go.
+async fn songs_gone(State(st): State<Shared>, h: HeaderMap, Path(id): Path<i64>, Json(b): Json<Gone>) -> Response {
+    let u = need_admin!(st, h, true);
+    if !st.libs.iter().any(|(l, lib)| *l == id && library::is_online(lib)) {
+        return err(StatusCode::CONFLICT, "That music folder isn't connected");
+    }
+    if !st.scan.say_gone(id, b.songs) {
+        return err(StatusCode::CONFLICT, "That has changed since: look again");
+    }
+    tracing::info!(library = id, songs = b.songs, by = %u.name, "said to be really gone: the next scan lets them go");
+    let s = st.clone();
+    tokio::spawn(async move {
+        let _ = library::scan_next(&s.db, &s.libs, &s.scan, false).await;
     });
     Json(json!({ "ok": true })).into_response()
 }
@@ -521,7 +549,7 @@ async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>,
     if patch.is_empty() {
         return err(StatusCode::BAD_REQUEST, "nothing to change");
     }
-    match tags::set(&st, &u.name, &id, &patch, b.whole_album).await {
+    match tags::to_its_end(async move { tags::set(&st, &u.name, &id, &patch, b.whole_album).await }).await {
         Ok(done) => {
             let note = if done.kept_here > 0 { format!("The file couldn't be written ({}), so the change is kept on the server", done.why) } else { String::new() };
             Json(json!({ "ok": true, "changed": done.ids.len(), "keptOnServer": done.kept_here, "note": note })).into_response()
@@ -532,7 +560,7 @@ async fn tag_set(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>,
 
 async fn tag_undo(State(st): State<Shared>, h: HeaderMap, Path(id): Path<String>) -> Response {
     let u = need_admin!(st, h, true);
-    match tags::undo(&st, &u.name, &id).await {
+    match tags::to_its_end(async move { tags::undo(&st, &u.name, &id).await }).await {
         Ok(()) => Json(json!({ "ok": true })).into_response(),
         Err(r) => tag_refused(r),
     }

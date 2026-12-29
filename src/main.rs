@@ -476,7 +476,7 @@ async fn scan_loop(st: Arc<AppState>) {
             if came_back && !first {
                 info!("a music folder is connected again: scanning");
             }
-            if let Err(e) = library::scan(&st.db, &st.libs, &st.scan, false).await {
+            if let Err(e) = library::scan_next(&st.db, &st.libs, &st.scan, false).await {
                 warn!("scan failed: {e:#}");
             }
             last = std::time::Instant::now();

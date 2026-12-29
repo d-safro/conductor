@@ -321,9 +321,9 @@ pub fn alk(name: &str) -> String {
 /// The first-named of artists credited together ("Андрей Макаревич & Папоротник", "A и группа 'B'", "A feat. B",
 /// "A, B", "A x B"), which is often the only name a catalog has the record under; None for one name.
 pub fn lead_artist(name: &str) -> Option<String> {
-    const JOINS: [&str; 17] = [
+    const JOINS: [&str; 18] = [
         " & ", " and ", " и ", " feat. ", " feat ", " ft. ", " featuring ", " x ", " × ", ", ", " / ", " + ", " with ",
-        " vs. ", " vs ", " при участии ", " при уч. ",
+        " vs. ", " vs ", " при участии ", " при уч. ", crate::library::ARTIST_JOINER,
     ];
     let lower = name.to_lowercase();
     if lower.len() != name.len() {

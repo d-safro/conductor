@@ -151,6 +151,7 @@ pub fn put_over(m: &mut Meta, p: &Patch) {
     }
     if let Some(Some(a)) = text("artist") {
         m.artist = a;
+        m.artists.clear();
     }
     if let Some(a) = text("album") {
         m.album = a.unwrap_or_else(|| clean::UNKNOWN_ALBUM.into());
@@ -222,8 +223,7 @@ pub fn checked(given: &Patch) -> Result<Patch, Refusal> {
 
 fn open(path: &Path) -> Result<lofty::file::TaggedFile> {
     use lofty::file::TaggedFileExt as _;
-    let opts = lofty::config::ParseOptions::new();
-    let mut tf = lofty::probe::Probe::open(path)?.options(opts).read()?;
+    let mut tf = library::read_tagged(path, lofty::config::ParseOptions::new())??;
     if tf.primary_tag().is_none() {
         // (an MP3 with only an ID3v1 tag: what it says comes along into the new one)
         let mut tag = lofty::tag::Tag::new(tf.primary_tag_type());
@@ -235,10 +235,83 @@ fn open(path: &Path) -> Result<lofty::file::TaggedFile> {
     Ok(tf)
 }
 
-/// What the file's own tags say for these fields (null: nothing), to remember before they're changed.
+/// Whether a tag of a file belongs to a field, and goes when the field is changed. (The scan reads "ALBUM ARTIST" and
+/// its like too.)
+fn is_of(field: &str, key: &lofty::prelude::ItemKey) -> bool {
+    use lofty::prelude::ItemKey as K;
+    match field {
+        "title" => *key == K::TrackTitle,
+        "artist" => *key == K::TrackArtist,
+        "album" => *key == K::AlbumTitle,
+        "albumArtist" => match key {
+            K::Unknown(n) => ["ALBUM ARTIST", "ALBUM_ARTIST", "ALBUMARTISTS"].iter().any(|a| n.eq_ignore_ascii_case(a)),
+            k => *k == K::AlbumArtist,
+        },
+        "genre" => *key == K::Genre,
+        "track" => *key == K::TrackNumber,
+        "disc" => *key == K::DiscNumber,
+        "year" => matches!(key, K::Year | K::RecordingDate | K::OriginalReleaseDate),
+        _ => false,
+    }
+}
+
+/// The dates a year can come from, as they're named in what's remembered.
+const DATES: &[(&str, lofty::prelude::ItemKey)] =
+    &[("year", lofty::prelude::ItemKey::Year), ("recorded", lofty::prelude::ItemKey::RecordingDate), ("released", lofty::prelude::ItemKey::OriginalReleaseDate)];
+
+/// Where a field's tags are remembered as the file had them (every artist and genre, the full date), beside the field.
+fn as_it_was(field: &str) -> String {
+    format!("{field}.tags")
+}
+
+/// A field's tags put back as they were: [what it was written as ("" the usual way), its text], one for each.
+fn put_back(tag: &mut lofty::tag::Tag, field: &str, was: &[Value]) {
+    use lofty::{prelude::ItemKey as K, tag::{ItemValue, TagItem}};
+    tag.retain(|i| !is_of(field, i.key()));
+    for v in was {
+        let (Some(name), Some(text)) = (v[0].as_str(), v[1].as_str()) else { continue };
+        let key = match (field, name) {
+            ("title", _) => K::TrackTitle,
+            ("artist", _) => K::TrackArtist,
+            ("album", _) => K::AlbumTitle,
+            ("albumArtist", "") => K::AlbumArtist,
+            ("albumArtist", other) => K::Unknown(other.into()),
+            ("genre", _) => K::Genre,
+            ("track", _) => K::TrackNumber,
+            ("disc", _) => K::DiscNumber,
+            ("year", date) => match DATES.iter().find(|d| d.0 == date) {
+                Some(d) => d.1.clone(),
+                None => continue,
+            },
+            _ => continue,
+        };
+        // (unchecked: "ALBUM ARTIST" isn't a name the tag library knows, and it was in this file)
+        tag.push_unchecked(TagItem::new(key, ItemValue::Text(text.into())));
+    }
+}
+
+/// The tag library can write an ID3 tag's several artists or genres in another order than they had, and the first is
+/// who a song is by. Given as one text (with ID3's own separator) they stay as they are.
+fn in_their_order(tag: &mut lofty::tag::Tag) {
+    use lofty::{prelude::ItemKey as K, tag::{ItemValue, TagItem, TagType}};
+    if tag.tag_type() != TagType::Id3v2 {
+        return;
+    }
+    for key in [K::TrackArtist, K::AlbumArtist, K::TrackArtists, K::Genre, K::Composer, K::MusicBrainzArtistId, K::MusicBrainzReleaseArtistId] {
+        let all: Vec<&str> = tag.get_strings(&key).collect();
+        if all.len() > 1 {
+            let one = all.join("\0");
+            tag.remove_key(&key);
+            tag.push(TagItem::new(key, ItemValue::Text(one)));
+        }
+    }
+}
+
+/// What the file's own tags say for these fields (null: nothing), to remember before they're changed; each also as it
+/// was written (`as_it_was`).
 fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
     use lofty::{file::TaggedFileExt as _, prelude::*};
-    let tf = lofty::probe::Probe::open(path)?.options(lofty::config::ParseOptions::new().read_cover_art(false)).read()?;
+    let tf = library::read_tagged(path, lofty::config::ParseOptions::new().read_cover_art(false))??;
     let mut out = Patch::new();
     let tag = tf.primary_tag().or_else(|| tf.first_tag());
     for k in fields {
@@ -255,16 +328,29 @@ fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
             _ => continue,
         };
         out.insert(k.clone(), v.unwrap_or(Value::Null));
+        let was = tag.into_iter().flat_map(|t| t.items()).filter(|i| is_of(k, i.key())).filter_map(|i| {
+            let name = match i.key() {
+                ItemKey::Unknown(n) => n.as_str(),
+                key => DATES.iter().find(|d| d.1 == *key).map_or("", |d| d.0),
+            };
+            Some(json!([name, i.value().text()?]))
+        });
+        out.insert(as_it_was(k), was.collect());
     }
     Ok(out)
 }
 
-/// Write these details into the file's tags (null takes a field out). Everything else in the tag stays.
+/// Write these details into the file's tags (null takes a field out; one with its tags as they were gets those).
+/// Everything else in the tag stays.
 fn write_file(path: &Path, p: &Patch) -> Result<()> {
     use lofty::{file::TaggedFileExt as _, prelude::*};
     let mut tf = open(path)?;
     let tag = tf.primary_tag_mut().ok_or_else(|| anyhow!("this kind of file has no tags to write"))?;
     for (k, v) in p {
+        if let Some(was) = p.get(&as_it_was(k)).and_then(Value::as_array) {
+            put_back(tag, k, was);
+            continue;
+        }
         let text = v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         let num = v.as_i64().filter(|n| *n > 0).map(|n| n as u32);
         match k.as_str() {
@@ -282,10 +368,7 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
             },
             "albumArtist" => {
                 // every way of writing it goes (the scan reads "ALBUM ARTIST" and its like too), then the one
-                tag.remove_key(&ItemKey::AlbumArtist);
-                tag.retain(|i| {
-                    !matches!(i.key(), ItemKey::Unknown(n) if ["ALBUM ARTIST", "ALBUM_ARTIST", "ALBUMARTISTS"].iter().any(|a| n.eq_ignore_ascii_case(a)))
-                });
+                tag.retain(|i| !is_of(k, i.key()));
                 if let Some(t) = text {
                     tag.insert_text(ItemKey::AlbumArtist, t);
                 }
@@ -315,6 +398,7 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
             _ => {}
         }
     }
+    in_their_order(tag);
     write::save(tag, path).with_context(|| format!("writing the tags of {}", path.display()))?;
     Ok(())
 }
@@ -491,6 +575,15 @@ async fn keep_album_id(st: &AppState, old: &str, new: &str, moved: i64) -> Resul
     Ok(())
 }
 
+/// Does a change to its end, also when who asked for it is gone (a request is dropped when its connection closes: an
+/// album was left half changed, and split in two).
+pub async fn to_its_end<T: Send + 'static>(work: impl Future<Output = Result<T, Refusal>> + Send + 'static) -> Result<T, Refusal> {
+    match tokio::spawn(work).await {
+        Ok(r) => r,
+        Err(e) => Err(Refusal::Server(anyhow::anyhow!("a change of a song's details stopped: {e}"))),
+    }
+}
+
 /// Change a song's details (`given`: only the fields to change). With `whole_album`, its album's name, album
 /// artist, year and genre go on every song of the album, so the album stays together.
 pub async fn set(st: &AppState, by: &str, id: &str, given: &Patch, whole_album: bool) -> Result<Changed, Refusal> {
@@ -619,7 +712,7 @@ pub async fn shown(st: &AppState, s: &Song) -> Result<Value> {
     });
     if let Some((_, before, _)) = edit {
         // (as tags are given: a field that had nothing is left out)
-        let before: Patch = before.into_iter().filter(|(_, v)| !v.is_null()).collect();
+        let before: Patch = before.into_iter().filter(|(k, v)| FIELDS.contains(&k.as_str()) && !v.is_null()).collect();
         v["before"] = Value::Object(before);
     }
     Ok(v)
