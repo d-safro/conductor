@@ -59,6 +59,9 @@ pub struct ScanStatus {
     /// how long the last scan took, and whether it re-read every file
     pub last_elapsed_ms: AtomicI64,
     pub last_full: AtomicBool,
+    /// a scan waits for the one that's running (or a tag edit) to be over, and whether it's a full one
+    next: AtomicBool,
+    next_full: AtomicBool,
     /// woken when a scan starts, gets on (every 50 songs) or ends: the event streams' scan events
     pub changed: tokio::sync::Notify,
 }
@@ -585,6 +588,29 @@ pub async fn scan(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatu
     if status.scanning.swap(true, Ordering::SeqCst) {
         return Ok(ScanReport::default());
     }
+    scan_held(db, libs, status, full).await
+}
+
+/// A scan that was asked for: when one is running already (it may have looked at the folder before what's new was
+/// there), or scans are held off for a tag edit, it runs after that. Asked for again while it waits, it's still one.
+pub async fn scan_next(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
+    if full {
+        status.next_full.store(true, Ordering::SeqCst);
+    }
+    if status.next.swap(true, Ordering::SeqCst) {
+        return Ok(ScanReport::default());
+    }
+    while status.scanning.swap(true, Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // (from here on what's asked for is for the one after this)
+    status.next.store(false, Ordering::SeqCst);
+    let full = status.next_full.swap(false, Ordering::SeqCst);
+    scan_held(db, libs, status, full).await
+}
+
+/// A scan, with `scanning` set for it by the caller.
+async fn scan_held(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanStatus>, full: bool) -> Result<ScanReport> {
     status.changed.notify_waiters();
     if let Err(e) = normalize_genres(db).await {
         warn!("couldn't tidy genres: {e:#}");

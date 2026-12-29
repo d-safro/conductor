@@ -238,7 +238,7 @@ async fn scan(State(st): State<Shared>, h: HeaderMap) -> Response {
     need_admin!(st, h, true);
     let s = st.clone();
     tokio::spawn(async move {
-        let _ = library::scan(&s.db, &s.libs, &s.scan, false).await;
+        let _ = library::scan_next(&s.db, &s.libs, &s.scan, false).await;
     });
     Json(json!({ "ok": true })).into_response()
 }

@@ -213,3 +213,27 @@ async fn a_song_is_read_as_what_it_is_whatever_its_ending_says() {
         assert_eq!(library::read_meta(&s.music.join(name)).title, if *name == "h.wma" { "Tïtle" } else { "Another" }, "{name}");
     }
 }
+
+#[tokio::test]
+async fn a_scan_asked_for_while_one_runs_comes_after_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|m| tone(&m.join("1.flac"), &["title=One", "artist=Alpha"], &[])).await;
+    // scans are held off, as while a song's details are written; a song is copied in, and "Scan now" pressed twice
+    let hold = library::hold_scans(&s.st.scan).await.unwrap();
+    std::fs::copy(s.music.join("1.flac"), s.music.join("2.flac")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(s.ok("startScan", &[]).await["scanStatus"]["scanning"], true);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(s.songs().await.len(), 1);
+    drop(hold);
+    for _ in 0..100 {
+        if s.songs().await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(s.songs().await.len(), 2, "the scan that was asked for ran");
+}
