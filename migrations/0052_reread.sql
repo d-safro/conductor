@@ -16,3 +16,6 @@ CREATE TABLE folder_picture (
   stamp      INTEGER NOT NULL,
   PRIMARY KEY (library_id, dir)
 ) WITHOUT ROWID;
+-- Lyrics kept for the search from files that were read wrong (times in the words, or nothing read) are read again.
+UPDATE lyrics_text SET stamp = ''
+ WHERE body GLOB '*<[0-9]*:[0-9]*>*' OR (body = '' AND track_id IN (SELECT id FROM track WHERE has_lyrics = 1));

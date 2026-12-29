@@ -37,7 +37,8 @@ The detailed list. The [README](../README.md) has the short version.
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
   `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached,
   made again once a scan finds the picture changed), `getLyrics`, `getLyricsBySongId`
-  (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
+  (`.lrc` files next to the song (UTF-8, UTF-16, western or cyrillic Windows; `[offset:]` counts), embedded lyrics, else
+  **LRCLIB** online, remembered; synced when timed).
 - **Search that forgives** (`search2/3`, so every app; the guest pages of Ensemble and Chorus; Recital): names are
   compared lower case, without accents or punctuation ("beyonce" finds Beyoncé, "acdc" AC/DC, "dont" Don't), a
   misspelt word is corrected against the words of your library ("beatls", "bohemain rapsody"), a word too many is

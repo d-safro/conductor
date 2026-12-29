@@ -593,11 +593,13 @@ pub struct Line {
     pub text: String,
 }
 
-/// LRC ("[01:02.50]text") into lines; plain text into unsynced lines.
+/// LRC ("[01:02.50]text") into lines; plain text into unsynced lines. A time for each word ("<01:02.50>word") is left
+/// out, and an `[offset:…]` is taken into the lines' times.
 pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
     let mut out = vec![];
     let mut synced = false;
-    for raw in s.lines() {
+    let mut offset = 0;
+    for raw in s.trim_start_matches('\u{feff}').lines() {
         let mut rest = raw.trim();
         let mut stamps = vec![];
         while let Some(r) = rest.strip_prefix('[') {
@@ -607,6 +609,11 @@ pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
                 stamps.push(ms);
             } else if tag.contains(':') && stamps.is_empty() {
                 // metadata like [ar:Artist]
+                if let Some((k, v)) = tag.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("offset")
+                {
+                    offset = v.trim().parse::<i32>().unwrap_or(0) as i64;
+                }
                 rest = "";
                 break;
             } else {
@@ -614,35 +621,107 @@ pub fn parse_lyrics(s: &str) -> (bool, Vec<Line>) {
             }
             rest = r[end + 1..].trim_start();
         }
+        let text = without_word_times(rest);
         if stamps.is_empty() {
-            if !rest.is_empty() || !out.is_empty() {
-                out.push(Line { start_ms: None, text: rest.to_string() });
+            if !text.is_empty() || !out.is_empty() {
+                out.push(Line { start_ms: None, text });
             }
         } else {
             synced = true;
             for ms in stamps {
-                out.push(Line { start_ms: Some(ms), text: rest.to_string() });
+                out.push(Line { start_ms: Some(ms), text: text.clone() });
             }
         }
     }
     if synced {
         out.retain(|l| l.start_ms.is_some());
+        for l in &mut out {
+            // (a positive one: the lines come that much sooner)
+            l.start_ms = l.start_ms.map(|ms| (ms - offset).max(0));
+        }
         out.sort_by_key(|l| l.start_ms);
     }
     (synced, out)
 }
 
+/// A line without the times some programs put before each word of it.
+fn without_word_times(line: &str) -> String {
+    let (mut out, mut rest, mut had) = (String::new(), line, false);
+    while let Some(at) = rest.find('<') {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        match tag.find('>').filter(|end| parse_stamp(&tag[1..*end]).is_some()) {
+            Some(end) => {
+                had = true;
+                rest = &tag[end + 1..];
+            }
+            None => {
+                out.push('<');
+                rest = &tag[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    if had { out.split_whitespace().collect::<Vec<_>>().join(" ") } else { out }
+}
+
+/// mm:ss, mm:ss.xx, mm:ss:xx (as some programs write it) or hh:mm:ss.xx, in milliseconds.
 fn parse_stamp(tag: &str) -> Option<i64> {
-    let (m, s) = tag.split_once(':')?;
-    let m: i64 = m.trim().parse().ok()?;
-    let s: f64 = s.trim().replace(',', ".").parse().ok()?;
-    Some(m * 60_000 + (s * 1000.0).round() as i64)
+    let number = |s: &str| (!s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok())?;
+    // (what's after the point: "5" is half a second)
+    let part = |s: &str| number(s).and_then(|_| number(&format!("{:0<3}", &s[..s.len().min(3)])));
+    let mut p = tag.trim().split(':').map(str::trim);
+    let (a, b, c) = (p.next()?, p.next()?, p.next());
+    if p.next().is_some() {
+        return None;
+    }
+    let seconds = |s: &str| match s.split_once(['.', ',']) {
+        Some((s, f)) => Some(number(s)? * 1000 + if f.is_empty() { 0 } else { part(f)? }),
+        None => Some(number(s)? * 1000),
+    };
+    match c {
+        None => Some(number(a)? * 60_000 + seconds(b)?),
+        Some(c) if c.contains(['.', ',']) => Some((number(a)? * 60 + number(b)?) * 60_000 + seconds(c)?),
+        Some(c) => Some(number(a)? * 60_000 + number(b)? * 1000 + part(c)?),
+    }
+}
+
+/// A lyrics file as text. Those not in UTF-8 are UTF-16 (Windows' "Unicode") or in an old Windows code page: the western
+/// or the cyrillic one, when what's there looks like it. None for anything else (a chinese one, say): better the lyrics
+/// from somewhere else than the wrong letters.
+fn lyrics_file(b: Vec<u8>) -> Option<String> {
+    let utf16 = |b: &[u8], unit: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect::<Vec<_>>());
+    match b.as_slice() {
+        [0xff, 0xfe, rest @ ..] => return Some(utf16(rest, u16::from_le_bytes)),
+        [0xfe, 0xff, rest @ ..] => return Some(utf16(rest, u16::from_be_bytes)),
+        _ => {}
+    }
+    let b = match String::from_utf8(b) {
+        Ok(s) => return Some(s),
+        Err(e) => e.into_bytes(),
+    };
+    const WESTERN: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+    const CYRILLIC: &str = "ЂЃ‚ѓ„…†‡€‰Љ‹ЊЌЋЏђ‘’“”•–—\u{98}™љ›њќћџ\u{a0}ЎўЈ¤Ґ¦§Ё©Є«¬\u{ad}®Ї°±Ііґµ¶·ё№є»јЅѕї";
+    let high = |b: &&u8| **b >= 0x80;
+    let letters = |r: std::ops::RangeInclusive<u8>| b.iter().filter(|b| r.contains(b)).count();
+    let (all, upper, lower) = (b.iter().filter(high).count(), letters(0xc0..=0xdf), letters(0xe0..=0xff));
+    let longest = b.split(|b| *b < 0x80).map(<[u8]>::len).max().unwrap_or(0);
+    let page: Vec<char> = if longest <= 3 && all * 2 < b.iter().filter(|b| b.is_ascii_alphabetic()).count() {
+        // single letters among plain ones
+        WESTERN.chars().chain('\u{a0}'..='ÿ').collect()
+    } else if longest > 3 && lower > upper * 2 && (upper + lower) * 10 >= all * 9 {
+        // whole words of them, mostly small letters
+        CYRILLIC.chars().chain('А'..='я').collect()
+    } else {
+        return None;
+    };
+    Some(b.iter().map(|b| if *b < 0x80 { *b as char } else { page[(*b - 0x80) as usize] }).collect())
 }
 
 /// A song file's own lyrics: the .lrc beside it, else what its tags hold.
 pub fn own_lyrics(file: &std::path::Path) -> Option<String> {
-    if let Ok(s) = std::fs::read_to_string(file.with_extension("lrc"))
-        && !s.trim().is_empty()
+    if let Some(s) = std::fs::read(file.with_extension("lrc")).ok().and_then(lyrics_file)
+        && !s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').is_empty()
     {
         return Some(s);
     }
@@ -743,5 +822,32 @@ mod tests {
         let (s, l) = parse_lyrics("plain\nwords");
         assert!(!s);
         assert_eq!(l.len(), 2);
+    }
+
+    /// As other programs write them: each lost its first line, showed times in the words, ran early or wasn't used.
+    #[test]
+    fn lyrics_files_of_all_kinds() {
+        let read = |b: Vec<u8>| parse_lyrics(&lyrics_file(b).unwrap_or_default()).1.into_iter().map(|l| (l.start_ms.unwrap_or(-1), l.text)).collect::<Vec<_>>();
+        let text = "[00:01.00]déjà vu\n[00:02.50]c’est ça\n";
+        let right = [(1000, "déjà vu".to_string()), (2500, "c’est ça".to_string())];
+        let utf16 = |t: &str, le: bool| ("\u{feff}".to_string() + t).encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect::<Vec<u8>>();
+        let western: Vec<u8> = text.chars().map(|c| if c == '’' { 0x92 } else { c as u8 }).collect();
+        for b in [text.into(), format!("\u{feff}{text}").into_bytes(), utf16(text, true), utf16(text, false), western] {
+            assert_eq!(read(b), right);
+        }
+        let cyrillic: Vec<u8> =
+            "[00:01.00]Белый снег, серый лёд".chars().map(|c| if c == 'ё' { 0xb8 } else if c >= 'А' { (c as u32 - 'А' as u32) as u8 + 0xc0 } else { c as u8 }).collect();
+        assert_eq!(read(cyrillic), [(1000, "Белый снег, серый лёд".to_string())]);
+        // (GBK, which can't be told here: not used, as before)
+        assert_eq!(lyrics_file(b"[00:01.00]\xc4\xe3\xba\xc3\xca\xc0\xbd\xe7".to_vec()), None);
+
+        let lines = |t: &str| parse_lyrics(t).1.into_iter().map(|l| (l.start_ms.unwrap_or(-1), l.text)).collect::<Vec<_>>();
+        let two = |a, b| vec![(a, "first word".to_string()), (b, "I <3 you".to_string())];
+        assert_eq!(lines("[00:01.00]<00:01.00>first <00:01.50>word <00:02.00>\n[00:02.00]I <3 you"), two(1000, 2000));
+        assert_eq!(lines("[offset:+500]\n[00:01.00]first word\n[00:02.00]I <3 you"), two(500, 1500));
+        assert_eq!(lines("[00:01.00]first word\n[00:02.00]I <3 you\n[offset: -500]"), two(1500, 2500));
+        assert_eq!(lines("[00:01:50]first word\n[00:02:00]I <3 you"), two(1500, 2000));
+        assert_eq!(lines("[00:01:02.5]first word\n[01:00:00.000]I <3 you"), two(62_500, 3_600_000));
+        assert_eq!(parse_stamp("9999999999999:00"), None);
     }
 }
