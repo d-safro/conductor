@@ -150,3 +150,66 @@ async fn songs_that_cant_be_read_keep_their_details() {
     assert_eq!((rep.added, rep.unreadable), (1, 0), "{rep:?}");
     assert_eq!(s.list().await.len(), 3);
 }
+
+#[tokio::test]
+async fn a_song_is_read_as_what_it_is_whatever_its_ending_says() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tags = ["title=Tïtle", "artist=Artist", "album=Album", "track=3", "genre=Rock"];
+    let kinds: &[(&str, &[&str])] = &[
+        ("a.oga", &["-c:a", "libvorbis", "-f", "ogg"]),
+        ("b.ogg", &["-c:a", "libopus", "-f", "ogg"]),
+        ("c.alac", &["-c:a", "alac", "-f", "ipod"]),
+        ("d.mp3", &["-c:a", "aac", "-f", "ipod"]),
+        ("e.mp3", &["-c:a", "flac", "-f", "flac"]),
+        ("f.flac", &["-c:a", "libmp3lame", "-f", "mp3"]),
+        ("g.m4a", &["-c:a", "libmp3lame", "-f", "mp3"]),
+        ("h.wma", &["-c:a", "wmav2"]),
+        ("i.flac", &[]),
+    ];
+    let s = Server::start(|m| {
+        for (name, how) in kinds {
+            tone(&m.join(name), &tags, how);
+        }
+        // a DSF: made here (ffmpeg only reads them), with the ID3 tag of an MP3
+        let mp3 = std::fs::read(m.join("f.flac")).unwrap();
+        let tag = &mp3[..10 + mp3[6..10].iter().fold(0, |n, b| n << 7 | *b as usize)];
+        let sound = vec![0x69u8; 2 * 2822400 / 8 * 2];
+        let mut b = [b"DSD ".as_slice(), &28u64.to_le_bytes(), &0u64.to_le_bytes(), &((28 + 52 + 12 + sound.len()) as u64).to_le_bytes()].concat();
+        b.extend([b"fmt ".as_slice(), &52u64.to_le_bytes()].concat());
+        b.extend([1u32, 0, 2, 2, 2822400, 1].iter().flat_map(|n| n.to_le_bytes()));
+        b.extend([5644800u64.to_le_bytes().as_slice(), &4096u32.to_le_bytes(), &[0; 4]].concat());
+        b.extend([b"data".as_slice(), &(12 + sound.len() as u64).to_le_bytes(), &sound, tag].concat());
+        std::fs::write(m.join("j.dsf"), b).unwrap();
+        std::fs::write(m.join("k.mp3"), "not a song").unwrap();
+    })
+    .await;
+    // (WMA counts 1.999 s)
+    let mut want: Vec<String> = kinds.iter().map(|k| format!("{}: Tïtle / Artist / Album, {}", k.0, if k.0 == "h.wma" { 1 } else { 2 })).collect();
+    want.push("j.dsf: Tïtle / Artist / Album, 2".into());
+    want.push("k.mp3: k / [Unknown Artist] / [Unknown Album], 0".into());
+    assert_eq!(s.list().await, want);
+    for x in s.songs().await.iter().filter(|x| x["path"] != "k.mp3") {
+        let (rate, channels) = if x["path"] == "j.dsf" { (2822400, 2) } else if x["path"] == "b.ogg" { (48000, 1) } else { (44100, 1) };
+        assert_eq!((x["samplingRate"].as_i64(), x["channelCount"].as_i64(), x["track"].as_i64()), (Some(rate), Some(channels), Some(3)), "{x}");
+        assert!(x["bitRate"].as_i64().unwrap() > 0 && x["genre"] == "Rock", "{x}");
+    }
+
+    // one listed without a name or length by an earlier version is read again at the next scan
+    sqlx::query("UPDATE track SET artist_name = '', duration_ms = 0, reread = 1 WHERE rel_path = 'h.wma'").execute(&s.st.db).await.unwrap();
+    let rep = s.scan(false).await;
+    assert_eq!((rep.updated, rep.unchanged), (1, 10), "{rep:?}");
+    assert_eq!(s.list().await, want);
+
+    // its details can be changed too: in the file where that can be, and its sound is what it was
+    let sound = |name: &str| Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(s.music.join(name)).args(["-f", "md5", "-"]).output().unwrap().stdout;
+    for (name, _) in kinds {
+        let id: String = sqlx::query_scalar("SELECT id FROM track WHERE rel_path = ?").bind(name).fetch_one(&s.st.db).await.unwrap();
+        let heard = sound(name);
+        let t = s.ok("setSongTags", &[("id", &id), ("title", "Another")]).await["songTags"].clone();
+        assert_eq!(t["inFile"], *name != "h.wma", "{name}: {t}");
+        assert_eq!((sound(name), t["tags"]["title"].as_str(), t["duration"].as_i64().unwrap() > 0), (heard, Some("Another"), true), "{name}");
+        assert_eq!(library::read_meta(&s.music.join(name)).title, if *name == "h.wma" { "Tïtle" } else { "Another" }, "{name}");
+    }
+}

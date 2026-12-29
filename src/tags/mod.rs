@@ -222,8 +222,7 @@ pub fn checked(given: &Patch) -> Result<Patch, Refusal> {
 
 fn open(path: &Path) -> Result<lofty::file::TaggedFile> {
     use lofty::file::TaggedFileExt as _;
-    let opts = lofty::config::ParseOptions::new();
-    let mut tf = lofty::probe::Probe::open(path)?.options(opts).read()?;
+    let mut tf = library::read_tagged(path, lofty::config::ParseOptions::new())??;
     if tf.primary_tag().is_none() {
         // (an MP3 with only an ID3v1 tag: what it says comes along into the new one)
         let mut tag = lofty::tag::Tag::new(tf.primary_tag_type());
@@ -311,7 +310,7 @@ fn in_their_order(tag: &mut lofty::tag::Tag) {
 /// was written (`as_it_was`).
 fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
     use lofty::{file::TaggedFileExt as _, prelude::*};
-    let tf = lofty::probe::Probe::open(path)?.options(lofty::config::ParseOptions::new().read_cover_art(false)).read()?;
+    let tf = library::read_tagged(path, lofty::config::ParseOptions::new().read_cover_art(false))??;
     let mut out = Patch::new();
     let tag = tf.primary_tag().or_else(|| tf.first_tag());
     for k in fields {

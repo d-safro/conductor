@@ -24,6 +24,7 @@ use crate::{
 };
 
 mod moved;
+mod other;
 
 pub const AUDIO: &[&str] = &[
     "mp3", "flac", "ogg", "oga", "opus", "m4a", "m4b", "mp4", "aac", "alac", "wav", "aif", "aiff", "ape", "wv", "mpc", "wma",
@@ -199,6 +200,31 @@ pub struct Meta {
     pub rg_album_peak: Option<f64>,
 }
 
+impl Meta {
+    /// What a song without an artist, an album or an album artist is filed under.
+    fn name_the_unknown(&mut self) {
+        if self.artist.is_empty() {
+            self.artist = if self.album_artist.is_empty() { "[Unknown Artist]".into() } else { self.album_artist.clone() };
+        }
+        if self.album_artist.is_empty() {
+            self.album_artist = if self.compilation { "Various Artists".into() } else { self.artist.clone() };
+        }
+        if self.album.is_empty() {
+            self.album = "[Unknown Album]".into();
+        }
+        if self.album_raw.trim().is_empty() {
+            self.album_raw = self.album.clone();
+        }
+        if self.album_group.trim().is_empty() {
+            self.album_group = if self.compilation {
+                "Various Artists".into()
+            } else {
+                self.artist.clone()
+            };
+        }
+    }
+}
+
 fn year_of(s: &str) -> Option<i64> {
     let d: String = s.chars().take_while(|c| c.is_ascii_digit()).take(4).collect();
     if d.len() == 4 { d.parse().ok() } else { None }
@@ -261,7 +287,9 @@ pub(crate) fn cp1251_mojibake(s: &str) -> Option<String> {
 /// What a file whose tags can't be read is known by: its name.
 fn untagged(path: &Path) -> Meta {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    Meta { title: stem, ..Default::default() }
+    let mut m = Meta { title: stem, ..Default::default() };
+    m.name_the_unknown();
+    m
 }
 
 pub fn read_meta(path: &Path) -> Meta {
@@ -291,28 +319,64 @@ impl std::io::Seek for Reading<'_> {
     }
 }
 
+/// Something read from a song's file. An error when the drive gave one (or the file can't be opened).
+fn with_file<T>(path: &Path, read: impl FnOnce(&mut std::io::BufReader<Reading>) -> T) -> std::io::Result<T> {
+    let failed = std::cell::RefCell::new(None);
+    let got = read(&mut std::io::BufReader::new(Reading { file: std::fs::File::open(path)?, failed: &failed }));
+    failed.take().map_or(Ok(got), Err)
+}
+
+/// A file read by the tag library: as what its ending says it is, else as what's in it (Opus saved as .ogg, an M4A or
+/// a FLAC called .mp3, an ending it doesn't know). The outer error is the drive's, which says nothing about its tags.
+pub(crate) fn read_tagged(path: &Path, opts: lofty::config::ParseOptions) -> std::io::Result<lofty::error::Result<lofty::file::TaggedFile>> {
+    use lofty::{error::{ErrorKind, LoftyError}, file::FileType, probe::Probe};
+    let said = FileType::from_path(path);
+    let first = match said {
+        Some(kind) => with_file(path, |f| Probe::with_file_type(f, kind).options(opts).read())?,
+        None => Err(LoftyError::new(ErrorKind::UnknownFormat)),
+    };
+    if first.is_ok() {
+        return Ok(first);
+    }
+    let again = with_file(path, |f| {
+        if other::is(f) {
+            return None;
+        }
+        let p = Probe::new(f).options(opts).guess_file_type().ok()?;
+        (p.file_type().is_some() && p.file_type() != said).then(|| p.read())
+    })?;
+    Ok(again.filter(Result::is_ok).unwrap_or(first))
+}
+
 /// What a file's tags say. An error when the file itself couldn't be read: that says nothing about its tags.
 fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
     let mut m = untagged(path);
     // Pictures are skipped here (they're often most of a file's tag bytes); covers are read when asked for.
     let opts = lofty::config::ParseOptions::new().read_cover_art(false);
-    let failed = std::cell::RefCell::new(None);
-    let mut file = lofty::probe::Probe::new(std::io::BufReader::new(Reading { file: std::fs::File::open(path)?, failed: &failed })).options(opts);
-    if let Some(kind) = lofty::file::FileType::from_path(path) {
-        file = file.set_file_type(kind);
-    }
-    let read = file.read();
-    if let Some(e) = failed.take() {
-        return Err(e);
-    }
-    let Ok(tf) = read else { return Ok(m) };
-    let p = tf.properties();
-    m.duration_ms = p.duration().as_millis() as i64;
-    m.bitrate = p.audio_bitrate().or(p.overall_bitrate()).unwrap_or(0) as i64;
-    m.sample_rate = p.sample_rate().unwrap_or(0) as i64;
-    m.bit_depth = p.bit_depth().map(|b| b as i64);
-    m.channels = p.channels().unwrap_or(0) as i64;
-    if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+    let read = read_tagged(path, opts)?;
+    let of_other;
+    let tag = match &read {
+        Ok(tf) => {
+            let p = tf.properties();
+            m.duration_ms = p.duration().as_millis() as i64;
+            m.bitrate = p.audio_bitrate().or(p.overall_bitrate()).unwrap_or(0) as i64;
+            m.sample_rate = p.sample_rate().unwrap_or(0) as i64;
+            m.bit_depth = p.bit_depth().map(|b| b as i64);
+            m.channels = p.channels().unwrap_or(0) as i64;
+            tf.primary_tag().or_else(|| tf.first_tag())
+        }
+        Err(_) => {
+            let Some((sound, tag)) = with_file(path, |f| other::read(f))? else { return Ok(m) };
+            m.duration_ms = sound.duration_ms;
+            m.bitrate = sound.bitrate;
+            m.sample_rate = sound.sample_rate;
+            m.bit_depth = sound.bit_depth;
+            m.channels = sound.channels;
+            of_other = tag;
+            of_other.as_ref()
+        }
+    };
+    if let Some(tag) = tag {
         // only ID3 has text marked Latin-1 (Vorbis comments, MP4 and APE tags are always Unicode)
         let id3 = matches!(tag.tag_type(), lofty::tag::TagType::Id3v2 | lofty::tag::TagType::Id3v1);
         let fix = |s: &str| -> String {
@@ -370,25 +434,7 @@ fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
     if !m.has_lyrics {
         m.has_lyrics = path.with_extension("lrc").exists();
     }
-    if m.artist.is_empty() {
-        m.artist = if m.album_artist.is_empty() { "[Unknown Artist]".into() } else { m.album_artist.clone() };
-    }
-    if m.album_artist.is_empty() {
-        m.album_artist = if m.compilation { "Various Artists".into() } else { m.artist.clone() };
-    }
-    if m.album.is_empty() {
-        m.album = "[Unknown Album]".into();
-    }
-    if m.album_raw.trim().is_empty() {
-        m.album_raw = m.album.clone();
-    }
-    if m.album_group.trim().is_empty() {
-        m.album_group = if m.compilation {
-            "Various Artists".into()
-        } else {
-            m.artist.clone()
-        };
-    }
+    m.name_the_unknown();
     Ok(m)
 }
 
@@ -575,13 +621,15 @@ pub async fn hold_scans(status: &ScanStatus) -> Option<ScanHold<'_>> {
     None
 }
 
+type Known = (i64, i64, Option<i64>, bool);
+
 /// A connected library, as its folder and the database have it.
 struct Walked<'a> {
     lib_id: i64,
     lib: &'a LibraryConfig,
     files: Vec<FileStat>,
-    /// its songs by their place: (size, time, missing since)
-    known: HashMap<String, (i64, i64, Option<i64>)>,
+    /// its songs by their place: (size, time, missing since, to be read again)
+    known: HashMap<String, Known>,
     /// how many of them were there before this scan
     present_before: usize,
     /// the places of those that aren't any more
@@ -610,14 +658,14 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         }
         let root = lib.path.clone();
         let files = tokio::task::spawn_blocking(move || walk(&root)).await?;
-        let known: HashMap<String, (i64, i64, Option<i64>)> = sqlx::query_as::<_, (String, i64, i64, Option<i64>)>(
-            "SELECT rel_path, size, mtime, missing_since FROM track WHERE library_id = ?",
+        let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, bool)>(
+            "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
         .bind(lib_id)
         .fetch_all(db)
         .await?
         .into_iter()
-        .map(|(r, s, m, x)| (r, (s, m, x)))
+        .map(|(r, s, m, x, again)| (r, (s, m, x, again)))
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
         let seen: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
@@ -640,7 +688,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
 
         let changed: Vec<FileStat> = files
             .iter()
-            .filter(|f| full || known.get(&f.rel).is_none_or(|k| k.0 != f.size || k.1 != f.mtime || k.2.is_some()))
+            .filter(|f| full || known.get(&f.rel).is_none_or(|k| k.0 != f.size || k.1 != f.mtime || k.2.is_some() || k.3))
             .cloned()
             .collect();
         rep.unchanged += files.len() - changed.len();
@@ -849,7 +897,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
             year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
             has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
             rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL",
+            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL, reread=0",
     )
     .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
     .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)

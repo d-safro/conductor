@@ -325,7 +325,7 @@ fn folder_image(dir: &Path) -> Option<PathBuf> {
 }
 
 fn embedded_image(file: &Path) -> Option<Vec<u8>> {
-    let tf = lofty::read_from_path(file).ok()?;
+    let tf = library::read_tagged(file, Default::default()).ok()?.ok()?;
     let mut pics: Vec<&lofty::picture::Picture> = tf.tags().iter().flat_map(|t| t.pictures()).collect();
     pics.sort_by_key(|p| if p.pic_type() == lofty::picture::PictureType::CoverFront { 0 } else { 1 });
     pics.first().map(|p| p.data().to_vec())
@@ -561,7 +561,7 @@ pub fn own_lyrics(file: &std::path::Path) -> Option<String> {
     {
         return Some(s);
     }
-    let tf = lofty::read_from_path(file).ok()?;
+    let tf = library::read_tagged(file, Default::default()).ok()?.ok()?;
     tf.tags().iter().find_map(|t| t.get_string(&ItemKey::Lyrics).map(str::to_string)).filter(|s| !s.trim().is_empty())
 }
 
