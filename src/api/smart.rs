@@ -272,6 +272,17 @@ pub async fn evaluate(st: &AppState, owner: &str, rules: &Value) -> Result<Vec<S
     Ok(q.fetch_all(&st.db).await?)
 }
 
+/// Whether the rules picked the same songs again. A shuffled playlist is in another order each time, and with a limit
+/// it's another draw each time: neither is a change (an app would fetch it again at every look).
+fn same_songs(rules: &Value, before: &[String], after: &[String]) -> bool {
+    if !compile(rules).is_ok_and(|(_, tail, _)| tail.contains("RANDOM()")) {
+        return before == after;
+    }
+    let drawn = |ids: &[String]| rules.get("limit").and_then(Value::as_i64) == Some(ids.len() as i64);
+    let set = |ids: &[String]| ids.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+    (drawn(before) && drawn(after)) || set(before) == set(after)
+}
+
 /// Re-fill a smart playlist's songs when they're older than `max_age` seconds (0: always).
 pub async fn refresh(st: &AppState, pid: &str, max_age: i64) -> Result<()> {
     let row: Option<(String, Option<String>, Option<i64>)> =
@@ -285,7 +296,14 @@ pub async fn refresh(st: &AppState, pid: &str, max_age: i64) -> Result<()> {
     }
     let rules: Value = serde_json::from_str(&rules)?;
     let ids = evaluate(st, &owner, &rules).await?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.db.begin_with("BEGIN IMMEDIATE").await?;
+    let before: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await?;
+    if !same_songs(&rules, &before, &ids) {
+        sqlx::query("UPDATE playlist SET songs_changed_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
+    }
     sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
     for (i, id) in ids.iter().enumerate() {
         sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
@@ -307,6 +325,18 @@ pub const MAX_AGE: i64 = 60;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_new_draw_is_not_a_change() {
+        let ids = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let same = |rules: Value, a: &str, b: &str| same_songs(&rules, &ids(a), &ids(b));
+        assert!(same(json!({"sort": "title"}), "a b", "a b"));
+        assert!(!same(json!({"sort": "title"}), "a b", "b a"));
+        assert!(same(json!({"sort": "random"}), "a b", "b a"));
+        assert!(!same(json!({}), "a b", "b c"));
+        assert!(same(json!({"sort": "random", "limit": 2}), "a b", "c d"));
+        assert!(!same(json!({"sort": "random", "limit": 3}), "a b c", "a b"));
+    }
 
     #[test]
     fn compiles_encore_presets() {

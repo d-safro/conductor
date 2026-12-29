@@ -174,6 +174,7 @@ struct PlaylistRow {
     public: bool,
     created_at: i64,
     updated_at: i64,
+    songs_changed_at: Option<i64>,
     song_count: i64,
     duration_ms: i64,
     cover: Option<String>,
@@ -181,7 +182,7 @@ struct PlaylistRow {
     smart: bool,
 }
 
-const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at,
+const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at, p.songs_changed_at,
     (SELECT COUNT(*) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS song_count,
     (SELECT COALESCE(SUM(t.duration_ms), 0) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS duration_ms,
     (SELECT t.album_id FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id ORDER BY e.position LIMIT 1) AS cover,
@@ -191,7 +192,7 @@ const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.
 fn playlist_json(p: &PlaylistRow) -> Value {
     let mut v = json!({
         "id": p.id, "name": p.name, "comment": p.comment, "owner": p.owner_name, "public": p.public,
-        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at),
+        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at.max(p.songs_changed_at.unwrap_or(0))),
     });
     // a playlist's own picture: the id changes with the playlist, so apps fetch a new picture after a change
     if p.image_path.is_some() {

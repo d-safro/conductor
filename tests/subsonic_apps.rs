@@ -295,6 +295,49 @@ async fn artist_and_album_info_as_xml_apps_read_it() {
 }
 
 #[tokio::test]
+async fn a_smart_playlists_changed_time_moves_with_its_songs() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    s.songs(&["a", "b"]).await;
+    let boss = s.uid("boss").await;
+    for (id, sort) in [("never", "title"), ("mixed", "random")] {
+        sqlx::query("INSERT INTO playlist (id, owner_id, name, created_at, updated_at, image_path, rules_json) VALUES (?, ?, ?, 1000, 1000, 'x.jpg', ?)")
+            .bind(id)
+            .bind(&boss)
+            .bind(id)
+            .bind(json!({ "all": [{ "is": { "playcount": 0 } }], "sort": sort }).to_string())
+            .execute(&s.st.db)
+            .await
+            .unwrap();
+    }
+    // (read again a minute later: re-filled)
+    let read = async |id: &str| {
+        sqlx::query("UPDATE playlist SET evaluated_at = evaluated_at - 61").execute(&s.st.db).await.unwrap();
+        s.ok("boss", "getPlaylist", &[("id", id)]).await["playlist"].clone()
+    };
+    for id in ["never", "mixed"] {
+        let first = read(id).await;
+        assert_eq!(first["songCount"], 3);
+        sqlx::query("UPDATE playlist SET songs_changed_at = 2000 WHERE id = ?").bind(id).execute(&s.st.db).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(read(id).await["changed"], "1970-01-01T00:33:20Z", "{id}: the same songs");
+        }
+    }
+    s.ok("boss", "scrobble", &[("id", "a")]).await;
+    for id in ["never", "mixed"] {
+        let after = read(id).await;
+        assert_eq!(after["songCount"], 2);
+        assert!(after["changed"].as_str().unwrap() > "2026", "{id}: {}", after["changed"]);
+        assert_eq!(after["coverArt"], format!("pl-{id}_3e8"), "its picture didn't change");
+        let listed = s.ok("boss", "getPlaylists", &[]).await;
+        let listed = listed["playlists"]["playlist"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+        assert_eq!(listed["changed"], after["changed"]);
+    }
+}
+
+#[tokio::test]
 async fn sounds_like_fills_up_from_your_own_library() {
     if !have_ffmpeg() {
         return;
