@@ -325,3 +325,53 @@ async fn one_album_gone_from_lidarr_doesnt_stop_the_others() {
     assert_eq!(s.db("SELECT status FROM lidarr_grab WHERE album_id = 2").await, "downloading", "handed over once Lidarr takes it");
     assert_eq!(sl.lock().unwrap().removed, Vec::<String>::new(), "until then slskd still says it's whole");
 }
+
+/// What becomes of an album two of whose files were asked for `hours` ago: (its status, the downloads removed).
+async fn album_after(hours: i64, states: [&str; 2]) -> (String, usize) {
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let ended = db::iso(db::now() - hours * 3600 + 600);
+    let file = |id: &str, name: &str, state: &str, size: usize| json!({ "id": id, "filename": format!(r"M\Gamma\Big\{name}"), "state": state, "size": size, "endedAt": ended });
+    sl.lock().unwrap().transfers = json!([file("a", "01 Aaa.flac", states[0], 7), file("b", "02 Bbb.flac", states[1], 7)]);
+    let lid = serve(|_, _, _| (200, json!({ "id": 7 }))).await;
+    let s = Server::with_slskd(&sl, |c, _| {
+        c.lidarr_url = Some(lid);
+        c.lidarr_api_key = Some("k".into());
+    })
+    .await;
+    // an earlier try's file of the same name, and slskd's name for the new one beside it
+    let complete = s.dir.path().join("complete");
+    std::fs::create_dir_all(complete.join("Big")).unwrap();
+    std::fs::write(complete.join("Big/01 Aaa.flac"), "cut").unwrap();
+    std::fs::write(complete.join("Big/01 Aaa_638712345678901234.flac"), "whole a").unwrap();
+    std::fs::write(complete.join("Big/02 Bbb.flac"), "whole b").unwrap();
+    s.run(&format!(
+        r#"INSERT INTO lidarr_grab (album_id, title, artist, status, slsk_user, files_json, since)
+           VALUES (42, 'Big', 'Gamma', 'downloading', 'peer', '["M\\Gamma\\Big\\01 Aaa.flac","M\\Gamma\\Big\\02 Bbb.flac"]', {})"#,
+        db::now() - hours * 3600 - 60
+    ))
+    .await;
+    let (sls, l) = (requests::slskd(&s.st).unwrap(), lidarr::configured(&s.st).unwrap());
+    lidarr::tick(&s.st, &sls, &l, &mut db::now()).await.unwrap();
+    let status = s.db("SELECT status FROM lidarr_grab WHERE album_id = 42").await;
+    if status == "importing" {
+        let mut there: Vec<String> =
+            std::fs::read_dir(complete.join("Gamma - Big")).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+        there.sort();
+        assert_eq!(there, ["whole a", "whole b"], "the files that came now, not an earlier try's");
+    }
+    assert!(complete.join("Big/01 Aaa.flac").is_file(), "nothing is deleted");
+    let removed = sl.lock().unwrap().removed.len();
+    (status, removed)
+}
+
+#[tokio::test]
+async fn an_album_still_arriving_or_whole_isnt_given_up() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (whole, arriving, waits) = ("Completed, Succeeded", "InProgress", "Queued, Remotely");
+    assert_eq!(album_after(7, [whole, arriving]).await, ("downloading".into(), 0), "still arriving after six hours");
+    assert_eq!(album_after(7, [whole, whole]).await, ("importing".into(), 2), "whole, looked at late");
+    assert_eq!(album_after(5, [whole, waits]).await, ("downloading".into(), 0));
+    assert_eq!(album_after(7, [whole, waits]).await, ("retry".into(), 2), "nothing more came in six hours");
+}

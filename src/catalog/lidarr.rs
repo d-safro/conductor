@@ -246,19 +246,19 @@ async fn forget(st: &AppState, g: &Grab) -> Result<()> {
     Ok(())
 }
 
+/// slskd's downloads: (person, file) → what it says of it.
+type Transfers = HashMap<(String, String), Value>;
+
 /// Downloads that finished → one folder, handed to Lidarr; imports that finished → done (or try someone else).
 async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
     let Some(downloads) = st.cfg.slskd_downloads.clone() else { return Ok(()) };
     let transfers = sl.get("/transfers/downloads").await?;
-    let mut state: HashMap<(String, String), (String, String)> = HashMap::new(); // (user, file) → (state, id)
+    let mut state: Transfers = HashMap::new();
     for u in transfers.as_array().into_iter().flatten() {
         let user = u["username"].as_str().unwrap_or("").to_string();
         for d in u["directories"].as_array().into_iter().flatten() {
             for f in d["files"].as_array().into_iter().flatten() {
-                state.insert(
-                    (user.clone(), f["filename"].as_str().unwrap_or("").to_string()),
-                    (f["state"].as_str().unwrap_or("").to_string(), f["id"].as_str().unwrap_or("").to_string()),
-                );
+                state.insert((user.clone(), f["filename"].as_str().unwrap_or("").to_string()), f.clone());
             }
         }
     }
@@ -273,44 +273,51 @@ async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
     Ok(())
 }
 
+/// These downloads go from slskd's list (one still under way is stopped).
+async fn remove(sl: &Slskd, user: &str, files: &[Option<&Value>]) {
+    for f in files.iter().flatten() {
+        let id = f["id"].as_str().unwrap_or("");
+        let path = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(id));
+        let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
+    }
+}
+
 async fn follow_one(
     st: &AppState,
     sl: &Slskd,
     lid: &Lidarr,
     downloads: &Path,
-    state: &HashMap<(String, String), (String, String)>,
+    state: &Transfers,
     g: &Grab,
 ) -> Result<()> {
     let user = g.slsk_user.clone().unwrap_or_default();
     if g.status == "downloading" {
         let files = g.files();
-        let states: Vec<Option<&(String, String)>> = files.iter().map(|f| state.get(&(user.clone(), f.clone()))).collect();
-        let bad = |s: &str| ["Errored", "Rejected", "TimedOut", "Cancelled", "Aborted"].iter().any(|x| s.contains(x));
-        if states.iter().any(|s| s.is_some_and(|(st, _)| bad(st)))
-            || (now() - g.since > 6 * 3600)
+        let states: Vec<Option<&Value>> = files.iter().map(|f| state.get(&(user.clone(), f.clone()))).collect();
+        let any = |words: &[&str]| states.iter().flatten().any(|f| words.iter().any(|w| f["state"].as_str().unwrap_or("").contains(w)));
+        let whole = states.iter().all(|f| f.is_some_and(|f| f["state"].as_str().unwrap_or("").contains("Succeeded")));
+        // when something of it last came: six hours after that (none of it arriving now), nothing more is waited for
+        let ended = states.iter().flatten().filter_map(|f| f["endedAt"].as_str().and_then(crate::db::parse_iso)).max();
+        let last = ended.unwrap_or(0).max(g.since);
+        if any(&["Errored", "Rejected", "TimedOut", "Cancelled", "Aborted"])
+            || (now() - last > 6 * 3600 && !whole && !any(&["InProgress", "Initializing"]))
             || (now() - g.since > 600 && states.iter().all(|s| s.is_none()))
         {
-            for (_, id) in states.iter().flatten() {
-                let _ = sl
-                    .call(
-                        reqwest::Method::DELETE,
-                        &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(id)),
-                        None,
-                    )
-                    .await;
-            }
+            remove(sl, &user, &states).await;
             fail(st, g, "the download didn't finish").await?;
             return Ok(());
         }
-        if !states.iter().all(|s| s.is_some_and(|(st, _)| st.contains("Succeeded"))) {
+        if !whole {
             return Ok(());
         }
         // all here: one folder named "<Artist> - <Album>"
         let dir_name = safe(&format!("{} - {}", g.artist, g.title));
         let dst = downloads.join(&dir_name);
         tokio::fs::create_dir_all(&dst).await?;
-        for f in &files {
-            if let Some(src) = locate(downloads, f, 0).filter(|p| !p.starts_with(&dst)) {
+        for (f, s) in files.iter().zip(&states) {
+            // (by its size too: an earlier try's file of that name may still be there)
+            let size = s.and_then(|s| s["size"].as_u64()).unwrap_or(0);
+            if let Some(src) = locate(downloads, f, size).filter(|p| !p.starts_with(&dst)) {
                 let name = src.file_name().map(|n| n.to_os_string()).unwrap_or_default();
                 if tokio::fs::rename(&src, dst.join(&name)).await.is_err() {
                     tokio::fs::copy(&src, dst.join(&name)).await?;
@@ -332,15 +339,7 @@ async fn follow_one(
             .execute(&st.db)
             .await?;
         // (only now: had Lidarr not taken it, they'd say next time that it's whole)
-        for s in states.iter().flatten() {
-            let _ = sl
-                .call(
-                    reqwest::Method::DELETE,
-                    &format!("/transfers/downloads/{}/{}?remove=true", urlencode(&user), urlencode(&s.1)),
-                    None,
-                )
-                .await;
-        }
+        remove(sl, &user, &states).await;
         info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: downloaded, Lidarr is importing it");
     } else {
         if let Some(cid) = g.command_id {
