@@ -6090,6 +6090,26 @@ async fn web_apps_from_elsewhere_can_use_the_api() {
     assert_eq!(pre.headers()["access-control-allow-origin"], "*");
     let r = s.http.get(s.url("ping", &[])).header("origin", "http://player.example").send().await.unwrap();
     assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    // live updates that broke off are picked up where they were; smart playlists and playlist pictures have calls
+    // outside /rest: the browser asks first whether each may be sent as the app sends it
+    let list = s.ok("createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    let may = async |path: &str, method: &str, head: &str| {
+        let r = s.http.request(reqwest::Method::OPTIONS, format!("{}{path}", s.base)).header("origin", "http://player.example");
+        let r = r.header("access-control-request-method", method).header("access-control-request-headers", head).send().await.unwrap();
+        let says = |k: &str| r.headers().get(k).map(|v| v.to_str().unwrap().to_lowercase()).unwrap_or_default();
+        let named = |k: &str, v: &str| says(k).split(',').any(|x| x.trim() == v);
+        says("access-control-allow-origin") == "*" && named("access-control-allow-methods", &method.to_lowercase()) && named("access-control-allow-headers", head)
+    };
+    assert!(may("/rest/eventStream", "POST", "last-event-id").await, "live updates stop for good at the first break");
+    let (one, image) = (format!("/api/playlist/{list}"), format!("/api/playlist/{list}/image"));
+    let token = "x-nd-authorization";
+    for (path, method, head) in [("/auth/login", "POST", "content-type"), ("/api/playlist", "POST", token), (&one, "GET", token), (&one, "PUT", token), (&image, "POST", token), (&image, "DELETE", token)] {
+        assert!(may(path, method, head).await, "{method} {path}");
+    }
+    let r = s.http.get(format!("{}{one}", s.base)).header("origin", "http://player.example").send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers().get("access-control-allow-origin").is_some()), (401, true));
+    // nothing else opens with them
+    assert!(!may(&one, "DELETE", token).await && !may("/admin/api/login", "POST", "content-type").await);
     // the admin page (signed in with a cookie) keeps the same-address rule
     let a = s.http.get(format!("{}/admin/api/status", s.base)).header("origin", "http://player.example").send().await.unwrap();
     assert!(a.headers().get("access-control-allow-origin").is_none());

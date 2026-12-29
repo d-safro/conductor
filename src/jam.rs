@@ -71,32 +71,33 @@ pub fn router(st: Shared) -> Router {
 
 /// Jams survive a restart (the app sends its queue again); guests and commands don't.
 pub async fn load(st: &AppState) {
-    let rows: Vec<(String, String, String, i64)> =
-        sqlx::query_as("SELECT token, owner_id, host_name, seen_at FROM jam").fetch_all(&st.db).await.unwrap_or_default();
+    let rows: Vec<(String, String, String, i64, bool, String)> =
+        sqlx::query_as("SELECT token, owner_id, host_name, seen_at, listen, host_device FROM jam").fetch_all(&st.db).await.unwrap_or_default();
     let mut g = st.live.lock();
-    for (token, owner_id, host_name, seen) in rows {
+    for (token, owner_id, host_name, seen, listen, host_device) in rows {
         if now_ms() - seen < LIFETIME_MS {
-            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, seq: live::first_seq(), ..Default::default() });
+            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, host_device, seen_ms: seen, listen, seq: live::first_seq(), ..Default::default() });
         }
     }
 }
 
 pub async fn save(st: &AppState) {
-    let rows: Vec<(String, String, String, i64)> = {
+    let rows: Vec<(String, String, String, i64, bool, String)> = {
         let mut g = st.live.lock();
-        let n = now_ms();
-        g.jams.retain(|_, j| n - j.seen_ms < LIFETIME_MS);
-        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms)).collect()
+        end_forgotten(&mut g);
+        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms, j.listen, j.host_device.clone())).collect()
     };
     let Ok(mut tx) = st.db.begin().await else { return };
     let _ = sqlx::query("DELETE FROM jam").execute(&mut *tx).await;
-    for (t, o, h, s) in rows {
-        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at) VALUES (?, ?, ?, ?, ?)")
+    for (t, o, h, s, l, d) in rows {
+        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at, listen, host_device) VALUES (?, ?, ?, ?, ?, ?, ?)")
             .bind(t)
             .bind(o)
             .bind(h)
             .bind(db::now())
             .bind(s)
+            .bind(l)
+            .bind(d)
             .execute(&mut *tx)
             .await;
     }
@@ -115,9 +116,17 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": msg }))).into_response()
 }
 
+/// Ends the Jams whose host's app wasn't heard from for `LIFETIME_MS` (it went away without End).
+pub(crate) fn end_forgotten(g: &mut live::Inner) {
+    let n = now_ms();
+    g.jams.retain(|_, j| n - j.seen_ms < LIFETIME_MS);
+}
+
 /// Is there such a Jam? (and touch nothing else)
 fn exists(st: &AppState, token: &str) -> bool {
-    token_ok(token) && st.live.lock().jams.contains_key(token)
+    let mut g = st.live.lock();
+    end_forgotten(&mut g);
+    token_ok(token) && g.jams.contains_key(token)
 }
 
 /// Who's asking, for the rate limits. X-Forwarded-For counts only when the connection comes from a proxy on this
@@ -153,21 +162,38 @@ pub fn asker(cfg: &crate::config::Config, h: &HeaderMap, peer: SocketAddr) -> cr
 }
 
 /// Something happened in the Jam of `owner` (a guest's command, a new guest): the host's jamPoll and event stream.
-fn jam_changed(st: &AppState, owner: &str) {
+pub(crate) fn jam_changed(st: &AppState, owner: &str) {
     st.live.publish("jam", live::Audience::User(owner.to_string()), json!({}));
 }
 
-/// At most `n` requests a minute from one address to one Jam.
+/// At most `n` requests a minute from one address to one Jam (one that's refused doesn't count).
 fn limited(st: &AppState, token: &str, ip: &str, n: usize) -> bool {
     let now = now_ms();
     let mut g = st.live.lock();
     let Some(j) = g.jams.get_mut(token) else { return false };
-    let hits = j.hits.entry(ip.to_string()).or_default();
-    hits.retain(|t| now - t < 60_000);
-    hits.push(now);
-    let over = hits.len() > n;
+    let over = over_limit(j.hits.entry(ip.to_string()).or_default(), now, n);
     trim_hits(&mut j.hits, now, 500);
     over
+}
+
+/// Searches and changes a minute from one address, all friends there together: behind a proxy in Docker, or on one
+/// Wi-Fi, a whole party has the same one. Each friend has a smaller share of it, by the id their page gives itself (a
+/// page that gives none shares one with the others that don't).
+pub(crate) const PER_ADDRESS: usize = 300;
+
+/// Counts a request among those of the last minute, unless there were `n` already.
+pub(crate) fn over_limit(hits: &mut Vec<i64>, now: i64, n: usize) -> bool {
+    hits.retain(|t| now - t < 60_000);
+    if hits.len() >= n {
+        return true;
+    }
+    hits.push(now);
+    false
+}
+
+/// Who a friend is for the limits: their address, and the id their page gives itself.
+pub(crate) fn friend_at(ip: &str, guest: &str) -> String {
+    format!("{ip} guest {}", guest.chars().take(40).collect::<String>())
 }
 
 /// Keeps a table of requests a minute to about `cap` entries: past it, those not heard from in a minute go, then
@@ -319,6 +345,7 @@ async fn events(
             let now = now_ms();
             let news = {
                 let mut g = st.live.lock();
+                end_forgotten(&mut g);
                 match g.jams.get_mut(&token) {
                     None => None,
                     Some(j) => {
@@ -383,6 +410,9 @@ async fn stream(
 ) -> Response {
     if !token_ok(&token) || !id_ok(&id) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if !exists(&st, &token) {
+        return err(StatusCode::GONE, "This Jam has ended");
     }
     let allowed = st.live.lock().jams.get(&token).map(|j| (j.listen, j.may_stream(&id)));
     match allowed {
@@ -490,6 +520,8 @@ async fn here(
 #[serde(default)]
 struct SearchQ {
     q: String,
+    /// the asking friend's guest id
+    g: String,
 }
 
 async fn search(
@@ -502,11 +534,12 @@ async fn search(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 40) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&st, &token, &ip, PER_ADDRESS) || limited(&st, &token, &friend_at(&ip, &q.g), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
-    if text.chars().count() < 2 {
+    if text.is_empty() {
         return Json(json!({ "songs": [] })).into_response();
     }
     let owner = st.live.lock().jams.get(&token).map(|j| j.owner_id.clone()).unwrap_or_default();
@@ -551,7 +584,7 @@ struct CoverQ {
 }
 
 async fn cover(State(st): State<Shared>, Path((token, id)): Path<(String, String)>, Query(q): Query<CoverQ>) -> Response {
-    let allowed = token_ok(&token) && st.live.lock().jams.get(&token).is_some_and(|j| j.covers.contains(&id));
+    let allowed = exists(&st, &token) && st.live.lock().jams.get(&token).is_some_and(|j| j.covers.contains(&id));
     if !allowed || id.len() > 80 || !id.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -578,7 +611,8 @@ async fn action(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 60) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&st, &token, &ip, PER_ADDRESS) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 8192 {
@@ -587,6 +621,9 @@ async fn action(
     let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(if body.is_empty() { b"{}" } else { &body }) else {
         return err(StatusCode::BAD_REQUEST, "Bad request");
     };
+    if limited(&st, &token, &friend_at(&ip, b.get("g").and_then(Value::as_str).unwrap_or("")), 60) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
     let by: String =
         b.get("by").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("A guest").chars().take(30).collect();
     let sid = b.get("id").map(|v| match v {

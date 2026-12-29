@@ -82,10 +82,11 @@ pub async fn device_hello(c: &Ctx) -> Result<Reply, ApiError> {
         let kind = c.p.get("kind").unwrap_or("phone");
         d.kind = if ["phone", "computer", "tablet"].contains(&kind) { kind.into() } else { "phone".into() };
         d.client = clean(Some(&c.client), 40);
-        if let Some(s) = state {
+        d.seen_ms = now_ms();
+        if let Some(mut s) = state {
+            s.insert("at".into(), d.seen_ms.into()); // (as in device_state: a playing song's place counts on from then)
             d.state = s;
         }
-        d.seen_ms = now_ms();
         listing(&mut g, &c.user.id)
     };
     devices_changed(c, id);
@@ -690,6 +691,26 @@ fn jam_gone() -> ApiError {
     ApiError::new(70, "This Jam has ended")
 }
 
+/// What stands for the device of an app that doesn't say which one it is (an older Encore).
+const SOME_DEVICE: &str = "-";
+
+/// The device a call about a Jam comes from.
+fn jam_device(c: &Ctx) -> &str {
+    c.p.get("id").filter(|id| device_id_ok(id)).unwrap_or(SOME_DEVICE)
+}
+
+/// The user's Jam `token`, if it's on the device that asks. One whose device isn't known (started by an app that didn't
+/// say, or before the server kept it) is on the first that says which it is.
+fn jam_on<'a>(g: &'a mut live::Inner, c: &Ctx, token: &str) -> Option<&'a mut live::Jam> {
+    crate::jam::end_forgotten(g);
+    let device = jam_device(c);
+    let j = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id)?;
+    if j.host_device.is_empty() && device != SOME_DEVICE {
+        j.host_device = device.into();
+    }
+    (j.host_device == device || j.host_device.is_empty()).then_some(j)
+}
+
 pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
     let Some(base) = c.st.cfg.jam_public_url.clone().filter(|u| !u.is_empty()) else {
         return Err(ApiError::new(0, "Jam isn't set up on the server yet (jam_public_url)"));
@@ -697,24 +718,44 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
     let host = Some(clean(c.p.get("name"), 40)).filter(|s| !s.is_empty()).unwrap_or_else(|| c.user.name.clone());
     // guests hear the music on their own devices: the host's choice, said when starting (or again, to change it)
     let listen = c.p.bool("listen");
-    let (token, listen) = {
+    let device = jam_device(c);
+    let (token, listen, moved) = {
         let mut g = c.st.live.lock();
+        crate::jam::end_forgotten(&mut g);
+        if let Some(t) = c.p.get("token") {
+            // about the Jam this device has, not a new start: it isn't taken back from the device it went on on
+            jam_on(&mut g, c, t).ok_or_else(jam_gone)?;
+        }
         let existing = g.jams.values().find(|j| j.owner_id == c.user.id).map(|j| j.token.clone()); // one Jam per account
         let token = existing.unwrap_or_else(|| format!("{}{}", db::random_id(), &db::random_id()[..8]));
         let j = g.jams.entry(token.clone()).or_insert_with(|| live::Jam {
             token: token.clone(),
             owner_id: c.user.id.clone(),
             host_name: host.clone(),
+            host_device: Some(device).filter(|d| *d != SOME_DEVICE).unwrap_or("").into(),
             seq: live::first_seq(),
             ..Default::default()
         });
+        // started on another device: it goes on there, with the same link, and is over on the one before (which hears
+        // so when it next says or asks something). What friends did was for that one's queue.
+        let moved = j.host_device != device && !(j.host_device.is_empty() && device == SOME_DEVICE);
+        if moved {
+            j.host_device = device.into();
+            j.cmds.clear();
+            if let Some(p) = j.state.get_mut("play").and_then(Value::as_object_mut) {
+                p.insert("n".into(), 0.into()); // (its playheads count from 1: see said_earlier)
+            }
+        }
         j.seen_ms = now_ms();
         if let Some(l) = listen.filter(|l| *l != j.listen) {
             j.listen = l;
             j.rev += 1;
         }
-        (token, j.listen)
+        (token, j.listen, moved)
     };
+    if moved {
+        crate::jam::jam_changed(&c.st, &c.user.id);
+    }
     c.st.live.bump(); // (guests already on the page hear that they may listen, or no longer)
     crate::jam::save(&c.st).await;
     ok(json!({ "jam": { "token": token, "url": format!("{}/jam/{token}", base.trim_end_matches('/')), "listen": listen, "now": now_ms() } }))
@@ -724,7 +765,10 @@ pub async fn jam_end(c: &Ctx) -> Result<Reply, ApiError> {
     let token = c.p.get("token").unwrap_or("").to_string();
     {
         let mut g = c.st.live.lock();
-        if g.jams.get(&token).is_some_and(|j| j.owner_id == c.user.id) {
+        // (from a device it's no longer on, it's over there already)
+        let device = jam_device(c);
+        let here = |j: &live::Jam| device == SOME_DEVICE || j.host_device.is_empty() || j.host_device == device;
+        if g.jams.get(&token).is_some_and(|j| j.owner_id == c.user.id && here(j)) {
             g.jams.remove(&token);
         }
     }
@@ -739,6 +783,15 @@ pub async fn jam_time(_c: &Ctx) -> Result<Reply, ApiError> {
     ok(json!({ "jam": { "now": now_ms() } }))
 }
 
+/// Whether the host's app said `new` before `cur`, the state it's to replace: two sent at once can arrive the other way
+/// round. Told by both the playhead's number (`n`) and its time: an app that was opened again counts from 1 again, and
+/// one that knows the server's clock better by now may say a time a little earlier.
+fn said_earlier(new: &Map<String, Value>, cur: &Map<String, Value>) -> bool {
+    let play = |s: &Map<String, Value>, k: &str| s.get("play").and_then(|p| p.get(k)).and_then(Value::as_i64);
+    let before = |k: &str| matches!((play(new, k), play(cur, k)), (Some(a), Some(b)) if a < b);
+    before("n") && before("at")
+}
+
 pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     let token = c.p.get("token").unwrap_or("");
     let mut state = json_param(c, "state").and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -749,33 +802,41 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         let at = play.get("at").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(now);
         play.insert("at".into(), at.min(now + 250).into());
     }
-    let mut g = c.st.live.lock();
-    let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
-    let mut songs: Vec<&Value> = vec![];
-    if let Some(n) = state.get("now") {
-        songs.push(n);
-    }
-    if let Some(Value::Array(q)) = state.get("queue") {
-        songs.extend(q.iter());
-    }
-    for s in songs {
-        if let Some(cv) = s.get("cover").and_then(Value::as_str) {
-            j.covers.insert(cv.to_string());
+    let turned = {
+        let mut g = c.st.live.lock();
+        let Some(j) = jam_on(&mut g, c, token) else { return Err(jam_gone()) };
+        j.seen_ms = now;
+        if said_earlier(&state, &j.state) {
+            return ok(json!({ "jam": { "now": now } }));
         }
-    }
-    if j.covers.len() > 6000 {
-        j.covers.clear();
-    }
-    // said again with every state, so a server that restarted (and kept the Jam, not this) knows
-    if let Some(l) = state.get("listen").and_then(Value::as_bool) {
-        j.listen = l;
-    }
-    j.state = state;
-    j.allow_streams();
-    j.rev += 1;
-    j.seen_ms = now;
-    drop(g);
+        let mut songs: Vec<&Value> = vec![];
+        if let Some(n) = state.get("now") {
+            songs.push(n);
+        }
+        if let Some(Value::Array(q)) = state.get("queue") {
+            songs.extend(q.iter());
+        }
+        for s in songs {
+            if let Some(cv) = s.get("cover").and_then(Value::as_str) {
+                j.covers.insert(cv.to_string());
+            }
+        }
+        if j.covers.len() > 6000 {
+            j.covers.clear();
+        }
+        // said again with every state, so a server that restarted (and kept the Jam, not this) knows
+        let listen = state.get("listen").and_then(Value::as_bool).unwrap_or(j.listen);
+        let turned = listen != j.listen;
+        j.listen = listen;
+        j.state = state;
+        j.allow_streams();
+        j.rev += 1;
+        turned
+    };
     c.st.live.bump(); // the guests' live streams send it on at once
+    if turned {
+        crate::jam::save(&c.st).await;
+    }
     ok(json!({ "jam": { "now": now } }))
 }
 
@@ -785,11 +846,10 @@ pub async fn jam_poll(c: &Ctx) -> Result<Reply, ApiError> {
     let wait = c.p.int("wait").unwrap_or(20).clamp(0, 25) as u64;
     // the people as the app last had them (`peopleRev` of an earlier answer): the wait ends when they change too
     let people = c.p.int("people");
-    let owner = c.user.id.clone();
     let out =
         c.st.live
             .wait(wait, |g, last| {
-                let Some(j) = g.jams.get_mut(&token).filter(|j| j.owner_id == owner) else { return Some(None) };
+                let Some(j) = jam_on(g, c, &token) else { return Some(None) };
                 let now = now_ms();
                 j.seen_ms = now;
                 let new = j.commands_after(ack);

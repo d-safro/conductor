@@ -30,11 +30,13 @@ use std::sync::Mutex;
 use crate::{
     api::{ApiError, Ctx, Reply, Shared, media, ok},
     db::{self, now},
+    jam::{PER_ADDRESS, client_ip, friend_at},
 };
 
 const PAGE: &str = include_str!("../web/collab/index.html");
 const LIFETIME: i64 = 30 * 86400;
-const MAX_SONGS: usize = 500;
+/// Songs in the playlist that friends put there through its link (the owner's own don't count: it may be a long list).
+const MAX_SONGS: i64 = 500;
 /// (its own script by hash: crate::page)
 fn csp() -> &'static str {
     static C: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::page::csp(PAGE, CSP));
@@ -183,13 +185,11 @@ fn ended() -> Response {
     err(StatusCode::GONE, "This link has been stopped")
 }
 
+/// (as in Ensemble: see `jam::PER_ADDRESS`)
 fn limited(token: &str, ip: &str, n: usize) -> bool {
     let now = db::now_ms();
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let hits = g.hits.entry((token.to_string(), ip.to_string())).or_default();
-    hits.retain(|t| now - t < 60_000);
-    hits.push(now);
-    let over = hits.len() > n;
+    let over = crate::jam::over_limit(g.hits.entry((token.to_string(), ip.to_string())).or_default(), now, n);
     crate::jam::trim_hits(&mut g.hits, now, 2000);
     over
 }
@@ -281,6 +281,8 @@ async fn state(State(st): State<Shared>, Path(token): Path<String>, Query(q): Qu
 #[serde(default)]
 struct SearchQ {
     q: String,
+    /// the asking friend's guest id
+    g: String,
 }
 
 async fn search(
@@ -293,11 +295,12 @@ async fn search(
     let Some((_, owner)) = live(&st.db, &token).await else {
         return ended();
     };
-    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 40) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&token, &ip, PER_ADDRESS) || limited(&token, &friend_at(&ip, &q.g), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
-    let songs = if text.chars().count() >= 2 { crate::jam::find_songs(&st, &owner, &text, 25).await } else { vec![] };
+    let songs = if !text.is_empty() { crate::jam::find_songs(&st, &owner, &text, 25).await } else { vec![] };
     show_covers(&token, songs.iter().filter_map(|s| s["cover"].as_str()));
     (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "songs": songs }))).into_response()
 }
@@ -353,7 +356,8 @@ async fn action(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some((pid, owner)) = live(&st.db, &token).await else { return ended() };
-    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 30) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&token, &ip, PER_ADDRESS) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 4096 {
@@ -371,6 +375,9 @@ async fn action(
     };
     let by = Some(text("by", 30)).filter(|s| !s.is_empty()).unwrap_or_else(|| "A friend".into());
     let guest = text("guest", 40);
+    if limited(&token, &friend_at(&ip, &guest), 30) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
     let sid = text("id", 80);
     let ids: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
         .bind(&pid)
@@ -390,11 +397,20 @@ async fn action(
         if known == 0 {
             return err(StatusCode::BAD_REQUEST, "Unknown song");
         }
-        if ids.len() >= MAX_SONGS {
-            return err(StatusCode::CONFLICT, "The playlist is full");
-        }
         if ids.contains(&sid) {
             return Json(json!({ "ok": true, "already": true })).into_response();
+        }
+        let theirs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT track_id) FROM playlist_share_add WHERE token = ?
+             AND track_id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)",
+        )
+        .bind(&token)
+        .bind(&pid)
+        .fetch_one(&st.db)
+        .await
+        .unwrap_or(0);
+        if theirs >= MAX_SONGS {
+            return err(StatusCode::CONFLICT, "Friends have added as many songs as this link allows");
         }
         let r = sqlx::query(
             "INSERT INTO playlist_entry (playlist_id, position, track_id)

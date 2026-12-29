@@ -174,7 +174,7 @@ The detailed list. The [README](../README.md) has the short version.
   (`ignoreTagProblems`). In Podium's "Fix details" tab and in Encore. Every app hears `songsChanged`.
 - **Chorus** (collaborative playlists): `playlistShareStart/End`, `playlistShares`; friends open the link (on the Jam
   listener, `/jam/pl/<token>`), search your library and add songs to the real playlist; they can take out only
-  their own. Links last 30 days.
+  their own. Links last 30 days, and take up to 500 songs from friends, however long the playlist is.
 - **Repertoire**, your mixes (`getMixes`, `setMix`, `refreshMix`; per user, as real playlists): Discover Weekly (Mondays: 30
   songs you don't have, fetched on trial for a week), Release Radar (Fridays: new releases from followed and top
   artists), Daily Mix 1–6 (your library around your top artists, ~30% new to you), Daylist (what you play at this
@@ -191,7 +191,8 @@ The detailed list. The [README](../README.md) has the short version.
   `info.jsonl` (`mixinfo_dir`); songs not measured yet are put first in its `wanted.txt`.
 - **Ensemble** (Jam): `jamStart/State/Poll/End` for the app; the guest page on its own listener (`jam_listen`, default
   127.0.0.1:4535: nothing else is served there), with rate limits and covers only from the queue or guests' searches.
-  Set `jam_public_url` to the address guests open (e.g. through Tailscale Funnel).
+  Set `jam_public_url` to the address guests open (e.g. through Tailscale Funnel). One per account: started on
+  another of your devices, it goes on there with the same link; 12 hours without a word from the app and it's over.
   **Listening along** (the host's choice, `jamStart` `listen`): guests hear the music on their own devices, in time
   with the host. The host's app sends a playhead (a position and the server's time it was that, `jamTime`); the page
   asks the server's clock (`/jam/<token>/time`), plays the song itself (`/jam/<token>/stream/<id>`: the playing
