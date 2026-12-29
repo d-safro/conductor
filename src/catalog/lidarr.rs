@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use super::{
-    acquire::{Slskd, artist_in, locate, search, urlencode},
+    acquire::{Slskd, artist_in, locate, off_the_list, search, urlencode},
     text::{clean_album, clean_title, norm, ratio, translit},
 };
 use crate::{api::AppState, db::now};
@@ -273,15 +273,6 @@ async fn follow(st: &AppState, sl: &Slskd, lid: &Lidarr) -> Result<()> {
     Ok(())
 }
 
-/// These downloads go from slskd's list (one still under way is stopped).
-async fn remove(sl: &Slskd, user: &str, files: &[Option<&Value>]) {
-    for f in files.iter().flatten() {
-        let id = f["id"].as_str().unwrap_or("");
-        let path = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(id));
-        let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
-    }
-}
-
 async fn follow_one(
     st: &AppState,
     sl: &Slskd,
@@ -303,7 +294,9 @@ async fn follow_one(
             || (now() - last > 6 * 3600 && !whole && !any(&["InProgress", "Initializing"]))
             || (now() - g.since > 600 && states.iter().all(|s| s.is_none()))
         {
-            remove(sl, &user, &states).await;
+            for f in states.iter().flatten() {
+                off_the_list(sl, &user, f).await;
+            }
             fail(st, g, "the download didn't finish").await?;
             return Ok(());
         }
@@ -339,7 +332,9 @@ async fn follow_one(
             .execute(&st.db)
             .await?;
         // (only now: had Lidarr not taken it, they'd say next time that it's whole)
-        remove(sl, &user, &states).await;
+        for f in states.iter().flatten() {
+            off_the_list(sl, &user, f).await;
+        }
         info!(album = %format!("{} - {}", g.artist, g.title), "Lidarr album: downloaded, Lidarr is importing it");
     } else {
         if let Some(cid) = g.command_id {

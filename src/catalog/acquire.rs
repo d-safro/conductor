@@ -420,9 +420,10 @@ pub(crate) fn stop(st: &AppState, downloads: impl IntoIterator<Item = (String, S
     });
 }
 
-/// Take a download that brought nothing off slskd's list, stopping it if it's still under way. slskd only stops
-/// such a one, and lets go of it once it has stopped: it's told again a moment later.
-async fn off_the_list(sl: &Slskd, user: &str, f: &Value) {
+/// Take a download that's over, or not wanted any more, off slskd's list (which keeps each until it's told), stopping
+/// it if it's still under way. slskd only stops such a one, and lets go of it once it has stopped: it's told again a
+/// moment later.
+pub(crate) async fn off_the_list(sl: &Slskd, user: &str, f: &Value) {
     let path = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(f["id"].as_str().unwrap_or("")));
     let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
     if !f["state"].as_str().unwrap_or("").contains("Completed") {
@@ -619,9 +620,7 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
                         .bind(&r.key)
                         .execute(&st.db)
                         .await?;
-                    if !state.contains("Completed") {
-                        let _ = sl.call(reqwest::Method::DELETE, &remove, None).await;
-                    }
+                    off_the_list(sl, user, f).await;
                 }
             }
         }
@@ -1327,9 +1326,7 @@ async fn upgrade_transfer(st: &AppState, sl: &Slskd, u: &Upgrade, f: &Value) -> 
         || (now() - u.up_since.unwrap_or(0) > 6 * 3600 && state.contains("Queued"))
     {
         upgrade_over(st, &u.req.key, "the download didn't come").await?;
-        if !state.contains("Completed") {
-            let _ = sl.call(reqwest::Method::DELETE, &remove, None).await;
-        }
+        off_the_list(sl, &user, f).await;
     }
     Ok(())
 }

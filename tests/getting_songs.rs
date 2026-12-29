@@ -579,3 +579,30 @@ async fn retried_on_its_way_from_soulseek() {
     until("slskd is told to stop", async || sl.lock().unwrap().removed.contains(&"peer/t81".into())).await;
     assert_eq!(s.db("SELECT status FROM request").await, "retry");
 }
+
+// ───────────── slskd's list ─────────────
+
+#[tokio::test]
+async fn failed_downloads_leave_slskds_list() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let failed = ["Errored", "Rejected", "TimedOut", "Cancelled", "Aborted"];
+    let file = |(i, how): (usize, &&str)| json!({ "id": format!("t{i}"), "filename": format!(r"M\Song{i}.flac"), "state": format!("Completed, {how}"), "size": 9 });
+    sl.lock().unwrap().transfers = failed.iter().enumerate().map(file).collect();
+    // one that waits in a queue too long is over only a moment after it's stopped
+    sl.lock().unwrap().transfers.as_array_mut().unwrap().push(json!({ "id": "t9", "filename": r"M\Song9.flac", "state": "Queued, Remotely", "size": 9 }));
+    // and a download of the user's own in slskd, that failed too
+    sl.lock().unwrap().transfers.as_array_mut().unwrap().push(json!({ "id": "theirs", "filename": r"M\Else.flac", "state": "Completed, Errored", "size": 9 }));
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    for n in [0, 1, 2, 3, 4, 9] {
+        s.ask(n, 1).await;
+    }
+    s.run(&format!(r"UPDATE request SET status = 'queued', slsk_user = 'peer', slsk_file = 'M\' || title || '.flac', since = {}", db::now() - 7 * 3600)).await;
+    s.work();
+    until("they're taken off its list", async || sl.lock().unwrap().removed.len() >= 7).await;
+    let mut removed = sl.lock().unwrap().removed.clone();
+    removed.sort();
+    assert_eq!(removed, ["peer/t0", "peer/t1", "peer/t2", "peer/t3", "peer/t4", "peer/t9", "peer/t9"]);
+}
