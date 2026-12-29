@@ -425,3 +425,22 @@ async fn a_saved_queue_keeps_its_place_when_a_song_is_removed() {
         assert_eq!(at, want.map(|i: usize| json!(ids[i])), "at {place}, {remove:?} removed: {r}");
     }
 }
+
+#[tokio::test]
+async fn plays_handed_in_together_keep_their_own_times() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |c| c.catalog = true).await;
+    s.songs(&["a", "b", "c"]).await;
+    // the first and third are ⬇ songs: one isn't here, the other has arrived (as "c") since the app saw it
+    sqlx::query("INSERT INTO request (key, title, artists_json, status, asked_at, local_id) VALUES ('dz-t-2', 'c', '[\"Alpha\"]', 'done', 1, 'c')")
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    let ids = [("id", "dz-t-1"), ("id", "a"), ("id", "dz-t-2"), ("id", "b")];
+    let times = [("time", "1700000000000"), ("time", "1700000300000"), ("time", "1700000600000"), ("time", "1700000900000")];
+    s.ok("boss", "scrobble", &[ids, times].concat()).await;
+    let plays: Vec<(String, i64)> = sqlx::query_as("SELECT track_id, played_at FROM play ORDER BY track_id").fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(plays, [("a".to_string(), 1700000300), ("b".to_string(), 1700000900), ("c".to_string(), 1700000600)]);
+}

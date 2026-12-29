@@ -498,6 +498,9 @@ async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
 /// Playing a ⬇ song: if you have it after all, the play counts for your copy.
 async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
+    // the places of the ids left out: a play's `time` is the one at its id's place, so theirs go too
+    let mut left_out = vec![];
+    let mut place = 0;
     for (k, v) in &c.p.0 {
         if k == "id" && is_dz(v) {
             let local: Option<String> = sqlx::query_scalar("SELECT local_id FROM request WHERE key = ?")
@@ -515,6 +518,7 @@ async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
             match mine {
                 Some(m) => rest.0.push(("id".into(), m)), // you have it after all: the play counts for your copy
                 None => {
+                    left_out.push(place);
                     // playing a ⬇ song (any app reports "now playing"): it's downloaded on trial
                     if let Err(e) = catalog::ask(&c.st, v, &c.user.id, false, None, true).await {
                         tracing::warn!("couldn't start a trial download for {v}: {e:#}");
@@ -524,7 +528,13 @@ async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
         } else {
             rest.0.push((k.clone(), v.clone()));
         }
+        place += usize::from(k == "id");
     }
+    let mut time = 0;
+    rest.0.retain(|(k, _)| {
+        time += usize::from(k == "time");
+        k != "time" || !left_out.contains(&(time - 1))
+    });
     if rest.0.iter().any(|(k, _)| k == "id") {
         return super::userdata::scrobble(&sub(c, rest)).await;
     }
