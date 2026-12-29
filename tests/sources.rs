@@ -656,7 +656,16 @@ async fn a_finished_download_that_isnt_in_slskds_folder() {
     assert!(slskd.order().contains(&"Song99x".to_string()), "Soulseek is still searched");
     let r = s.listed("dz-t-1").await;
     assert!(r["note"].as_str().unwrap().contains("slskd_downloads"), "{r}");
-    let status = sources::status(&s.st).await;
+    // (each is given up when its own time is over, in whole seconds: those asked for a second later, a round later)
+    let mut status = sources::status(&s.st).await;
+    for _ in 0..100 {
+        if status[0]["problem"].as_str().is_some_and(|p| p.contains("40 songs")) {
+            break;
+        }
+        s.st.acquire_wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        status = sources::status(&s.st).await;
+    }
     assert_eq!(status[0]["ready"], false, "{status}");
     assert!(status[0]["problem"].as_str().unwrap().contains("40 songs slskd has downloaded can't be found"), "{status}");
 
