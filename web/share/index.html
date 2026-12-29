@@ -41,6 +41,7 @@
 <div class="card hide" id="player">
   <div class="now"><img id="ncover" alt=""><div class="grow"><div class="t" id="nt"></div><div class="a" id="na"></div></div></div>
   <audio id="audio" controls preload="none"></audio>
+  <div class="sub" id="note" role="status"></div>
 </div>
 <div class="card hide" id="list"></div>
 </main>
@@ -80,13 +81,16 @@ function startAudio() {
 document.addEventListener('pointerdown', startAudio, true);
 document.addEventListener('keydown', startAudio, true);
 au.addEventListener('play', () => { if (actx && actx.state !== 'running') actx.resume().catch(() => {}) });
+let want = false; // meant to be playing (a song that can't be played pauses the player by itself)
+const src = s => base + '/stream/' + s.n + (s.mp3 ? '?as=mp3' : '');
 function play(i) {
   if (i < 0 || i >= songs.length) return;
-  cur = i;
+  cur = i; want = true;
   const s = songs[i];
+  $('note').textContent = '';
   $('nt').textContent = s.title; $('na').textContent = s.artist + (s.album ? ' · ' + s.album : '');
   $('ncover').src = base + '/cover/' + s.n + '?s=300';
-  au.src = base + '/stream/' + s.n;
+  au.src = src(s);
   applyLevel();
   au.play().catch(() => {});
   document.querySelectorAll('.row').forEach((r, k) => r.classList.toggle('on', k === i));
@@ -97,7 +101,22 @@ function play(i) {
     navigator.mediaSession.setActionHandler('previoustrack', () => play(cur - 1));
   }
 }
-$('audio').addEventListener('ended', () => play(cur + 1));
+au.addEventListener('ended', () => play(cur + 1));
+au.addEventListener('play', () => { want = true });
+au.addEventListener('pause', () => { if (!au.error) want = false });
+// a song this browser can't play as it is (Apple Lossless, say) is asked for as MP3; one that can't be played that way
+// either is named and passed over. Not when the server can't be reached, or the link has run out.
+au.addEventListener('error', async () => {
+  const s = songs[cur], was = au.getAttribute('src');
+  if (!s || !was) return;
+  const open = await fetch(location.pathname, { cache: 'no-store' }).then(r => r.status, () => 0);
+  if (songs[cur] !== s || au.getAttribute('src') !== was) return; // another song by now
+  if (open === 410) { $('ended').classList.remove('hide'); return }
+  if (open !== 200) { $('note').textContent = "The music can't be reached right now. Try the song again in a moment."; return }
+  if (!s.mp3) { s.mp3 = true; au.src = src(s); if (want) au.play().catch(() => {}); return }
+  if (want) play(cur + 1);
+  $('note').textContent = s.title + " can't be played here.";
+});
 fetch(base + '/state').then(r => r.ok ? r.json() : Promise.reject(r.status)).then(st => {
   songs = st.song || [];
   if (st.description) { $('title').textContent = st.description; document.title = st.description; }
@@ -114,7 +133,7 @@ fetch(base + '/state').then(r => r.ok ? r.json() : Promise.reject(r.status)).the
     list.append(row);
   });
   $('list').classList.remove('hide'); $('player').classList.remove('hide');
-  if (songs.length) { cur = 0; $('nt').textContent = songs[0].title; $('na').textContent = songs[0].artist; $('ncover').src = base + '/cover/' + songs[0].n + '?s=300'; $('audio').src = base + '/stream/' + songs[0].n; applyLevel(); }
+  if (songs.length) { cur = 0; $('nt').textContent = songs[0].title; $('na').textContent = songs[0].artist; $('ncover').src = base + '/cover/' + songs[0].n + '?s=300'; au.src = src(songs[0]); applyLevel(); }
 }).catch(() => { $('ended').classList.remove('hide'); $('by').textContent = ''; });
 </script>
 </body>

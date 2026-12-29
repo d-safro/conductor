@@ -5,6 +5,7 @@
 //!   Anyone (public, on the Jam listener, at `jam_public_url`):
 //!     GET /jam/s/<token>               the page               GET /jam/s/<token>/state
 //!     GET /jam/s/<token>/stream/<n>    the n-th song's file   GET /jam/s/<token>/cover/<n>?s=
+//!                       (?as=mp3: converted, for a browser that can't play the file)
 //!
 //! The songs are fixed when the share is made. Visitors get only those songs, by their place in the list (never an
 //! id), with a rate limit per address. A share works until it expires or is deleted.
@@ -309,10 +310,17 @@ async fn nth(st: &Shared, token: &str, n: usize) -> Option<(i64, String, String,
         .ok()?
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StreamQ {
+    r#as: Option<String>,
+}
+
 async fn stream(
     State(st): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((token, n)): Path<(String, usize)>,
+    Query(q): Query<StreamQ>,
     req: Request,
 ) -> Response {
     if !token_ok(&token) {
@@ -326,9 +334,20 @@ async fn stream(
     let Some(path) = crate::library::track_path(&st.libs, lib, &rel).filter(|p| p.is_file()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let resp = super::media::send_file(&path, req.headers(), &[], None).await;
+    // (an MP3 is one already)
+    let mp3 = q.r#as.as_deref() == Some("mp3") && content_type != "audio/mpeg";
+    let resp = if mp3 {
+        match media::as_mp3(&st, req.headers(), &path).await {
+            Ok(Reply::Raw(r)) => r,
+            Ok(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(e) => return e.http.into_response(),
+        }
+    } else {
+        media::send_file(&path, req.headers(), &[], None).await
+    };
     let (mut parts, body) = resp.into_parts();
     if parts.status.is_success()
+        && !mp3
         && let Ok(v) = content_type.parse()
     {
         parts.headers.insert(header::CONTENT_TYPE, v);
