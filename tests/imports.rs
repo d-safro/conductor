@@ -605,6 +605,40 @@ async fn a_song_unhearted_here_stays_so_after_the_next_sync() {
 }
 
 #[tokio::test]
+async fn a_heart_taken_off_stays_off_after_a_sync_that_couldnt_find_its_song() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = Arc::new(std::sync::Mutex::new(vec![liked("Wanted", "Nobody", Some("WANTED"), "2014-01-01T00:00:00Z")]));
+    let s = synced(songs, &[AB[0], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    spotify::sync_once(&s.st).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    let list = || s.songs_of("Liked Songs");
+    unheart(&s, "The file that came").await;
+    // restarted while Deezer, which is what told this file is that song, is away, and then well
+    let start = async |deezer: Option<&str>| {
+        let mut cfg = s.st.cfg.clone();
+        if let Some(d) = deezer {
+            cfg.deezer_url = d.into();
+        }
+        let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+        AppState::new(s.st.db.clone(), secrets, cfg, s.st.libs.clone())
+    };
+    let away = Some("http://127.0.0.1:9");
+    for (deezer, listed) in [(away, 0), (None, 1), (away, 1)] {
+        spotify::sync_once(&start(deezer).await).await.unwrap();
+        assert_eq!((list().await.len(), s.starred("The file that came").await), (listed, None), "{deezer:?}");
+    }
+    // its file is away for a moment
+    for away in [Some(1), None] {
+        sqlx::query("UPDATE track SET missing_since = ? WHERE title = 'The file that came'").bind(away).execute(&s.st.db).await.unwrap();
+        spotify::sync_once(&s.st).await.unwrap();
+        assert_eq!(s.starred("The file that came").await, None, "{away:?}");
+    }
+    assert_eq!(list().await, ["The file that came"]);
+}
+
+#[tokio::test]
 async fn a_song_that_arrives_during_a_sync_stays_in_its_playlist() {
     if !have_ffmpeg() {
         return;
