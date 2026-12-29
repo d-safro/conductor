@@ -631,8 +631,19 @@ pub async fn preview(db: &Db, user: &str, plan: &Plan) -> Result<Changes> {
     .into_iter()
     .collect();
     c.counts = plan.counts.iter().filter(|(id, _, _)| !counted.contains(id)).count();
-    c.podcasts = plan.podcasts.len();
+    c.podcasts = if may_add_podcasts(db, user).await? { plan.podcasts.len() } else { 0 };
     Ok(c)
+}
+
+/// Podcasts are the same for everyone here, so only an admin's import adds them (as when adding one by its address).
+async fn may_add_podcasts(db: &Db, user: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT is_admin FROM user WHERE id = ?").bind(user).fetch_optional(db).await?.unwrap_or(false))
+}
+
+/// For the report, when there are podcasts that this user's import doesn't add.
+pub async fn podcast_note(db: &Db, user: &str, plan: &Plan) -> Result<Option<String>> {
+    let left_out = !plan.podcasts.is_empty() && !may_add_podcasts(db, user).await?;
+    Ok(left_out.then(|| "The podcasts are left out: everyone here has the same ones, so only an admin can add them.".into()))
 }
 
 async fn record(db: impl sqlx::SqliteExecutor<'_>, batch: &str, kind: &str, item: &str, before: Option<String>) -> Result<()> {
@@ -897,7 +908,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
         tx.commit().await?;
         c.counts += 1;
     }
-    if !plan.podcasts.is_empty() && !st.cfg.read_only {
+    if !plan.podcasts.is_empty() && !st.cfg.read_only && may_add_podcasts(db, user).await? {
         for p in &plan.podcasts {
             let feed = match &p.feed {
                 Some(f) => Some(f.clone()),

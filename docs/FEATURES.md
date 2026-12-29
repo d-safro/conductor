@@ -304,7 +304,7 @@ The detailed list. The [README](../README.md) has the short version.
   one to make room. Uploads not started are removed after a day.
 - **Transpose**, imports from other services (`conductor import`, Podium's Transpose tab, `encore.import`): your liked songs
   (→ hearts), saved albums (→ starred), followed artists (→ follows), playlists (in order), listening history (→ plays
-  with their times; under 30 s → skips), ratings, play counts and podcasts, from:
+  with their times; under 30 s → skips), ratings, play counts and podcasts (an admin's import only: they're the same for everyone), from:
   Spotify (account data, extended streaming history, Exportify CSVs, or the signed-in account), Apple Music / iTunes
   (Library.xml, Apple's privacy export), YouTube Music (Google Takeout; history as JSON), Last.fm (by user name;
   `lastfm_api_key`), ListenBrainz's export, Deezer (a public profile), and M3U / CSV playlists. The format is told

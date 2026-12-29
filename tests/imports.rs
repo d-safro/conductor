@@ -527,6 +527,8 @@ async fn a_linked_deezer_playlist_isnt_cut_when_a_page_fails() {
     }
 }
 
+// ───── Spotify sync ─────
+
 /// Spotify with these Liked Songs, and Deezer: it knows "Wanted" (by ISRC), and its answer about the song whose ISRC is
 /// SLOW waits until `gate` opens (`asked`: it's being asked).
 async fn synced(liked: Arc<std::sync::Mutex<Vec<Value>>>, songs: &[T], gate: Arc<tokio::sync::Semaphore>, asked: Arc<AtomicBool>) -> State {
@@ -627,4 +629,31 @@ async fn a_song_that_arrives_during_a_sync_stays_in_its_playlist() {
     sync.await.unwrap();
     assert_eq!(s.songs_of("Liked Songs").await, ["The file that came", "One"], "in Spotify's order");
     assert_eq!(s.starred("The file that came").await, db::parse_iso("2020-01-03T00:00:00Z"));
+}
+
+// ───── podcasts ─────
+
+#[tokio::test]
+async fn only_an_admins_import_adds_podcasts() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let base = stand_in(async |path: String, _| match path.as_str() {
+        "/feed" => (200, json!(r#"<?xml version="1.0"?><rss><channel><title>Show</title></channel></rss>"#)),
+        _ => (404, json!({})),
+    })
+    .await;
+    let s = state(AB, |c| c.podcast_local = true).await;
+    auth::create_user(&s.st.db, &s.st.secrets, "guest", "guest pass", false).await.unwrap();
+    let guest: String = sqlx::query_scalar("SELECT id FROM user WHERE name = 'guest'").fetch_one(&s.st.db).await.unwrap();
+    let show = conductor::import::Podcast { title: "Show".into(), publisher: String::new(), feed: Some(format!("{base}/feed")) };
+    let plan = Plan { podcasts: vec![show], ..Plan::default() };
+    for (user, added) in [(&guest, 0), (&s.user, 1)] {
+        let b = s.batch(&json!({})).await;
+        assert_eq!(apply::preview(&s.st.db, user, &plan).await.unwrap().podcasts, added);
+        let c = apply::apply(&s.st, &b, user, &plan, &Options::default()).await.unwrap();
+        let here: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM podcast").fetch_one(&s.st.db).await.unwrap();
+        assert_eq!((c.podcasts, here), (added, added as i64));
+        assert_eq!(apply::podcast_note(&s.st.db, user, &plan).await.unwrap().is_some(), added == 0, "and the report says why");
+    }
 }
