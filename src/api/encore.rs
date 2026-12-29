@@ -741,6 +741,15 @@ pub async fn jam_time(_c: &Ctx) -> Result<Reply, ApiError> {
     ok(json!({ "jam": { "now": now_ms() } }))
 }
 
+/// Whether the host's app said `new` before `cur`, the state it's to replace: two sent at once can arrive the other way
+/// round. Told by both the playhead's number (`n`) and its time: an app that was opened again counts from 1 again, and
+/// one that knows the server's clock better by now may say a time a little earlier.
+fn said_earlier(new: &Map<String, Value>, cur: &Map<String, Value>) -> bool {
+    let play = |s: &Map<String, Value>, k: &str| s.get("play").and_then(|p| p.get(k)).and_then(Value::as_i64);
+    let before = |k: &str| matches!((play(new, k), play(cur, k)), (Some(a), Some(b)) if a < b);
+    before("n") && before("at")
+}
+
 pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     let token = c.p.get("token").unwrap_or("");
     let mut state = json_param(c, "state").and_then(|v| v.as_object().cloned()).unwrap_or_default();
@@ -754,6 +763,10 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     let mut g = c.st.live.lock();
     crate::jam::end_forgotten(&mut g);
     let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
+    j.seen_ms = now;
+    if said_earlier(&state, &j.state) {
+        return ok(json!({ "jam": { "now": now } }));
+    }
     let mut songs: Vec<&Value> = vec![];
     if let Some(n) = state.get("now") {
         songs.push(n);
@@ -776,7 +789,6 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
     j.state = state;
     j.allow_streams();
     j.rev += 1;
-    j.seen_ms = now;
     drop(g);
     c.st.live.bump(); // the guests' live streams send it on at once
     ok(json!({ "jam": { "now": now } }))

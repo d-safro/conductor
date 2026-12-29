@@ -196,3 +196,28 @@ async fn an_ensemble_its_host_forgot_closes_after_12_hours() {
     assert_eq!(s.guest_does(&format!("{tok}/add"), json!({"id": one})).await.0, 410);
     assert_ne!(s.ensemble().await, tok, "the next Ensemble has a link of its own");
 }
+
+#[tokio::test]
+async fn what_the_host_said_before_doesnt_undo_what_they_said_after() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.song("One").await;
+    let tok = s.ensemble().await;
+    let start = db::now_ms() - 60_000;
+    let playhead = |n: i64, after: i64, playing: bool| {
+        json!({"now": {"id": one}, "queue": [], "play": {"id": one, "positionMs": after, "at": start + after, "playing": playing, "n": n}})
+    };
+    let playing = async || s.guest(&format!("{tok}/state?g=g1")).await.1["state"]["play"]["playing"].clone();
+    s.says(&tok, playhead(8, 0, true)).await;
+    s.says(&tok, playhead(10, 5000, false)).await; // paused, and what was sent just before it comes only now:
+    s.says(&tok, playhead(9, 4990, true)).await;
+    assert_eq!(playing().await, false, "the host is paused, and friends are told it plays");
+    // the host's app was opened again (it counts from 1 again): that is news
+    s.says(&tok, playhead(1, 20_000, true)).await;
+    assert_eq!(playing().await, true);
+    // its idea of the server's clock got a little better meanwhile: news too
+    s.says(&tok, playhead(2, 19_980, false)).await;
+    assert_eq!(playing().await, false);
+}
