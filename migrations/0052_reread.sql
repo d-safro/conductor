@@ -8,3 +8,11 @@ UPDATE track SET reread = CASE WHEN artist_name = '' OR duration_ms = 0 THEN 1 E
 -- A song whose file names several artists, each by itself: all of them, as a list of {"id", "name"}. NULL: only the
 -- one in artist_name, which is the first.
 ALTER TABLE track ADD COLUMN artists TEXT;
+-- The cover pictures in each folder (all of cover.jpg, folder.png… there), as the last scan found them: `stamp` is made
+-- of their names, sizes and times. A cover kept in the cache that was made for another stamp is made again.
+CREATE TABLE folder_picture (
+  library_id INTEGER NOT NULL REFERENCES library(id) ON DELETE CASCADE,
+  dir        TEXT NOT NULL,
+  stamp      INTEGER NOT NULL,
+  PRIMARY KEY (library_id, dir)
+) WITHOUT ROWID;

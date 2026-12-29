@@ -803,9 +803,9 @@ pub async fn stream(c: &Ctx, id: &str, download: bool) -> Result<Reply, ApiError
     Ok(raw(status, &headers, Body::from_stream(r.bytes_stream())))
 }
 
-/// The picture for a show or an episode (the show's when the episode has none), fetched once and kept.
-pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
-    let mut url: Option<String> = if id.starts_with("pe-") {
+/// Where the picture for a show or an episode is (the show's when the episode has none).
+pub async fn cover_url(st: &AppState, id: &str) -> Result<Option<String>> {
+    let url: Option<String> = if id.starts_with("pe-") {
         sqlx::query_scalar("SELECT CASE WHEN e.image != '' THEN e.image ELSE p.image END FROM episode e JOIN podcast p ON p.id = e.podcast_id WHERE e.id = ?")
             .bind(id)
             .fetch_optional(&st.db)
@@ -813,13 +813,16 @@ pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
     } else {
         sqlx::query_scalar("SELECT image FROM podcast WHERE id = ?").bind(id).fetch_optional(&st.db).await?
     };
-    url = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"));
-    let Some(url) = url else { return Ok(None) };
+    Ok(url.filter(|u| u.starts_with("http://") || u.starts_with("https://")))
+}
+
+/// That picture, fetched once and kept.
+pub async fn cover_bytes(st: &AppState, url: &str) -> Result<Vec<u8>> {
     let cache = st.cfg.cache_dir().join("podcast-covers").join(&hex::encode(Sha1::digest(url.as_bytes()))[..20]);
     if let Ok(b) = tokio::fs::read(&cache).await {
-        return Ok(Some(b));
+        return Ok(b);
     }
-    let r = get(st, &url)?.timeout(Duration::from_secs(20)).send().await?.error_for_status()?;
+    let r = get(st, url)?.timeout(Duration::from_secs(20)).send().await?.error_for_status()?;
     let b = read_capped(r, MAX_COVER).await?;
     if image::guess_format(&b).is_err() {
         bail!("not a picture");
@@ -828,7 +831,7 @@ pub async fn cover_bytes(st: &AppState, id: &str) -> Result<Option<Vec<u8>>> {
         tokio::fs::create_dir_all(d).await?;
     }
     tokio::fs::write(&cache, &b).await?;
-    Ok(Some(b))
+    Ok(b)
 }
 
 #[cfg(test)]

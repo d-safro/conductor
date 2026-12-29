@@ -582,6 +582,25 @@ struct Found {
     unread: Vec<String>,
     /// folders left out (`is_trash`)
     trash: Vec<String>,
+    /// each folder's cover pictures, as one number that's another when one of them changes (`folder_picture`)
+    pictures: HashMap<String, i64>,
+}
+
+/// The name of a cover picture in an album's folder: which of them it is, the first the best.
+pub fn cover_rank(name: &Path) -> Option<usize> {
+    const NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
+    let ext = name.extension()?.to_string_lossy().to_lowercase();
+    if !["jpg", "jpeg", "png", "webp"].contains(&ext.as_str()) {
+        return None;
+    }
+    let stem = name.file_stem()?.to_string_lossy().to_lowercase();
+    NAMES.iter().position(|n| *n == stem)
+}
+
+/// A number made of these words (the same on every computer and version).
+pub fn stamp_of(of: &str) -> i64 {
+    use sha1::{Digest as _, Sha1};
+    i64::from_be_bytes(Sha1::digest(of.as_bytes())[..8].try_into().unwrap_or_default())
 }
 
 fn walk(root: &Path) -> Found {
@@ -612,11 +631,19 @@ fn walk(root: &Path) -> Found {
             continue;
         }
         let Some(ext) = e.path().extension().map(|x| x.to_string_lossy().to_lowercase()) else { continue };
-        if !AUDIO.contains(&ext.as_str()) {
+        let picture = cover_rank(e.path()).is_some();
+        if !picture && !AUDIO.contains(&ext.as_str()) {
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+        if picture {
+            let dir = e.path().parent().map(|d| rel_path(root, d)).unwrap_or_default();
+            let all = out.pictures.entry(dir).or_default();
+            // (added up: the order a folder is listed in doesn't matter)
+            *all = all.wrapping_add(stamp_of(&format!("{name}|{}|{mtime}", md.len())));
+            continue;
+        }
         out.files.push(FileStat { rel: rel_path(root, e.path()), abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
     }
     out
@@ -774,8 +801,9 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             continue;
         }
         let root = lib.path.clone();
-        let Found { files, unread, trash } = tokio::task::spawn_blocking(move || walk(&root)).await?;
+        let Found { files, unread, trash, pictures } = tokio::task::spawn_blocking(move || walk(&root)).await?;
         rep.trash_folders.extend(trash);
+        note_pictures(db, *lib_id, pictures, unread.is_empty()).await?;
         let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, i64)>(
             "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
@@ -899,6 +927,31 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     }
     refresh_counts(db).await?;
     Ok(rep)
+}
+
+/// Each folder's cover pictures as they are now (those that aren't there any more only when `all` was seen).
+async fn note_pictures(db: &Db, lib_id: i64, now: HashMap<String, i64>, all: bool) -> Result<()> {
+    let had: HashMap<String, i64> =
+        sqlx::query_as("SELECT dir, stamp FROM folder_picture WHERE library_id = ?").bind(lib_id).fetch_all(db).await?.into_iter().collect();
+    let changed: Vec<_> = now.iter().filter(|(d, s)| had.get(*d) != Some(s)).collect();
+    let gone: Vec<_> = had.keys().filter(|d| all && !now.contains_key(*d)).collect();
+    if changed.is_empty() && gone.is_empty() {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    for (dir, stamp) in changed {
+        sqlx::query("INSERT INTO folder_picture (library_id, dir, stamp) VALUES (?,?,?) ON CONFLICT DO UPDATE SET stamp = excluded.stamp")
+            .bind(lib_id)
+            .bind(dir)
+            .bind(stamp)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for dir in gone {
+        sqlx::query("DELETE FROM folder_picture WHERE library_id = ? AND dir = ?").bind(lib_id).bind(dir).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The libraries that aren't in the settings any more. (None when the settings have no music folder at all.)

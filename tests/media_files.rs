@@ -29,9 +29,9 @@ fn noise(path: &Path, secs: u32, how: &[&str]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let title = format!("title={}", path.file_stem().unwrap().to_string_lossy());
     let made = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("anoisesrc=d={secs}:a=0.3:r=48000:s=7"), "-ac", "2"])
-        .args(["-metadata", "artist=Tester", "-metadata", "album=Files", "-metadata", &title])
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("anoisesrc=d={secs}:a=0.3:r=48000:s=7")])
         .args(how)
+        .args(["-ac", "2", "-metadata", "artist=Tester", "-metadata", "album=Files", "-metadata", &title])
         .arg(path)
         .status()
         .unwrap();
@@ -168,4 +168,65 @@ exit 0
     assert!(s.get("stream", &ask, &[]).await.body.is_none());
     assert!(s.get("stream", &ask, &[]).await.body.is_some());
     assert_eq!(s.get("stream", &ask, &[]).await.header("x-transcode-cache"), "hit");
+}
+
+fn picture(path: &Path, rgb: [u8; 3]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image::RgbImage::from_pixel(400, 400, image::Rgb(rgb)).save(path).unwrap();
+}
+
+/// What colour the cover in an answer is.
+fn colour(g: &Got) -> &'static str {
+    let Ok(i) = image::load_from_memory(g.body.as_deref().unwrap_or(b"")) else { return "no picture" };
+    let [r, _, b] = i.to_rgb8().get_pixel(5, 5).0;
+    if r > 200 && b < 60 {
+        "red"
+    } else if b > 200 && r < 60 {
+        "blue"
+    } else {
+        "other"
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_cover_is_shown_after_a_scan() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let make = |m: &Path| {
+        noise(&m.join("a/Song.flac"), 1, &[]);
+        picture(&m.join("a/cover.jpg"), [255, 0, 0]);
+    };
+    let s = Server::start(make, |_| {}).await;
+    let (song, album) = s.song("Song").await;
+    let artist: String = sqlx::query_scalar("SELECT artist_id FROM album WHERE id = ?").bind(&album).fetch_one(&s.st.db).await.unwrap();
+    let ids = [song.as_str(), &album, &artist];
+    let colours = async |s: &Server| {
+        let mut all = vec![];
+        for id in ids {
+            all.push(colour(&s.get("getCoverArt", &[("id", id), ("size", "200")], &[]).await));
+        }
+        all
+    };
+    assert_eq!(colours(&s).await, ["red"; 3]);
+    std::fs::write(s.music.join("a/cover.jpg"), {
+        picture(&s.music.join("a/new.png"), [0, 0, 255]);
+        std::fs::read(s.music.join("a/new.png")).unwrap()
+    })
+    .unwrap();
+    s.scan().await;
+    assert_eq!(colours(&s).await, ["blue"; 3]);
+    // it's kept: sent also while the drive isn't connected, as is one made before the last change
+    picture(&s.music.join("a/folder.jpg"), [0, 0, 255]);
+    s.scan().await;
+    let away = s.music.with_extension("away");
+    std::fs::rename(&s.music, &away).unwrap();
+    assert_eq!(colours(&s).await, ["blue"; 3]);
+    std::fs::rename(&away, &s.music).unwrap();
+    // taken away: the song's own picture, here none (the stand-in)
+    for n in ["cover.jpg", "folder.jpg"] {
+        std::fs::remove_file(s.music.join("a").join(n)).unwrap();
+    }
+    s.scan().await;
+    assert_eq!(colours(&s).await, ["other"; 3]);
 }

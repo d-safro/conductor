@@ -304,25 +304,10 @@ pub(super) async fn transcoded(c: &Ctx, path: &Path, x: Transcode, kbps: i64, le
 
 // ── cover art ──
 
-const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "albumart", "albumartsmall"];
-const IMAGE_EXT: &[&str] = &["jpg", "jpeg", "png", "webp"];
-
+/// The cover picture in a folder, the best named one.
 fn folder_image(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<(usize, PathBuf)> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        let (Some(stem), Some(ext)) = (p.file_stem(), p.extension()) else { continue };
-        let (stem, ext) = (stem.to_string_lossy().to_lowercase(), ext.to_string_lossy().to_lowercase());
-        if !IMAGE_EXT.contains(&ext.as_str()) {
-            continue;
-        }
-        if let Some(rank) = COVER_NAMES.iter().position(|n| *n == stem)
-            && best.as_ref().is_none_or(|(r, _)| rank < *r)
-        {
-            best = Some((rank, p));
-        }
-    }
-    best.map(|(_, p)| p)
+    let there = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path());
+    there.filter_map(|p| Some((library::cover_rank(&p)?, p))).min_by_key(|(rank, _)| *rank).map(|(_, p)| p)
 }
 
 fn embedded_image(file: &Path) -> Option<Vec<u8>> {
@@ -403,45 +388,83 @@ pub fn placeholder(size: u32) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Where a cover comes from.
+enum Source {
+    /// a song's folder, or the song's file
+    Song { library: i64, rel: String },
+    Playlist(PathBuf),
+    /// (its address)
+    Podcast(String),
+}
+
 /// A cover picture for any id (song, album, artist, `pl-<playlist>`), at most `size` pixels on a side.
 /// Navidrome-style ids (`al-<id>_<hash>`, `mf-…`, `ar-…`) work too, for apps that remember them.
+///
+/// Resized ones are kept, each with a time of its own that says which picture it was made from (`Source`, as the
+/// last scan found it; nothing on the music drive is looked at). Once that's another one it's made again. One whose
+/// picture can't be reached now (the drive isn't connected) is still sent.
 pub async fn cover_for(st: &AppState, id: &str, size: Option<u32>) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some((source, stamp)) = cover_source(st, id).await? else { return Ok(None) };
     let cache = size.map(|s| st.cfg.cache_dir().join("covers").join(cache_name(id, s)));
+    let made = made_at(stamp);
+    let mut kept = None;
     if let Some(p) = &cache
         && let Ok(b) = tokio::fs::read(p).await
     {
-        return Ok(Some(b));
-    }
-    let bytes = match id.strip_prefix("pl-") {
-        _ if super::podcasts::is_podcast_id(id) => super::podcasts::cover_bytes(st, id).await.unwrap_or(None),
-        Some(rest) => playlist_image(st, rest.split('_').next().unwrap_or(rest)).await?,
-        None => {
-            let bare = ["mf-", "al-", "ar-"]
-                .iter()
-                .find_map(|p| id.strip_prefix(p))
-                .map(|r| r.split('_').next().unwrap_or(r))
-                .unwrap_or(id);
-            song_image(st, bare).await?
+        if tokio::fs::metadata(p).await.and_then(|m| m.modified()).is_ok_and(|t| t == made) {
+            return Ok(Some(b));
         }
+        kept = Some(b);
+    }
+    let found = match source {
+        Source::Song { library, rel } => song_image(st, library, &rel, size).await,
+        Source::Playlist(p) => Ok(tokio::fs::read(p).await.ok().and_then(|b| sized(b, size))),
+        Source::Podcast(url) => match super::podcasts::cover_bytes(st, &url).await {
+            Ok(b) => Ok(sized(b, size)),
+            Err(_) => Err(ApiError::not_found("Cover art")),
+        },
     };
-    let Some(bytes) = bytes else { return Ok(None) };
-    let Some(size) = size else { return Ok(Some(bytes)) };
-    let resized = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let img = image::load_from_memory(&bytes)?;
-        let img = if img.width() > size || img.height() > size { img.thumbnail(size, size) } else { img };
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&img.to_rgb8())?;
-        Ok(out.into_inner())
-    })
-    .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))??;
+    let picture = match found {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        Err(_) if kept.is_some() => return Ok(kept),
+        Err(e) if e.code == 70 => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if let Some(p) = cache {
-        if let Some(d) = p.parent() {
-            let _ = tokio::fs::create_dir_all(d).await;
-        }
-        let _ = tokio::fs::write(&p, &resized).await;
+        let b = picture.clone();
+        // (one that can't be kept is made again the next time)
+        let _ = tokio::task::spawn_blocking(move || keep_cover(&p, &b, made)).await;
     }
-    Ok(Some(resized))
+    Ok(Some(picture))
+}
+
+/// The time a cover's copy in the cache is given (even seconds from 1980 on, which every file system can keep).
+fn made_at(stamp: i64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(315_532_800 + stamp.rem_euclid(800_000_000) as u64 * 2)
+}
+
+/// A cover put in the cache.
+fn keep_cover(to: &Path, b: &[u8], made: std::time::SystemTime) -> std::io::Result<()> {
+    if let Some(d) = to.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(to, b)?;
+    std::fs::File::options().append(true).open(to)?.set_modified(made)
+}
+
+/// A picture at most `size` pixels on a side, as a JPEG; as it is without a size. None when it isn't a picture (or one
+/// of a kind that can't be read).
+fn sized(b: Vec<u8>, size: Option<u32>) -> Option<Vec<u8>> {
+    let Some(size) = size else {
+        let read = image::ImageReader::new(std::io::Cursor::new(&b)).with_guessed_format().ok()?;
+        return read.into_dimensions().is_ok().then_some(b);
+    };
+    let img = image::load_from_memory(&b).ok()?;
+    let img = if img.width() > size || img.height() > size { img.thumbnail(size, size) } else { img };
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&img.to_rgb8()).ok()?;
+    Some(out.into_inner())
 }
 
 /// The resized cover's file name for an id (any text an app sends): only letters, digits, "-" and "_", so it stays
@@ -452,45 +475,56 @@ fn cache_name(id: &str, size: u32) -> String {
     format!("{safe}_{size}.jpg")
 }
 
-/// A playlist's own picture (uploaded, or brought over from Navidrome).
-async fn playlist_image(st: &AppState, pid: &str) -> Result<Option<Vec<u8>>, ApiError> {
-    let path: Option<String> =
-        sqlx::query_scalar("SELECT image_path FROM playlist WHERE id = ?").bind(pid).fetch_optional(&st.db).await?.flatten();
-    Ok(match path {
-        Some(p) => tokio::fs::read(st.cfg.playlist_image(&p)).await.ok(),
-        None => None,
-    })
-}
-
-/// The picture for a song, album or artist: an image file in the song's folder, else one inside the file.
-async fn song_image(st: &AppState, id: &str) -> Result<Option<Vec<u8>>, ApiError> {
+/// Where the picture for an id is, and a number that's another once it changes: a playlist's own (uploaded, or brought
+/// over from Navidrome), a podcast's, or for a song, album or artist one of its songs'.
+async fn cover_source(st: &AppState, id: &str) -> Result<Option<(Source, i64)>, ApiError> {
+    if super::podcasts::is_podcast_id(id) {
+        let url = super::podcasts::cover_url(st, id).await?;
+        return Ok(url.map(|u| (library::stamp_of(&u), u)).map(|(s, u)| (Source::Podcast(u), s)));
+    }
+    let bare = |rest: &str| rest.split('_').next().unwrap_or(rest).to_string();
+    if let Some(rest) = id.strip_prefix("pl-") {
+        let path: Option<String> =
+            sqlx::query_scalar("SELECT image_path FROM playlist WHERE id = ?").bind(bare(rest)).fetch_optional(&st.db).await?.flatten();
+        return Ok(path.map(|p| (Source::Playlist(st.cfg.playlist_image(&p)), library::stamp_of(&p))));
+    }
+    let id = ["mf-", "al-", "ar-"].iter().find_map(|p| id.strip_prefix(p)).map(bare).unwrap_or(id.to_string());
     const WHICH: [&str; 3] = [
-        "SELECT library_id, rel_path FROM track WHERE id = ?",
-        "SELECT t.library_id, t.rel_path FROM album al JOIN track t ON t.id = al.cover_track_id WHERE al.id = ?",
-        "SELECT t.library_id, t.rel_path FROM album al JOIN track t ON t.id = al.cover_track_id
+        "SELECT library_id, rel_path, id, size, mtime FROM track WHERE id = ?",
+        "SELECT t.library_id, t.rel_path, t.id, t.size, t.mtime FROM album al JOIN track t ON t.id = al.cover_track_id WHERE al.id = ?",
+        "SELECT t.library_id, t.rel_path, t.id, t.size, t.mtime FROM album al JOIN track t ON t.id = al.cover_track_id
           WHERE al.artist_id = ? AND al.song_count > 0 ORDER BY al.year DESC LIMIT 1",
     ];
-    let mut found = None;
     for q in WHICH {
-        if let Some(r) = sqlx::query_as::<_, (i64, String)>(q).bind(id).fetch_optional(&st.db).await? {
-            found = Some(r);
-            break;
+        if let Some((library, rel, track, len, mtime)) = sqlx::query_as::<_, (i64, String, String, i64, i64)>(q).bind(&id).fetch_optional(&st.db).await? {
+            let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            let folder: Option<i64> = sqlx::query_scalar("SELECT stamp FROM folder_picture WHERE library_id = ? AND dir = ?")
+                .bind(library)
+                .bind(dir)
+                .fetch_optional(&st.db)
+                .await?;
+            let stamp = library::stamp_of(&format!("{track}|{len}|{mtime}|{folder:?}"));
+            return Ok(Some((Source::Song { library, rel }, stamp)));
         }
     }
-    let Some((lib, rel)) = found else { return Ok(None) };
-    let file = library::track_path(&st.libs, lib, &rel).ok_or_else(|| ApiError::not_found("File"))?;
+    Ok(None)
+}
+
+/// A song's picture: an image file in its folder, else one inside the file.
+async fn song_image(st: &AppState, lib: i64, rel: &str, size: Option<u32>) -> Result<Option<Vec<u8>>, ApiError> {
+    let file = library::track_path(&st.libs, lib, rel).ok_or_else(|| ApiError::not_found("File"))?;
     if !file.is_file() {
         return match st.libs.iter().find(|(l, _)| *l == lib) {
             Some((_, l)) if !library::is_online(l) => Err(ApiError::offline()),
-            _ => Ok(None),
+            _ => Err(ApiError::not_found("File")),
         };
     }
     tokio::task::spawn_blocking(move || {
         let from_folder = file.parent().and_then(folder_image).and_then(|p| std::fs::read(p).ok());
-        from_folder.or_else(|| embedded_image(&file))
+        Ok(from_folder.or_else(|| embedded_image(&file)).and_then(|b| sized(b, size)))
     })
     .await
-    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))
+    .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 fn image_reply(b: Vec<u8>) -> Reply {

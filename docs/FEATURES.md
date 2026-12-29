@@ -35,7 +35,8 @@ The detailed list. The [README](../README.md) has the short version.
   pictures; both looked up once when first asked, then kept; `info_online`, `info_lang`),
   playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, `tokenInfo` (whose API key it is), internet radio (all), `getScanStatus`, `startScan`, `stream`
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
-  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached), `getLyrics`, `getLyricsBySongId`
+  `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached,
+  made again once a scan finds the picture changed), `getLyrics`, `getLyricsBySongId`
   (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
 - **Search that forgives** (`search2/3`, so every app; the guest pages of Ensemble and Chorus; Recital): names are
   compared lower case, without accents or punctuation ("beyonce" finds Beyoncé, "acdc" AC/DC, "dont" Don't), a
