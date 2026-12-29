@@ -60,7 +60,7 @@ pub struct TrackRow {
     pub sort_title: String,
     pub artist_id: String,
     pub artist_name: String,
-    /// its artists when there are several (JSON: see migration 0052)
+    /// its artists when there are several (JSON: see migration 0040)
     pub artists: Option<String>,
     pub album_id: String,
     pub album_name: String,
