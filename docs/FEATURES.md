@@ -335,7 +335,7 @@ The detailed list. The [README](../README.md) has the short version.
     the first 100 as well; TIDAL needs its free API key on the server (`tidal_client_id`, `tidal_client_secret`).
     YouTube Music and Amazon Music links aren't read (their exports are).
   - Each is an import like the others: it can be undone, and each user's linked playlists are their own.
-- **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; phone and desktop, no outside files.
+- **Recital**, the web player at `/` (also `/web`), built in: sign in, browse, search, queue, star, scrobble; a song the browser can't play (Apple Lossless, say) is converted for it; phone and desktop, no outside files.
 - **Podium**, the admin page at `/admin` (admins only): status, scan now, songs asked for (retry / cancel), picking a Soulseek file by hand for songs the automatic search couldn't get (or saying which song you already have, or sending a file),
   where songs are downloaded from and whether each place is ready, fixing songs' details (the songs that look wrong, suggested fixes, undo), Lidarr albums,
   users (add, with their own library or the shared one; set password, new API key, change the library),
