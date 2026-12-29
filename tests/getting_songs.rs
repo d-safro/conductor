@@ -606,3 +606,35 @@ async fn failed_downloads_leave_slskds_list() {
     removed.sort();
     assert_eq!(removed, ["peer/t0", "peer/t1", "peer/t2", "peer/t3", "peer/t4", "peer/t9", "peer/t9"]);
 }
+
+/// yt-dlp whose last step (taking the audio out) breaks off: half a song under its last name, and it says so.
+const BROKEN_YTDLP: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-P" ] && out="${a#home:}"; prev="$a"; done
+case " $* " in
+  *" --flat-playlist "*) echo '{"id":"SONG0000070","title":"Song70"}' ;;
+  *" --dump-json "*) echo '{"id":"SONG0000070","title":"Song70","artists":["Beta"],"duration":2,"ext":"webm"}' ;;
+  *" -x "*) cp "$dir/audio.m4a" "$out/song.m4a"; echo "ERROR: Postprocessing: audio conversion failed" >&2; exit 1 ;;
+esac
+"#;
+
+#[tokio::test]
+async fn half_a_song_from_youtube_music_isnt_filed() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|c, d| {
+        c.youtube_music = true;
+        c.instant_play = false;
+        c.ytdlp = Some(d.join("tools/yt-dlp"));
+        tone(&d.join("tools/audio.m4a"));
+        script(&d.join("tools/yt-dlp"), BROKEN_YTDLP);
+    })
+    .await;
+    s.ask(70, 1).await;
+    s.work();
+    until("it's been fetched", async || s.db("SELECT status = 'done' OR youtube_tries > 0 FROM request").await == "1").await;
+    assert_eq!(s.filed(), Vec::<String>::new());
+    assert_eq!(s.db("SELECT status || youtube_tries FROM request").await, "retry1", "it's asked again later");
+}
