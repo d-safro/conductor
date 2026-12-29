@@ -85,7 +85,7 @@ fn levelling(c: &Ctx, t: &items::TrackRow) -> Option<crate::loudness::Applied> {
 }
 
 /// What a stream of a file (its suffix and bitrate) is converted to, if anything: the format the app asks for, mp3
-/// under its `maxBitRate`, or (`timeOffset`) from the middle of it. A download, or `format=raw`, is the file itself.
+/// under its `maxBitRate` when it asks for none, or (`timeOffset`) from the middle of it. A download, or `format=raw`, is the file itself.
 pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) -> Option<(Transcode, i64)> {
     let max = c.p.int("maxBitRate").unwrap_or(0).max(0);
     let format = c.p.get("format").unwrap_or("").to_ascii_lowercase();
@@ -96,7 +96,8 @@ pub(super) fn conversion(c: &Ctx, suffix: &str, bitrate: i64, download: bool) ->
     } else if !format.is_empty() && format != suffix {
         target(&format).map(|x| (x, if max > 0 { max } else { 192 }))
     } else if max > 0 && bitrate > max {
-        target("mp3").map(|x| (x, max))
+        // the format it asked for, when that's what the file is already; mp3 when it asked for none
+        target(&format).or_else(|| target("mp3")).map(|x| (x, max))
     } else if offset > 0 {
         target(if format.is_empty() { "mp3" } else { &format }).map(|x| (x, if max > 0 { max } else { 320 }))
     } else {
