@@ -428,6 +428,38 @@ async fn no_address_set_is_this_computer_only() {
     assert!(out.contains("Address: 0.0.0.0:4533\n") && read(&new).contains("listen = \"0.0.0.0:4533\""), "{out}");
 }
 
+/// A container that doesn't start (Docker stopped, a wrong VPN key) ended the whole setup, before the answers were saved.
+#[cfg(unix)]
+#[test]
+fn a_downloader_that_does_not_start_keeps_the_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (music, data, bin) = (tmp.path().join("music"), tmp.path().join("data"), tmp.path().join("bin"));
+    for d in [&music, &bin] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(music.join("a.mp3"), b"x").unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(&docker, "#!/bin/sh\ncase \"$*\" in\n\"compose up\"*) echo 'container conductor-gluetun is unhealthy' >&2; exit 1;;\nesac\nexit 0\n").unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let config = data.join("config.toml");
+    let dl = tmp.path().join("dl");
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_conductor"))
+        .env("PATH", path)
+        .env("CONDUCTOR_VPN_KEY", "a-mistyped-key")
+        .args(["--config", config.to_str().unwrap(), "setup", "--yes", "--start", "--music", music.to_str().unwrap(), "--listen", "127.0.0.1:45961"])
+        .args(["--downloads", "docker", "--slsk-user", "someone", "--slsk-pass", "pw", "--downloads-dir", dl.to_str().unwrap()])
+        .args(["--vpn", "provider", "--vpn-provider", "protonvpn", "--no-domain", "--service", "none"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{out}\n{}", String::from_utf8_lossy(&o.stderr));
+    assert!(out.contains("conductor-gluetun is unhealthy") && out.contains("7. Reach Conductor"), "it says so and goes on: {out}");
+    let c = conductor::config::Config::load(Some(config)).unwrap();
+    assert_eq!((c.vpn.as_str(), c.downloads_require_vpn, c.slskd_url.is_some()), ("gluetun", true, true));
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()

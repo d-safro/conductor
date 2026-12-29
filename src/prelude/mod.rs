@@ -969,8 +969,14 @@ impl Wizard<'_> {
             self.d.set("vpn_port_sync", pf);
         }
         if self.ui.yes("Start it now (docker compose up -d)?", self.f.has("start")) {
-            gluetun::start(&setup.dir)?;
-            if with_vpn {
+            // (what was answered is kept, and the other steps come: it can be started once Docker runs, or the key is right)
+            if let Err(e) = gluetun::start(&setup.dir) {
+                self.ui.say(&format!("  ✗ {e:#}"));
+                if with_vpn {
+                    self.ui.say("    docker logs conductor-gluetun says why, if it got that far (a wrong VPN key or address: conductor setup vpn)");
+                }
+                self.ui.say(&format!("  Your answers are kept. Start it later: cd {} && docker compose up -d --build", setup.dir.display()));
+            } else if with_vpn {
                 self.ui.say("  waiting for the tunnel…");
                 if gluetun::wait_healthy(120) {
                     self.ui.say(if gluetun::dns_works(&setup.dir) { "  ✓ the tunnel is up and names resolve through it" } else { "  ✗ the tunnel is up but names don't resolve" });
