@@ -4879,7 +4879,9 @@ async fn setup_page_only_before_anyone_has_an_account() {
     let url = |p: &str| format!("{}{p}", s.base);
     let token = s.st.setup_token.clone();
     // someone has an account: closed, token or not
-    assert_eq!(s.http.get(url("/setup")).send().await.unwrap().status(), 404);
+    let shut = s.http.get(url("/setup")).send().await.unwrap();
+    assert_eq!(shut.status(), 404);
+    assert!(shut.text().await.unwrap().contains("Conductor is set up"));
     assert_eq!(s.http.get(url(&format!("/setup?token={token}"))).send().await.unwrap().status(), 404);
     // nobody yet: open from this computer
     sqlx::query("DELETE FROM user").execute(&s.st.db).await.unwrap();
@@ -4893,6 +4895,8 @@ async fn setup_page_only_before_anyone_has_an_account() {
     assert_eq!(rebound.status(), 404, "DNS rebinding: another site's name");
     let proxied = s.http.get(url("/setup")).header("X-Forwarded-For", "203.0.113.9").send().await.unwrap();
     assert_eq!(proxied.status(), 404, "passed on by a proxy on this computer");
+    let said = proxied.text().await.unwrap();
+    assert!(!said.contains("is set up") && said.contains("conductor setup link"), "it says how to get in: {said}");
     let rebound = s.http.post(url("/setup/api/admin")).header("Host", "evil.example").header("X-Conductor", "1")
         .json(&json!({ "name": "evil", "password": "longenough" })).send().await.unwrap();
     assert_eq!(rebound.status(), 404);

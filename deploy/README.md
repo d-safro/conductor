@@ -10,8 +10,8 @@ docker run -d --name conductor -p 127.0.0.1:4533:4533 -e TZ=Europe/London \
   -v /srv/conductor:/data -v /path/to/music:/music ghcr.io/d-safro/conductor
 ```
 
-`TZ` is your own time zone: local time is UTC without it. Without the two admin settings, the first admin is made at `/setup` (from the server itself, or with the one-time
-link `docker exec conductor conductor setup link` shows). To build the image from the source instead:
+`TZ` is your own time zone: local time is UTC without it. Without the two admin settings, the first admin is made in a browser with the one-time
+link `docker exec conductor conductor setup link` shows (`/setup` without it says so, from the server itself too). To build the image from the source instead:
 `docker build -f deploy/Dockerfile -t conductor:dev .`
 
 The image is small (Alpine + ffmpeg + one static binary) and has a health check: `conductor health`, which asks

@@ -80,7 +80,7 @@ docker run -d --name conductor -p 4533:4533 -e TZ=Europe/London -v conductor-dat
 ```
 
 (`TZ` is your own time zone: without it the Daylist, the mixes and your stats go by UTC. With Docker, the first admin
-is made at `http://<server>:4533/setup`; `docker exec conductor conductor setup link` shows the one-time link for doing it from another computer.) Coming from Navidrome? Prelude offers to
+is made in a browser with the one-time link `docker exec conductor conductor setup link` shows.) Coming from Navidrome? Prelude offers to
 bring everything over, keeping your songs' ids so your apps carry on where they were.
 
 ## The parts, by name
@@ -121,7 +121,7 @@ the first admin, downloads (optional: the downloader set up for you as one Docke
 (Navidrome, music-lookup, Transpose) and running it as a service (systemd, the Windows service, or Docker). Run it
 again to change one part (`conductor setup vpn`); `--yes` with flags answers everything for scripts
 (`conductor setup --help`). Keys and passwords go to `secrets.toml` (mode 600) beside `config.toml`.
-Before anyone has an account, `/setup` in a browser makes the first admin: only from the server itself, or with the
+Before anyone has an account, `/setup` in a browser makes the first admin: only from the server itself (not with Docker), or with the
 one-time link `conductor setup link` shows (and Conductor prints when it starts in a terminal; never in its logs).
 
 **Downloads through a VPN** (Prelude's VPN step): slskd already behind one (checked: the address downloads use
