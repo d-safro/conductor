@@ -497,6 +497,53 @@ async fn a_discovery_song_only_a_mix_picked_goes_with_its_list() {
     assert!(there(2, "Songs") && there(3, "Songs"), "in your own playlist, hearted: kept");
 }
 
+#[tokio::test]
+async fn a_listenbrainz_list_gets_the_songs_deezer_couldnt_say_at_first() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // Deezer: away altogether, then finding songs but not answering about "New 2", then well
+    let state = Arc::new(AtomicI64::new(0));
+    let up = state.clone();
+    let list: Vec<(String, &str)> = std::iter::once(("One".to_string(), "Alpha")).chain((1..=3).map(|i| (format!("New {i}"), "Zed"))).collect();
+    let lb = exploration(1, &list);
+    let base = serve(move |path, q| {
+        let up = up.load(SeqCst);
+        let song = |i: &str| json!({ "id": i, "title": format!("New {i}"), "artist": { "name": "Zed" }, "album": { "title": "Z" }, "duration": 200 });
+        match path {
+            p if p.starts_with("/1/") => lb(p),
+            _ if up == 0 => None,
+            "/track/2" if up == 1 => None,
+            "/search/track" | "/search" => {
+                let n = q["q"].trim_end_matches('"').rsplit(' ').next().unwrap().to_string();
+                let mut t = song(&n);
+                t["id"] = n.parse::<i64>().unwrap().into();
+                Some(json!({ "data": [t] }))
+            }
+            p => p.strip_prefix("/track/").map(song),
+        }
+    })
+    .await;
+    let s = start(&[song("Alpha/1.flac", "One", "Alpha", "First")], |c| {
+        (c.listenbrainz_url, c.listenbrainz_user, c.deezer_url) = (base.clone(), Some("lb".into()), base)
+    })
+    .await;
+    let mut asked = vec![];
+    for up in 0..4 {
+        state.store(up, SeqCst);
+        let st = open(&s.cfg).await; // (an hour later: what Deezer didn't answer isn't remembered)
+        listenbrainz::refresh(&st, "weekly-exploration").await.unwrap();
+        asked.push(s.number("SELECT COUNT(*) FROM request r JOIN request_want w ON w.key = r.key AND w.playlist_id != ''").await);
+        if up == 0 {
+            // you take a song out of the list meanwhile: it stays out
+            s.exec("DELETE FROM playlist_entry").await;
+        }
+    }
+    assert_eq!(asked, [0, 2, 3, 3]);
+    assert_eq!(s.number("SELECT COUNT(*) FROM playlist_entry").await, 0);
+    assert_eq!(s.text("SELECT DISTINCT folder FROM request").await, "Discovery");
+}
+
 // ── The play of a song that's on its way ──
 
 // ── Concerts ──
