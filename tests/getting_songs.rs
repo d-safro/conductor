@@ -398,3 +398,33 @@ async fn hearted_the_moment_its_played() {
     assert_eq!(s.db("SELECT COUNT(*) FROM request_want WHERE star = 1").await, "1");
     assert_eq!(s.db("SELECT trial || folder FROM request").await, "0Songs", "for keeps");
 }
+
+#[tokio::test]
+async fn hearted_while_deezer_doesnt_answer() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let down = Arc::new(Mutex::new(true));
+    let dz = deezer(down.clone()).await;
+    let s = Server::start(|c, _| c.deezer_url = dz).await;
+    let pid = s.ok("createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    // nothing of it can be kept, so it isn't "ok", and nothing is changed
+    for (method, params) in [
+        ("star", vec![("id", "dz-t-50")]),
+        ("star", vec![("albumId", "dz-a-5")]),
+        ("unstar", vec![("albumId", "dz-a-5")]),
+        ("createPlaylist", vec![("name", "New"), ("songId", "dz-t-51")]),
+        ("updatePlaylist", vec![("playlistId", pid.as_str()), ("name", "Renamed"), ("songIdToAdd", "dz-t-52")]),
+    ] {
+        let r = s.call(method, &params).await;
+        assert_eq!(r["status"], "failed", "{method} {params:?}: {r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("Deezer"), "{r}");
+    }
+    assert_eq!(s.db("SELECT group_concat(name) FROM playlist").await, "Mine");
+    // a song asked for before needs no Deezer
+    s.ask(53, db::now()).await;
+    s.ok("star", &[("id", "dz-t-53")]).await;
+    s.ok("updatePlaylist", &[("playlistId", &pid), ("songIdToAdd", "dz-t-53")]).await;
+    // and one song's trouble leaves what an app hears of the others as it was
+    s.ok("lookupSongs", &[("id", "dz-t-54"), ("id", "dz-t-53"), ("fetch", "true")]).await;
+}

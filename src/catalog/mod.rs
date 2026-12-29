@@ -379,7 +379,12 @@ async fn cache_put(st: &AppState, kind: &str, key: &str, value: Option<&str>) {
 }
 
 pub async fn album_tracks(st: &AppState, album_id: &str) -> Vec<Value> {
-    st.catalog.dz.list(&format!("album/{album_id}/tracks"), &[("limit", "500")]).await
+    try_album_tracks(st, album_id).await.unwrap_or_default()
+}
+
+/// `album_tracks`, None when Deezer doesn't answer.
+pub async fn try_album_tracks(st: &AppState, album_id: &str) -> Option<Vec<Value>> {
+    st.catalog.dz.try_list(&format!("album/{album_id}/tracks"), &[("limit", "500")]).await
 }
 
 /// The Deezer album that is this library album (same name, same artist, most of your songs on it).
@@ -726,6 +731,14 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
     }
     tracing::info!(song = %format!("{main} - {}", s(&t, "title")), trial, "asked for");
     Ok(Asked::New)
+}
+
+/// Can this Deezer track be asked for now: it was asked for before, or Deezer answers about it? (`ask` says false both
+/// when Deezer doesn't know the song and when it doesn't answer; for someone's own heart the second isn't "done".)
+pub async fn can_ask(st: &AppState, key: &str) -> Result<bool> {
+    let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE key = ?").bind(key).fetch_one(&st.db).await?;
+    let Some(tid) = dz_id(key, 't').filter(|_| known == 0) else { return Ok(true) };
+    Ok(st.catalog.dz.try_get(&format!("track/{tid}"), &[]).await.is_some())
 }
 
 /// Ask for this Deezer track. False when Deezer doesn't know it (or, on trial, today's trials are used up).
