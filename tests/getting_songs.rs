@@ -638,3 +638,45 @@ async fn half_a_song_from_youtube_music_isnt_filed() {
     assert_eq!(s.filed(), Vec::<String>::new());
     assert_eq!(s.db("SELECT status || youtube_tries FROM request").await, "retry1", "it's asked again later");
 }
+
+/// yt-dlp: a song to keep (`-x`) and one to hear at once (`--print`); each run is a line in ytdlp.log.
+const QUICK_YTDLP: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+echo "$*" >> "$dir/ytdlp.log"
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-P" ] && out="${a#home:}"; prev="$a"; done
+info='{"id":"SONG0000070","title":"Song70","artists":["Beta"],"duration":2,"ext":"m4a"}'
+case " $* " in
+  *" --flat-playlist "*) sleep 1; echo '{"id":"SONG0000070","title":"Song70"}' ;;
+  *" --print "*) echo "$info"; cp "$dir/audio.m4a" "$out/song.m4a" ;;
+  *" --dump-json "*) echo "$info" ;;
+  *" -x "*) cp "$dir/audio.m4a" "$out/song.m4a" ;;
+esac
+"#;
+
+#[tokio::test]
+async fn hearted_then_played_is_downloaded_once() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dz = deezer(Arc::default()).await;
+    let s = Server::start(|c, d| {
+        c.deezer_url = dz;
+        c.youtube_music = true;
+        c.ytdlp = Some(d.join("tools/yt-dlp"));
+        c.ytdlp_warm = false;
+        tone(&d.join("tools/audio.m4a"));
+        script(&d.join("tools/yt-dlp"), QUICK_YTDLP);
+    })
+    .await;
+    s.work();
+    s.ok("star", &[("id", "dz-t-70")]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = s.http.get(s.url("stream", &[("id", "dz-t-70"), ("hold", "true"), ("instant", "true")])).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "audio/mp4", "heard at once");
+    r.bytes().await.unwrap();
+    until("it's in the library", async || s.db("SELECT local_id FROM request").await != "NULL").await;
+    let log = std::fs::read_to_string(s.dir.path().join("tools/ytdlp.log")).unwrap();
+    let downloads: Vec<&str> = log.lines().filter(|l| l.contains(" -x ") || l.contains(" --print ")).collect();
+    assert_eq!(downloads.len(), 1, "{downloads:#?}");
+}

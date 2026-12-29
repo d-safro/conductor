@@ -781,10 +781,17 @@ fn body(s: Arc<Session>, m: Arc<Media>, rx: watch::Receiver<State>, from: u64, t
 pub async fn keep(st: &AppState, r: &Req, work: &Path) -> Option<(String, Option<String>)> {
     let session = || st.instant.sessions.lock().unwrap().get(&r.key).cloned();
     let mut s = session();
-    if s.is_none() && r.folder == super::trial::FOLDER && available(st) {
-        // a song on trial was asked for by someone who's about to hear it: where YouTube Music is asked first, the
-        // download worker can be here a moment before that app's stream is. Wait for it, not to download it twice
-        for _ in 0..20 {
+    if s.is_none() && available(st) {
+        // a song on trial was asked for by someone who's about to hear it, and one hearted a moment ago may be played
+        // next: where YouTube Music is asked first, the download worker can be here a moment before that app's stream
+        // is. Wait for it, not to download it twice
+        let just_asked = "SELECT COUNT(*) FROM request WHERE key = ? AND asked_at > ?";
+        let wait = match sqlx::query_scalar::<_, i64>(just_asked).bind(&r.key).bind(now() - 10).fetch_one(&st.db).await {
+            _ if r.folder == super::trial::FOLDER => 20,
+            Ok(1..) => 30,
+            _ => 0,
+        };
+        for _ in 0..wait {
             tokio::time::sleep(Duration::from_millis(100)).await;
             s = session();
             if s.is_some() {
