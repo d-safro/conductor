@@ -13,6 +13,7 @@ pub async fn open(path: &Path) -> Result<Db> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
+        .with_regexp() // for smart playlists' text rules (api/smart.rs)
         .busy_timeout(Duration::from_secs(10));
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
     let migrator = sqlx::migrate!("./migrations");

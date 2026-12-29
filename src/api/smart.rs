@@ -106,10 +106,6 @@ fn text(v: &Value) -> String {
     }
 }
 
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
-
 /// One condition like `{"contains": {"title": "love"}}`, or a nested group.
 fn condition(c: &Value, out: &mut Vec<Bind>) -> Result<String> {
     let o = c.as_object().ok_or_else(|| anyhow!("a rule must be an object"))?;
@@ -133,32 +129,29 @@ fn condition(c: &Value, out: &mut Vec<Bind>) -> Result<String> {
     let b = body.as_object().filter(|b| b.len() == 1).ok_or_else(|| anyhow!("{op} needs one field"))?;
     let (fname, v) = b.iter().next().unwrap();
     let (col, kind) = field(fname).ok_or_else(|| anyhow!("unknown field: {fname}"))?;
-    let text_col = format!("{col} COLLATE NOCASE");
     let sql = match (op.as_str(), kind) {
-        // a song with several genres "is" each of them
-        ("is" | "isNot", Kind::Text) if fname.eq_ignore_ascii_case("genre") => {
-            out.push(Bind::Text(text(v)));
-            let has = crate::library::has_genre_sql("t.genre");
-            if op == "is" { has } else { format!("NOT ({has})") }
-        }
-        ("is", Kind::Text) => {
-            out.push(Bind::Text(text(v)));
-            format!("{text_col} = ?")
-        }
-        ("isNot", Kind::Text) => {
-            out.push(Bind::Text(text(v)));
-            format!("{text_col} != ?")
-        }
-        ("contains" | "notContains" | "startsWith" | "endsWith", Kind::Text) => {
-            let s = like_escape(&text(v));
-            let pat = match op.as_str() {
-                "startsWith" => format!("{s}%"),
-                "endsWith" => format!("%{s}"),
-                _ => format!("%{s}%"),
+        // in any case, in any alphabet (SQLite's own comparisons only know A-Z)
+        (_, Kind::Text) => {
+            let (word, not) = match op.as_str() {
+                "isNot" => ("is", "NOT "),
+                "notContains" => ("contains", "NOT "),
+                o => (o, ""),
             };
-            out.push(Bind::Text(pat));
-            let not = if op == "notContains" { "NOT " } else { "" };
-            format!("{col} {not}LIKE ? ESCAPE '\\'")
+            let mut value = text(v);
+            let (before, after) = match word {
+                // a song with several genres ("Pop; Rock") "is" each of them
+                "is" if fname.eq_ignore_ascii_case("genre") => {
+                    value = value.trim().to_string();
+                    (r"(?:\A|;)\s*", r"\s*(?:;|\z)")
+                }
+                "is" => (r"\A", r"\z"),
+                "startsWith" => (r"\A", ""),
+                "endsWith" => ("", r"\z"),
+                "contains" => ("", ""),
+                _ => bail!("{op} doesn't work with {fname}"),
+            };
+            out.push(Bind::Text(format!("(?i){before}{}{after}", regex::escape(&value))));
+            format!("{not}({col} REGEXP ?)")
         }
         ("is" | "isNot", Kind::Bool) => {
             let want = matches!(v, Value::Bool(true)) || matches!(v, Value::String(s) if s == "true") || v.as_i64() == Some(1);
@@ -324,12 +317,12 @@ mod tests {
         .unwrap();
         assert!(
             w.starts_with(
-                "(((an.starred_at IS NOT NULL)) = 1 AND (an.last_played IS NULL OR an.last_played < ?) AND (t.title LIKE ? ESCAPE"
+                "(((an.starred_at IS NOT NULL)) = 1 AND (an.last_played IS NULL OR an.last_played < ?) AND ((t.title REGEXP ?)"
             ),
             "{w}"
         );
         assert_eq!(t, "ORDER BY COALESCE(an.play_count, 0) DESC LIMIT 100 OFFSET 0");
-        assert_eq!(b[1], Bind::Text("%50\\%%".into()));
+        assert_eq!(b[1], Bind::Text("(?i)50%".into()));
         assert_eq!(b[2], Bind::Int(3));
         assert!(compile(&json!({"all": [{"is": {"nope": 1}}]})).is_err());
         let (_, t, _) = compile(&json!({"sort": "-year,title"})).unwrap();

@@ -219,6 +219,42 @@ async fn a_hung_audiomuse_doesnt_hold_up_the_radio() {
 }
 
 #[tokio::test]
+async fn smart_rules_match_in_any_case_in_any_alphabet() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    s.song("kino", "Группа крови (100%)", "Кино").await;
+    s.song("odos", "ΟΔΟΣ", "Κάποιος").await;
+    sqlx::query("UPDATE track SET genre = 'Pop; Русский рок' WHERE id = 'kino'").execute(&s.st.db).await.unwrap();
+    let boss = s.uid("boss").await;
+    let found = async |op: &str, field: &str, v: &str| {
+        let mut ids = api::smart::evaluate(&s.st, &boss, &json!({ "all": [{ op: { field: v } }] })).await.unwrap();
+        ids.retain(|i| i == "kino" || i == "odos");
+        ids.sort();
+        ids.join(" ")
+    };
+    for (op, field, v, want) in [
+        ("contains", "artist", "Кино", "kino"),
+        ("contains", "artist", "кино", "kino"),
+        ("is", "artist", "КИНО", "kino"),
+        ("is", "artist", "кин", ""),
+        ("startsWith", "title", "группа", "kino"),
+        ("startsWith", "title", "крови", ""),
+        ("endsWith", "title", "КРОВИ (100%)", "kino"),
+        ("contains", "title", "крови.(", ""), // signs are themselves
+        ("notContains", "artist", "кино", "odos"),
+        ("isNot", "artist", "кино", "odos"),
+        ("contains", "title", "οδος", "odos"),
+        ("is", "genre", "русский РОК ", "kino"),
+        ("is", "genre", "рок", ""),
+        ("isNot", "genre", "русский рок", "odos"),
+    ] {
+        assert_eq!(found(op, field, v).await, want, "{op} {field} {v}");
+    }
+}
+
+#[tokio::test]
 async fn sounds_like_fills_up_from_your_own_library() {
     if !have_ffmpeg() {
         return;
