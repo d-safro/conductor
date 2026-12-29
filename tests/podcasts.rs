@@ -220,6 +220,80 @@ async fn an_episode_heard_again_goes_on_where_you_stopped() {
     assert_eq!(s.episode(id).await["played"], true);
 }
 
+#[test]
+fn loosely_written_feeds_are_read() {
+    let good = feed("http://x", &[("a", "Tue, 10 Nov 2026 08:00:00 +0000")]);
+    let decl = r#"<?xml version="1.0"?>"#;
+    let with = |doctype: &str| good.replace(decl, &format!("{decl}{doctype}"));
+    for (what, xml) in [
+        ("a byte-order mark", format!("\u{feff}{good}")),
+        ("an empty line first", format!("\r\n{good}")),
+        ("a doctype", with("<!DOCTYPE rss>")),
+        ("a doctype with names of its own", with("\n<!-- made by -->\n<!DOCTYPE rss [<!ENTITY nbsp \"&#160;\">]>")),
+        ("Netscape's doctype", with(r#"<!DOCTYPE rss PUBLIC "-//Netscape Communications//DTD RSS 0.91//EN" "http://my.netscape.com/publish/formats/rss-0.91.dtd">"#)),
+    ] {
+        assert_eq!(parse_feed("http://x/f", &xml).map(|f| f.episodes.len()).ok(), Some(1), "{what}");
+    }
+    let title = |t: &str| parse_feed("http://x/f", &good.replace("<title>Show", &format!("<title>{t}"))).unwrap().title;
+    assert_eq!(title("Caf&eacute;&nbsp;&mdash; Q & A &amp; more"), "Café\u{a0}— Q & A & more");
+    assert_eq!(title("<![CDATA[Q & A &nbsp;]]>"), "Q & A &nbsp;");
+    assert!(parse_feed("http://x/f", "<html><body>Not found & gone</body></html>").is_err());
+}
+
+#[test]
+fn episode_dates_are_read_however_they_are_written() {
+    let at = |d: &str| parse_feed("http://x/f", &feed("http://x", &[("a", d)])).unwrap().episodes[0].published;
+    let eight = 1_794_297_600; // 10 Nov 2026 08:00 UTC
+    for (d, want) in [
+        ("Tue, 10 Nov 2026 08:00:00 +0000", eight),
+        ("Tue, 10 Nov 2026 08:00:00 GMT", eight),
+        ("Tue, 10 Nov 2026 08:00:00 UTC", eight),
+        ("Tue, 10 Nov 2026 08:00:00 EST", eight + 5 * 3600),
+        ("Tue, 10 Nov 2026 09:00:00 CET", eight),
+        ("Tue, 10 Nov 2026 09:00:00 BST", eight),
+        ("Tue, 10 Nov 2026 10:00:00 CEST", eight),
+        ("Tue, 10 November 2026 08:00:00 +0000", eight),
+        ("Tuesday, 10 Nov 2026 08:00:00 +0000", eight),
+        ("Tue, 10 Nov 2026 13:30:00 +05:30", eight),
+        ("Tue, 10 Nov 2026 05:00:00 GMT-3", eight),
+        ("Wed, 10 Nov 2026 08:00:00 +0000", eight), // it was a Tuesday
+        ("Tue, 10 Nov 2026 08:00:00", eight),
+        ("10 Nov 2026 08:00", eight),
+        ("10 Nov 2026", eight - 8 * 3600),
+        ("2026-11-10T08:00:00Z", eight),
+        ("2026-11-10T09:00:00+01:00", eight),
+        ("2026-11-10 08:00:00", eight),
+        ("2026-11-10", eight - 8 * 3600),
+        ("soon", 0),
+        ("99 Nov 2026 08:00:00 +0000", 0),
+    ] {
+        assert_eq!(at(d), want, "{d}");
+    }
+    assert_eq!(at("Tue, 08 Sept 2026 08:00:00 +0000"), at("Tue, 08 Sep 2026 08:00:00 +0000"));
+}
+
+#[tokio::test]
+async fn an_episode_whose_date_couldnt_be_read_gets_its_place_back() {
+    let h = host(&[("new", "a while ago"), ("old", "Fri, 09 Jan 2026 08:00:00 GMT")], false).await;
+    let s = Server::start(|_| {}).await;
+    s.ok("createPodcastChannel", &[("url", &format!("{}/feed.xml", h.base))]).await;
+    let titles = async || s.episodes().await.iter().map(|e| e["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(titles().await, ["old", "new"]);
+    // the show puts its feed right: the date follows
+    *h.feed.lock().unwrap() = feed(&h.base, &[("new", "Wed, 08 Jul 2026 07:00:00 GMT"), ("old", "Fri, 09 Jan 2026 08:00:00 GMT")]);
+    podcasts::refresh(&s.st, None).await;
+    assert_eq!(titles().await, ["new", "old"]);
+    // one that comes out later without a date is dated when it was first seen, and stays there
+    let eps = [("newest", ""), ("new", "Wed, 08 Jul 2026 07:00:00 GMT"), ("old", "Fri, 09 Jan 2026 08:00:00 GMT")];
+    *h.feed.lock().unwrap() = feed(&h.base, &eps);
+    podcasts::refresh(&s.st, None).await;
+    assert_eq!(titles().await, ["newest", "new", "old"]);
+    sqlx::query("UPDATE episode SET published_at = published_at - 86400 WHERE title = 'newest'").execute(&s.st.db).await.unwrap();
+    let was = s.episodes().await[0]["publishDate"].clone();
+    podcasts::refresh(&s.st, None).await;
+    assert_eq!(s.episodes().await[0]["publishDate"], was);
+}
+
 #[tokio::test]
 async fn a_show_removed_while_its_episodes_are_saved_leaves_nothing_behind() {
     let days = ["Fri, 13 Nov 2026 08:00:00 GMT", "Thu, 12 Nov 2026 08:00:00 GMT", "Wed, 11 Nov 2026 08:00:00 GMT"];

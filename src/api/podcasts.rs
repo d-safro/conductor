@@ -13,7 +13,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -23,6 +23,7 @@ use axum::{
     http::{StatusCode, header},
 };
 use futures_util::StreamExt;
+use regex::Regex;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
@@ -128,9 +129,164 @@ fn text(n: roxmltree::Node, ns: Option<&str>, name: &str) -> String {
     child(n, ns, name).and_then(|c| c.text()).unwrap_or("").trim().to_string()
 }
 
+/// HTML's names for characters, which XML doesn't have, as feeds use them.
+const HTML_NAMES: &[(&str, char)] = &[
+    ("nbsp", '\u{a0}'),
+    ("ndash", '–'),
+    ("mdash", '—'),
+    ("hellip", '…'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("laquo", '«'),
+    ("raquo", '»'),
+    ("bull", '•'),
+    ("middot", '·'),
+    ("copy", '©'),
+    ("reg", '®'),
+    ("trade", '™'),
+    ("deg", '°'),
+    ("euro", '€'),
+    ("pound", '£'),
+    ("agrave", 'à'),
+    ("aacute", 'á'),
+    ("acirc", 'â'),
+    ("atilde", 'ã'),
+    ("auml", 'ä'),
+    ("aring", 'å'),
+    ("aelig", 'æ'),
+    ("ccedil", 'ç'),
+    ("egrave", 'è'),
+    ("eacute", 'é'),
+    ("ecirc", 'ê'),
+    ("euml", 'ë'),
+    ("iacute", 'í'),
+    ("icirc", 'î'),
+    ("iuml", 'ï'),
+    ("ntilde", 'ñ'),
+    ("ograve", 'ò'),
+    ("oacute", 'ó'),
+    ("ocirc", 'ô'),
+    ("otilde", 'õ'),
+    ("ouml", 'ö'),
+    ("oslash", 'ø'),
+    ("ugrave", 'ù'),
+    ("uacute", 'ú'),
+    ("ucirc", 'û'),
+    ("uuml", 'ü'),
+    ("szlig", 'ß'),
+    ("Agrave", 'À'),
+    ("Aacute", 'Á'),
+    ("Auml", 'Ä'),
+    ("Aring", 'Å'),
+    ("Ccedil", 'Ç'),
+    ("Egrave", 'È'),
+    ("Eacute", 'É'),
+    ("Ntilde", 'Ñ'),
+    ("Oacute", 'Ó'),
+    ("Ouml", 'Ö'),
+    ("Oslash", 'Ø'),
+    ("Uacute", 'Ú'),
+    ("Uuml", 'Ü'),
+];
+
+/// A feed an XML reader refuses, with what's usually wrong put right: HTML's names for characters (`&nbsp;`), a plain
+/// "&", and control characters. What's in CDATA stays as it is. Its doctype goes: nothing needs it, and one made to
+/// could blow a small feed up to any size.
+fn mended(xml: &str) -> String {
+    static DOCTYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)^((?:<\?.*?\?>|<!--.*?-->|\s)*)<!DOCTYPE[^>\[]*(?:\[.*?\]\s*)?>").unwrap()
+    });
+    static AMP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<!\[CDATA\[.*?\]\]>|&(?:([A-Za-z][A-Za-z0-9]*);|#(?:[0-9]+|x[0-9A-Fa-f]+);)?").unwrap()
+    });
+    let xml: String = xml.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')).collect();
+    AMP.replace_all(&DOCTYPE.replace(&xml, "$1"), |m: &regex::Captures| {
+        let all = &m[0];
+        match m.get(1).map(|n| n.as_str()) {
+            Some("amp" | "lt" | "gt" | "quot" | "apos") => all.to_string(),
+            Some(n) => HTML_NAMES.iter().find(|(k, _)| *k == n).map_or_else(|| format!("&amp;{n};"), |(_, c)| c.to_string()),
+            None if all == "&" => "&amp;".into(),
+            None => all.to_string(),
+        }
+    })
+    .into_owned()
+}
+
+/// When an episode came out (0: it doesn't say, or not in a way that can be read). Feeds are written loosely: zones by
+/// other names, months and days in full, the wrong day of the week, the date as in the web's own formats.
+fn published(d: &str) -> i64 {
+    let d = d.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc2822(d).or_else(|_| chrono::DateTime::parse_from_rfc3339(d)) {
+        return t.timestamp();
+    }
+    static RSS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[A-Za-z]+[,.]?\s+)?(\d{1,2})[\s-]+([A-Za-z]{3})[A-Za-z]*[.,]?[\s-]+(\d{4})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(.*)$").unwrap()
+    });
+    static ISO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?(.*)$").unwrap()
+    });
+    let n = |m: &regex::Captures, i: usize| m.get(i).and_then(|x| x.as_str().parse::<u32>().ok()).unwrap_or(0);
+    let (year, month, day, m) = if let Some(m) = RSS.captures(d) {
+        const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        let Some(month) = MONTHS.iter().position(|x| m[2].eq_ignore_ascii_case(x)) else { return 0 };
+        (n(&m, 3), month as u32 + 1, n(&m, 1), m)
+    } else if let Some(m) = ISO.captures(d) {
+        (n(&m, 1), n(&m, 2), n(&m, 3), m)
+    } else {
+        return 0;
+    };
+    chrono::NaiveDate::from_ymd_opt(year as i32, month, day)
+        .and_then(|x| x.and_hms_opt(n(&m, 4), n(&m, 5), n(&m, 6)))
+        .map_or(0, |t| t.and_utc().timestamp() - zone(&m[7]))
+}
+
+/// A time zone's seconds ahead of UTC ("+02:00", "GMT-3", "CEST"); one that isn't known counts as UTC.
+fn zone(z: &str) -> i64 {
+    let z = z.trim().to_ascii_uppercase();
+    let name: String = z.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let rest = z[name.len()..].trim_start();
+    if let Some(sign) = rest.chars().next().filter(|c| matches!(c, '+' | '-')) {
+        let (h, m) = rest[1..].split_once(':').unwrap_or_else(|| {
+            let digits = rest[1..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - 1);
+            rest[1..1 + digits].split_at(digits.min(if digits == 3 { 1 } else { 2 }))
+        });
+        let secs = h.parse::<i64>().unwrap_or(0) * 3600 + m.get(..2).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
+        return if secs > 14 * 3600 { 0 } else if sign == '-' { -secs } else { secs };
+    }
+    let hours = match name.as_str() {
+        "WEST" | "BST" | "CET" | "MEZ" => 1,
+        "CEST" | "MESZ" | "EET" | "SAST" => 2,
+        "EEST" | "MSK" => 3,
+        "SGT" | "AWST" => 8,
+        "JST" | "KST" => 9,
+        "AEST" => 10,
+        "AEDT" => 11,
+        "NZST" => 12,
+        "NZDT" => 13,
+        "BRT" => -3,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ => 0,
+    };
+    hours * 3600
+}
+
 /// An RSS podcast feed.
 pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
-    let doc = roxmltree::Document::parse(xml).context("That address isn't a podcast feed")?;
+    let xml = xml.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
+    let fixed;
+    let doc = match roxmltree::Document::parse(xml) {
+        Ok(d) => d,
+        Err(_) => {
+            fixed = mended(xml);
+            roxmltree::Document::parse(&fixed).context("That address isn't a podcast feed")?
+        }
+    };
     let ch = doc.descendants().find(|n| n.has_tag_name("channel")).ok_or_else(|| anyhow!("That address isn't a podcast feed"))?;
     let image = child(ch, Some(ITUNES), "image")
         .and_then(|i| i.attribute("href"))
@@ -152,7 +308,6 @@ pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
         let Some(enc) = child(it, None, "enclosure") else { continue };
         let Some(eurl) = enc.attribute("url").filter(|u| !u.is_empty()) else { continue };
         let guid = Some(text(it, None, "guid")).filter(|g| !g.is_empty()).unwrap_or_else(|| eurl.to_string());
-        let published = chrono::DateTime::parse_from_rfc2822(&text(it, None, "pubDate")).map(|d| d.timestamp()).unwrap_or(0);
         let body = [text(it, Some(CONTENT), "encoded"), text(it, None, "description"), text(it, Some(ITUNES), "summary")]
             .into_iter()
             .find(|s| !s.is_empty())
@@ -162,7 +317,7 @@ pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
             guid,
             title: text(it, None, "title"),
             description: strip_html(&body).chars().take(4000).collect(),
-            published,
+            published: published(&text(it, None, "pubDate")),
             duration: seconds(&text(it, Some(ITUNES), "duration")),
             url: eurl.to_string(),
             size: enc.attribute("length").and_then(|l| l.parse().ok()).unwrap_or(0),
@@ -242,15 +397,19 @@ async fn store(st: &AppState, url: &str, f: &Feed, new_show: bool) -> Result<usi
         .await?;
     let mut new = 0;
     for e in &f.episodes {
+        // no date that can be read, in a show you follow already: it has just come out, as far as anyone can tell
+        let dated = e.published > 0;
+        let at = if dated || new_show { e.published } else { now() };
         let r = sqlx::query(
             "INSERT INTO episode (id, podcast_id, guid, title, description, published_at, duration, url, size, content_type, image)
              VALUES (?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, duration = excluded.duration,
                url = excluded.url, content_type = excluded.content_type, image = excluded.image,
+               published_at = CASE WHEN ? THEN excluded.published_at ELSE episode.published_at END,
                size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE episode.size END",
         )
-        .bind(&e.id).bind(&f.id).bind(&e.guid).bind(&e.title).bind(&e.description).bind(e.published).bind(e.duration)
-        .bind(&e.url).bind(e.size).bind(&e.content_type).bind(&e.image)
+        .bind(&e.id).bind(&f.id).bind(&e.guid).bind(&e.title).bind(&e.description).bind(at).bind(e.duration)
+        .bind(&e.url).bind(e.size).bind(&e.content_type).bind(&e.image).bind(dated)
         .execute(&mut *tx).await?;
         if r.rows_affected() > 0 && new_show {
             new += 1;
