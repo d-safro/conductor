@@ -44,6 +44,7 @@ pub fn is_audio(ext: &str) -> bool {
     AUDIO.contains(&ext)
 }
 
+#[derive(Clone)]
 pub struct Slskd {
     base: String,
     key: String,
@@ -331,6 +332,9 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .bind(&r.key)
         .execute(&st.db)
         .await?;
+    if wanted(st, &r.key).await?.is_none() {
+        return Ok((false, "no longer asked for".into())); // (cancelled while it was searched)
+    }
     let mut tried = tried;
     for (_, user, f) in cands.iter().take(5) {
         if crate::vpn::paused(st) {
@@ -343,7 +347,7 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
             continue;
         }
         let file = f["filename"].as_str().unwrap_or("").to_string();
-        sqlx::query(
+        let kept = sqlx::query(
             "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, tried_json = ?, same_album = ?, source = 'soulseek'
              WHERE key = ?",
         )
@@ -355,6 +359,10 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .bind(&r.key)
         .execute(&st.db)
         .await?;
+        if kept.rows_affected() == 0 {
+            stop(st, [(user.clone(), file)]);
+            return Ok((false, "no longer asked for".into()));
+        }
         return Ok((true, format!("{user}: {}", file.replace('\\', "/").rsplit('/').next().unwrap_or(""))));
     }
     let found = r.found || !cands.is_empty() || !tried.is_empty(); // it exists; the people sharing it just didn't send it yet
@@ -368,6 +376,62 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .execute(&st.db)
         .await?;
     Ok((false, if cands.is_empty() { "not found".into() } else { "found, but nobody reachable right now (will retry)".into() }))
+}
+
+/// The song, if it's still asked for and not on its way: a round takes minutes, and it can be cancelled, unhearted,
+/// set aside or given a file by hand meanwhile (or hearted, and is then filed in Songs/ and not on trial).
+async fn wanted(st: &AppState, key: &str) -> Result<Option<Req>> {
+    Ok(sqlx::query_as("SELECT * FROM request WHERE key = ? AND local_id IS NULL AND status IN ('retry', 'notfound')")
+        .bind(key)
+        .fetch_optional(&st.db)
+        .await?)
+}
+
+/// The Soulseek download (the person, their file) that brings this song and no other, if one is under way.
+pub(crate) async fn on_its_way(db: impl sqlx::SqliteExecutor<'_>, key: &str) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT slsk_user, slsk_file FROM request r WHERE key = ? AND status = 'queued' AND slsk_user IS NOT NULL AND slsk_file IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM request o WHERE o.key != r.key
+                AND ((o.status = 'queued' AND o.slsk_user = r.slsk_user AND o.slsk_file = r.slsk_file)
+                  OR (o.status = 'upgrading' AND o.up_user = r.slsk_user AND o.up_file = r.slsk_file)))",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Stop these Soulseek downloads: nobody waits for them any more. (In the background: slskd may take a moment.)
+pub(crate) fn stop(st: &AppState, downloads: impl IntoIterator<Item = (String, String)>) {
+    let downloads: Vec<_> = downloads.into_iter().collect();
+    let Some(sl) = super::requests::slskd(st).filter(|_| !downloads.is_empty() && !st.cfg.read_only) else { return };
+    tokio::spawn(async move {
+        let transfers = sl.get("/transfers/downloads").await.unwrap_or(Value::Null);
+        for u in transfers.as_array().into_iter().flatten() {
+            let user = u["username"].as_str().unwrap_or("");
+            for f in u["directories"].as_array().into_iter().flatten().flat_map(|d| d["files"].as_array().into_iter().flatten()) {
+                let ours = downloads.iter().any(|(who, file)| who == user && f["filename"] == file.as_str());
+                if ours && !f["state"].as_str().unwrap_or("").contains("Succeeded") {
+                    off_the_list(&sl, user, f).await;
+                }
+            }
+        }
+    });
+}
+
+/// Take a download that brought nothing off slskd's list, stopping it if it's still under way. slskd only stops
+/// such a one, and lets go of it once it has stopped: it's told again a moment later.
+async fn off_the_list(sl: &Slskd, user: &str, f: &Value) {
+    let path = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(f["id"].as_str().unwrap_or("")));
+    let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
+    if !f["state"].as_str().unwrap_or("").contains("Completed") {
+        let sl = sl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
+        });
+    }
 }
 
 pub(crate) fn urlencode(s: &str) -> String {
@@ -521,8 +585,15 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
                         }
                         continue;
                     };
+                    // (as it is now: it may have been cancelled, or hearted, since this look began)
+                    let now_asked: Option<Req> = sqlx::query_as("SELECT * FROM request WHERE key = ? AND slsk_file = ? AND local_id IS NULL")
+                        .bind(&r.key)
+                        .bind(file)
+                        .fetch_optional(&st.db)
+                        .await?;
+                    let Some(r) = now_asked else { continue };
                     tag_into_album(st, &r.key, &src).await;
-                    match file_it(st, r, &src).await {
+                    match file_it(st, &r, &src).await {
                         Ok(rel) => {
                             sqlx::query("UPDATE request SET status = 'done', rel = ?, arrived_at = ? WHERE key = ?")
                                 .bind(&rel)
@@ -1035,6 +1106,8 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
     let mut failed = None;
     let mut here = false;
     for s in order {
+        // (as it is now: this may have waited for its turn, or for the place before)
+        let Some(r) = &wanted(st, &r.key).await? else { return Ok(()) };
         if *s == Source::Soulseek {
             let Some(sl) = soulseek else { continue };
             match find_and_queue(st, sl, r).await {
@@ -1052,7 +1125,10 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
         } else if ask.contains(s) && sources::held(st).is_none() {
             // (asked again: the VPN can go down during a round)
             let got = match sources::fetch(st, *s, r).await {
-                Ok(Some(got)) => arrived(st, r, *s, got).await.map(Some),
+                Ok(Some(got)) => match arrived(st, r, *s, got).await {
+                    Ok(None) => return Ok(()),
+                    filed => filed,
+                },
                 other => other.map(|_| None),
             };
             let tries = match got {
@@ -1104,8 +1180,14 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
     }
 }
 
-/// A song YouTube Music or TIDAL gave: filed like any download. Returns where.
-async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result<String> {
+/// A song YouTube Music or TIDAL gave: filed like any download. Returns where. None: it isn't, nobody asks for it any
+/// more.
+async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result<Option<String>> {
+    let Some(r) = &wanted(st, &r.key).await? else {
+        info!(song = %r.title, "{}: no longer asked for", s.name());
+        let _ = tokio::fs::remove_dir_all(&got.work).await;
+        return Ok(None);
+    };
     tag_into_album(st, &r.key, &got.file).await;
     let filed = file_it(st, r, &got.file).await;
     let _ = tokio::fs::remove_dir_all(&got.work).await;
@@ -1124,7 +1206,7 @@ async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result
     .execute(&st.db)
     .await?;
     st.acquire_wake.notify_one(); // the next round adopts it (scan, hearts, playlists) without waiting
-    Ok(rel)
+    Ok(Some(rel))
 }
 
 // ───────────── upgrades ─────────────

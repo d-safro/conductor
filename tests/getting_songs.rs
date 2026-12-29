@@ -455,3 +455,87 @@ async fn every_song_asked_about_is_answered() {
     assert_eq!((&songs[148]["status"], &songs[148]["songId"]), (&json!("ready"), &json!(one)));
     assert_eq!(songs[149]["status"], "limit", "one nobody asked for yet");
 }
+
+// ───────────── cancelled on the way ─────────────
+
+/// yt-dlp: every song is there; a download (`-x`) says `fetching` and waits for `go`.
+const SLOW_YTDLP: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-P" ] && out="${a#home:}"; prev="$a"; done
+case " $* " in
+  *" --flat-playlist "*) echo '{"id":"SONG0000070","title":"Song70"}' ;;
+  *" --dump-json "*) echo '{"id":"SONG0000070","title":"Song70","artists":["Beta"],"duration":2,"ext":"m4a"}' ;;
+  *" -x "*) touch "$dir/fetching"; while [ ! -f "$dir/go" ]; do sleep 0.05; done; cp "$dir/audio.m4a" "$out/song.m4a" ;;
+esac
+"#;
+
+#[tokio::test]
+async fn cancelled_or_unhearted_during_the_fetch() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let mut filed = vec![];
+    for how in ["neither", "cancelRequest", "unstar"] {
+        let dz = deezer(Arc::default()).await;
+        let s = Server::start(|c, d| {
+            c.deezer_url = dz;
+            c.youtube_music = true;
+            c.instant_play = false;
+            c.ytdlp = Some(d.join("tools/yt-dlp"));
+            tone(&d.join("tools/audio.m4a"));
+            script(&d.join("tools/yt-dlp"), SLOW_YTDLP);
+        })
+        .await;
+        let tools = s.dir.path().join("tools");
+        s.work();
+        s.ok("star", &[("id", "dz-t-70")]).await;
+        until("the fetch begins", async || tools.join("fetching").exists()).await;
+        if how != "neither" {
+            s.ok(how, &[("id", "dz-t-70")]).await;
+        }
+        std::fs::write(tools.join("go"), "").unwrap();
+        let work = s.st.cfg.cache_dir().join("fetch");
+        until("the fetch is over", async || std::fs::read_dir(&work).is_ok_and(|d| d.count() == 0)).await;
+        filed.push(s.filed().len());
+    }
+    assert_eq!(filed, [1, 0, 0], "filed: (kept, cancelled, unhearted)");
+}
+
+#[tokio::test]
+async fn cancelled_or_unhearted_on_its_way_from_soulseek() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for how in ["cancelRequest", "unstar"] {
+        let sl: Arc<Mutex<Slskd>> = Arc::default();
+        sl.lock().unwrap().transfers = json!([
+            { "id": "t70", "filename": r"Music\Beta\Second\Song70.flac", "state": "InProgress", "size": 9 },
+            { "id": "t71", "filename": r"Music\Beta\Second\Song71.flac", "state": "InProgress", "size": 9 }]);
+        let s = Server::with_slskd(&sl, |_, _| {}).await;
+        s.queued(70).await;
+        s.ok("star", &[("id", "dz-t-70")]).await;
+        s.ok(how, &[("id", "dz-t-70")]).await;
+        assert_eq!(s.db("SELECT COUNT(*) FROM request").await, "0", "{how}");
+        until("slskd is told to stop", async || !sl.lock().unwrap().removed.is_empty()).await;
+        assert!(sl.lock().unwrap().removed.iter().all(|r| r == "peer/t70"), "only that one");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_before_its_turn() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    (sl.lock().unwrap().takes, sl.lock().unwrap().finds) = (Duration::from_millis(400), true);
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    for n in 1..=3 {
+        s.ask(n, 100 - n).await;
+    }
+    s.work();
+    until("the round begins", async || !sl.lock().unwrap().searches.is_empty()).await;
+    s.ok("cancelRequest", &[("id", "dz-t-2")]).await;
+    until("the last is asked for", async || sl.lock().unwrap().asked.iter().any(|a| a.1.contains("Song3"))).await;
+    assert!(!sl.lock().unwrap().searches.iter().any(|q| q.contains("Song2")), "nobody wants it any more");
+}

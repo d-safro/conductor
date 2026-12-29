@@ -936,6 +936,8 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     let lists: HashSet<&str> = changes.iter().filter(|c| c.0 == "playlist" || c.0 == "playlist_songs").map(|c| c.1.as_str()).collect();
     let mut unfollow = HashSet::new();
     let mut podcasts = vec![];
+    // songs it asked for that slskd is downloading
+    let mut coming = vec![];
     // the playlists this put back or deleted, for the owner's apps once it's all undone
     let mut changed_lists: Vec<(String, bool)> = vec![];
     for (kind, item, before) in &changes {
@@ -991,11 +993,13 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
                         sqlx::query("DELETE FROM request_want WHERE key = ? AND user_id = ? AND playlist_id = ?").bind(item).bind(u).bind(pl).execute(&mut *tx).await?;
                     }
                 }
-                sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL AND NOT EXISTS (SELECT 1 FROM request_want WHERE key = ?)")
+                let from = crate::catalog::acquire::on_its_way(&mut *tx, item).await;
+                let gone = sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL AND NOT EXISTS (SELECT 1 FROM request_want WHERE key = ?)")
                     .bind(item)
                     .bind(item)
                     .execute(&mut *tx)
                     .await?;
+                coming.extend(from.filter(|_| gone.rows_affected() > 0));
             }
             "podcast" => podcasts.push(item.clone()),
             _ => {}
@@ -1008,6 +1012,7 @@ pub async fn undo(st: &AppState, batch: &str) -> Result<()> {
     sqlx::query("DELETE FROM import_change WHERE batch_id = ?").bind(batch).execute(&mut *tx).await?;
     sqlx::query("UPDATE import_batch SET status = 'undone', done_at = ? WHERE id = ?").bind(now()).bind(batch).execute(&mut *tx).await?;
     tx.commit().await?;
+    crate::catalog::acquire::stop(st, coming);
     for (id, deleted) in &changed_lists {
         st.live.playlist_changed(&user, id, *deleted);
     }

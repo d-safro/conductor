@@ -106,8 +106,13 @@ pub async fn retry(st: &AppState, key: &str) -> bool {
 
 /// Stop asking for a song that isn't here yet. False when it's already here or unknown.
 pub async fn cancel(st: &AppState, key: &str) -> bool {
+    let from = acquire::on_its_way(&st.db, key).await;
     let r = sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await;
-    r.is_ok_and(|r| r.rows_affected() > 0)
+    let gone = r.is_ok_and(|r| r.rows_affected() > 0);
+    if gone {
+        acquire::stop(st, from);
+    }
+    gone
 }
 
 /// Set a song aside (no more automatic searches, out of the list to pick), or bring it back. False when it isn't

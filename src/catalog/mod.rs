@@ -900,8 +900,10 @@ async fn unwant(st: &AppState, key: &str, user_id: &str, album: bool) -> Result<
         return Ok(local);
     }
     let wanted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ?").bind(key).fetch_one(&st.db).await?;
-    if local.is_none() && wanted == 0 && (status == "retry" || status == "notfound") {
-        sqlx::query("DELETE FROM request WHERE key = ?").bind(key).execute(&st.db).await?;
+    if local.is_none() && wanted == 0 && matches!(status.as_str(), "retry" | "notfound" | "queued") {
+        let from = acquire::on_its_way(&st.db, key).await;
+        sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await?;
+        acquire::stop(st, from);
     }
     Ok(local)
 }
@@ -941,21 +943,23 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
 /// Let a mix's song go: not arrived, it's no longer asked for; arrived and not kept, it's deleted.
 /// Songs someone kept or wants (hearted, in a playlist) aren't touched.
 pub async fn let_go_of_mix_song(st: &AppState, key: &str, mix: &str) -> Result<()> {
-    type Row = (Option<String>, Option<String>, bool, Option<i64>, bool);
-    let row: Option<Row> = sqlx::query_as("SELECT mix, local_id, trial, kept_at, keep FROM request WHERE key = ?")
+    type Row = (Option<String>, bool, bool, Option<i64>, bool);
+    let row: Option<Row> = sqlx::query_as("SELECT mix, status = 'done' OR local_id IS NOT NULL, trial, kept_at, keep FROM request WHERE key = ?")
         .bind(key)
         .fetch_optional(&st.db)
         .await?;
-    let Some((m, local, trial, kept_at, keep)) = row else { return Ok(()) };
+    let Some((m, filed, trial, kept_at, keep)) = row else { return Ok(()) };
     let wanted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_want WHERE key = ?").bind(key).fetch_one(&st.db).await?;
     if m.as_deref() != Some(mix) || !trial || kept_at.is_some() || keep || wanted > 0 {
         return Ok(());
     }
-    if local.is_some() {
-        // the trial check decides (it keeps a song liked in the meantime): make it due now
+    if filed {
+        // the trial check decides once the scan has it (it keeps a song liked in the meantime): make it due now
         sqlx::query("UPDATE request SET trial_hours = 0 WHERE key = ?").bind(key).execute(&st.db).await?;
     } else {
+        let from = acquire::on_its_way(&st.db, key).await;
         sqlx::query("DELETE FROM request WHERE key = ? AND local_id IS NULL").bind(key).execute(&st.db).await?;
+        acquire::stop(st, from);
     }
     Ok(())
 }
