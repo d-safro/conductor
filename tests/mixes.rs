@@ -346,6 +346,45 @@ async fn release_radar_changes_when_there_are_as_many_songs_as_last_week() {
     assert_eq!(s.mix("radar").await.len(), 1);
 }
 
+#[tokio::test]
+async fn a_mix_switched_off_while_its_made_isnt_there() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // Deezer answers once `go` says so
+    let (go, asked) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let (g, n) = (go.clone(), asked.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dz = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        let (g, n) = (g.clone(), n.clone());
+        async move {
+            n.fetch_add(1, SeqCst);
+            while !g.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            axum::Json(json!({ "data": [] }))
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let songs: Vec<_> = (0..12).map(|i| song(&format!("A{i}/{i}.flac"), &format!("S{i}"), &format!("A{i}"), "B")).collect();
+    let s = start(&songs, |c| c.deezer_url = dz).await;
+    for i in 0..12 {
+        s.played(&format!("S{i}"), now() - i).await;
+    }
+    s.ok("getMixes", &[]).await; // the first ask: all four, Discover first
+    wait_for(async || asked.load(SeqCst) > 0, "Discover asking Deezer").await;
+    s.ok("setMix", &[("kind", "daylist"), ("enabled", "false")]).await;
+    go.store(true, SeqCst);
+    wait_for(async || s.number("SELECT COUNT(*) FROM mix_state WHERE last_at IS NOT NULL AND kind = 'radar'").await == 1, "the others made").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    mixes::tick(&s.st).await;
+    assert_eq!(s.number("SELECT COUNT(*) FROM playlist WHERE name LIKE 'Daylist%'").await, 0);
+    // on again: it's made
+    s.ok("setMix", &[("kind", "daylist"), ("enabled", "true")]).await;
+    wait_for(async || s.number("SELECT COUNT(*) FROM playlist WHERE name LIKE 'Daylist%'").await == 1, "the Daylist").await;
+}
+
 // ── Daily Mixes, Daylist ──
 
 /// 6 artists with 6 songs each; the first three are played.

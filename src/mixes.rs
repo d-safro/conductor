@@ -686,32 +686,52 @@ async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
     ids.len()
 }
 
-/// Make this mix now (one at a time per user and kind).
+async fn is_on(st: &AppState, uid: &str, kind: &str) -> bool {
+    let on: Option<bool> = sqlx::query_scalar("SELECT enabled FROM mix_state WHERE user_id = ? AND kind = ?")
+        .bind(uid)
+        .bind(kind)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    on.unwrap_or(true)
+}
+
+/// Make this mix now (one at a time per user and kind), unless it's switched off.
 pub async fn run(st: Arc<AppState>, uid: String, kind: String) {
     let key = (uid.clone(), kind.clone());
     if !RUNNING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
         return;
     }
-    let lib = Lib::load(&st, &uid).await;
-    let n = match kind.as_str() {
-        "discover" => make_discover(&st, &uid, &lib).await,
-        "radar" => make_radar(&st, &uid, &lib).await,
-        "daily" => Some(make_daily(&st, &uid, &lib).await),
-        _ => Some(make_daylist(&st, &uid, &lib).await),
+    if is_on(&st, &uid, &kind).await {
+        make(&st, &uid, &kind).await;
+        if !is_on(&st, &uid, &kind).await {
+            delete_playlists(&st, &uid, &kind).await; // switched off meanwhile
+        }
+    }
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
+async fn make(st: &AppState, uid: &str, kind: &str) {
+    let lib = Lib::load(st, uid).await;
+    let n = match kind {
+        "discover" => make_discover(st, uid, &lib).await,
+        "radar" => make_radar(st, uid, &lib).await,
+        "daily" => Some(make_daily(st, uid, &lib).await),
+        _ => Some(make_daylist(st, uid, &lib).await),
     };
     if let Some(n) = n {
-        tracing::info!(mix = label(&kind), songs = n, "mix made");
+        tracing::info!(mix = label(kind), songs = n, "mix made");
         let _ = sqlx::query("UPDATE mix_state SET last_at = ? WHERE user_id = ? AND kind = ?")
             .bind(now())
-            .bind(&uid)
-            .bind(&kind)
+            .bind(uid)
+            .bind(kind)
             .execute(&st.db)
             .await;
     } else {
         // (still due: tried again at the next tick)
-        tracing::warn!(mix = label(&kind), "mix not made: Deezer doesn't answer");
+        tracing::warn!(mix = label(kind), "mix not made: Deezer doesn't answer");
     }
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
 /// Every 10 minutes: the mixes that are due, for users whose apps have asked for mixes; and the fetching mixes'
@@ -734,7 +754,8 @@ pub async fn tick(st: &Arc<AppState>) {
         if due(&kind, last, Local::now()) {
             run(st.clone(), uid.clone(), kind.clone()).await;
         }
-        if kind == "discover" || kind == "radar" {
+        // (it may have been switched off while the mixes before it were made)
+        if (kind == "discover" || kind == "radar") && is_on(st, &uid, &kind).await {
             fill_fetched(st, &uid, &kind).await;
         }
     }
