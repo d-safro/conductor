@@ -484,7 +484,7 @@ pub fn source_json(r: &SourceRow) -> Value {
     json!({
         "playlistId": r.playlist_id, "name": r.name, "service": r.service, "serviceName": service.map(|s| s.name()).unwrap_or(&r.service),
         "url": r.url, "title": r.title, "songs": r.songs, "have": r.here, "waiting": r.waiting, "notFound": r.not_found,
-        "askMissing": r.ask, "keepSynced": r.keep_synced, "synced": r.synced_at, "syncing": r.syncing > 0, "error": r.error,
+        "askMissing": r.ask, "keepSynced": r.keep_synced, "synced": r.synced_at * 1000, "syncing": r.syncing > 0, "error": r.error,
     })
 }
 

@@ -131,7 +131,8 @@ EXTENSIONS = {
                        ("getLinkedPlaylists", "Your playlists that came from a link (id: only that playlist), each "
                         "with where from, how many songs it has there and here, and how many are on their way; the "
                         "services whose links this server reads (ready, or a note saying what's missing); canAsk: "
-                        "songs you don't have can be asked for. Version 2."),
+                        "songs you don't have can be asked for. `synced`: when it was last read, in milliseconds. "
+                        "Version 2."),
                        ("updateLinkedPlaylist", "id (the playlist), keepSynced: keep it up to date, or stop; sync = "
                         "true: read it again now (the import doing it is in the answer). Version 2."),
                        ("unlinkPlaylist", "id: forget where the playlist came from (it stays as it is). Version 2.")],

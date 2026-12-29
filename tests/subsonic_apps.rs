@@ -444,3 +444,21 @@ async fn plays_handed_in_together_keep_their_own_times() {
     let plays: Vec<(String, i64)> = sqlx::query_as("SELECT track_id, played_at FROM play ORDER BY track_id").fetch_all(&s.st.db).await.unwrap();
     assert_eq!(plays, [("a".to_string(), 1700000300), ("b".to_string(), 1700000900), ("c".to_string(), 1700000600)]);
 }
+
+#[tokio::test]
+async fn a_linked_playlist_says_when_it_was_updated() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    let p = s.playlist(&[]).await;
+    sqlx::query("INSERT INTO playlist_source (playlist_id, user_id, link, url, service, title, synced_at) VALUES (?, ?, 'deezer:playlist:1', 'https://x', 'deezer', 'L', 1798396797)")
+        .bind(&p)
+        .bind(s.uid("boss").await)
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    // in milliseconds, as every time in Conductor's own calls (and as Encore reads it)
+    let r = s.ok("boss", "getLinkedPlaylists", &[]).await;
+    assert_eq!(r["linkedPlaylists"]["playlist"][0]["synced"], 1798396797000_i64);
+}
