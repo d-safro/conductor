@@ -291,3 +291,39 @@ async fn most_of_the_songs_deleted_go_once_an_admin_says_so() {
     }
     assert_eq!((s.songs().await.len(), seem_gone().await), (12, Value::Null));
 }
+
+#[tokio::test]
+async fn deleted_songs_and_old_versions_stay_out_of_the_library() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let one = ["title=One", "artist=Alpha", "album=First"];
+    let s = Server::start(|m| {
+        tone(&m.join("a/1.flac"), &one, &[]);
+        tone(&m.join("a/2.flac"), &["title=Two", "artist=Alpha", "album=First"], &[]);
+        tone(&m.join(".mine/3.flac"), &["title=Three", "artist=Alpha", "album=First"], &[]);
+    })
+    .await;
+    let files = || async { s.songs().await.iter().map(|x| x["path"].as_str().unwrap().to_string()).collect::<std::collections::BTreeSet<_>>() };
+    let id: String = sqlx::query_scalar("SELECT id FROM track WHERE rel_path = 'a/1.flac'").fetch_one(&s.st.db).await.unwrap();
+    s.ok("star", &[("id", &id)]).await;
+
+    // one deleted in a file manager, an old version of another kept by Syncthing
+    for d in [".Trash-1000/files", ".stversions/a", "NAS/#recycle"] {
+        std::fs::create_dir_all(s.music.join(d)).unwrap();
+    }
+    std::fs::rename(s.music.join("a/1.flac"), s.music.join(".Trash-1000/files/1.flac")).unwrap();
+    std::fs::copy(s.music.join("a/2.flac"), s.music.join(".stversions/a/2~20261227-101010.flac")).unwrap();
+    std::fs::copy(s.music.join("a/2.flac"), s.music.join("NAS/#recycle/2.flac")).unwrap();
+    let mut rep = s.scan(false).await;
+    rep.trash_folders.sort();
+    assert_eq!((rep.added, rep.moved, rep.missing), (0, 0, 1), "{rep:?}");
+    assert_eq!(rep.trash_folders, [".Trash-1000", ".stversions", "NAS/#recycle"]);
+    assert_eq!(files().await, [".mine/3.flac", "a/2.flac"].map(String::from).into());
+
+    // taken out of the trash, it's the song it was
+    std::fs::rename(s.music.join(".Trash-1000/files/1.flac"), s.music.join("a/1.flac")).unwrap();
+    s.scan(false).await;
+    assert!(s.ok("getSong", &[("id", &id)]).await["song"]["starred"].is_string());
+    assert_eq!(files().await.len(), 3);
+}

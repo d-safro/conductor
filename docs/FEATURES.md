@@ -12,7 +12,10 @@ The detailed list. The [README](../README.md) has the short version.
   hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;
   songs of a folder taken out of the settings aren't listed until it's back. One album per album artist + album
   name; albums and artists are spelt as most of their songs spell them. Unchanged files are skipped, so a rescan
-  takes milliseconds.
+  takes milliseconds. Folders that hold deleted files or old versions are left out: `.Trash`, `.Trash-1000`, `.Trashes`,
+  `$RECYCLE.BIN`, a NAS's `#recycle`, `@Recycle` and `.recycle`, Syncthing's `.stversions`, Resilio's `.sync`,
+  `.dropbox.cache` and snapshots (`.snapshots`, `.snapshot`, `#snapshot`); the log of each scan names those it left
+  out. Any other folder is read, one that starts with a dot too.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
   with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone,

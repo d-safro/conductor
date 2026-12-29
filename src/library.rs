@@ -101,6 +101,8 @@ pub struct ScanReport {
     pub skipped_missing_guard: bool,
     /// files the drive gave an error for: what's known of them stays, and the next scan reads them
     pub unreadable: usize,
+    /// folders with deleted songs or their old versions (a trash, Syncthing's `.stversions`), which aren't looked into
+    pub trash_folders: Vec<String>,
 }
 
 /// Is this library's folder really there (and not an empty mount point)?
@@ -541,26 +543,53 @@ fn rel_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
 }
 
-/// The songs' files in a music folder, and the folders in it the drive gave an error for.
-fn walk(root: &Path) -> (Vec<FileStat>, Vec<String>) {
-    let mut out = vec![];
-    let mut unread = vec![];
-    for e in walkdir::WalkDir::new(root).follow_links(true) {
+/// Folders that systems, NAS boxes and sync programs keep deleted files and old versions in, by their names. (Any
+/// other folder is read, one that starts with a dot too: people do keep music in those.)
+fn is_trash(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        ".trash", ".trashes", "$recycle.bin", "#recycle", "@recycle", ".recycle", ".stversions", ".sync", ".dropbox.cache", ".snapshots",
+        ".snapshot", "#snapshot",
+    ];
+    let name = name.to_lowercase();
+    // (".Trash-1000": the user's number)
+    NAMES.contains(&name.as_str()) || name.strip_prefix(".trash-").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A music folder as it's found.
+#[derive(Default)]
+struct Found {
+    /// the songs' files
+    files: Vec<FileStat>,
+    /// folders the drive gave an error for
+    unread: Vec<String>,
+    /// folders left out (`is_trash`)
+    trash: Vec<String>,
+}
+
+fn walk(root: &Path) -> Found {
+    let mut out = Found::default();
+    let mut all = walkdir::WalkDir::new(root).follow_links(true).into_iter();
+    while let Some(e) = all.next() {
         let e = match e {
             Ok(e) => e,
             Err(e) => {
                 // (a link that leads nowhere, or round in a circle, isn't the drive's fault)
                 if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
                     warn!("a folder couldn't be read: {e}");
-                    unread.push(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
+                    out.unread.push(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
                 }
                 continue;
             }
         };
+        let name = e.file_name().to_string_lossy();
+        if e.depth() > 0 && e.file_type().is_dir() && is_trash(&name) {
+            out.trash.push(rel_path(root, e.path()));
+            all.skip_current_dir();
+            continue;
+        }
         if !e.file_type().is_file() {
             continue;
         }
-        let name = e.file_name().to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
@@ -570,9 +599,9 @@ fn walk(root: &Path) -> (Vec<FileStat>, Vec<String>) {
         }
         let Ok(md) = e.metadata() else { continue };
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        out.push(FileStat { rel: rel_path(root, e.path()), abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
+        out.files.push(FileStat { rel: rel_path(root, e.path()), abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
     }
-    (out, unread)
+    out
 }
 
 /// Whether a file is somewhere in a folder (both as the library writes them; "" is the music folder itself).
@@ -724,7 +753,8 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             continue;
         }
         let root = lib.path.clone();
-        let (files, unread) = tokio::task::spawn_blocking(move || walk(&root)).await?;
+        let Found { files, unread, trash } = tokio::task::spawn_blocking(move || walk(&root)).await?;
+        rep.trash_folders.extend(trash);
         let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, bool)>(
             "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
