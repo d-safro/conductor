@@ -578,8 +578,8 @@ fn is_trash(name: &str) -> bool {
 struct Found {
     /// the songs' files
     files: Vec<FileStat>,
-    /// folders the drive gave an error for
-    unread: Vec<String>,
+    /// folders (and single files) the drive gave an error for
+    unread: HashSet<String>,
     /// folders left out (`is_trash`)
     trash: Vec<String>,
     /// each folder's cover pictures, as one number that's another when one of them changes (`folder_picture`)
@@ -613,7 +613,7 @@ fn walk(root: &Path) -> Found {
                 // (a link that leads nowhere, or round in a circle, isn't the drive's fault)
                 if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
                     warn!("a folder couldn't be read: {e}");
-                    out.unread.push(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
+                    out.unread.insert(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
                 }
                 continue;
             }
@@ -635,7 +635,15 @@ fn walk(root: &Path) -> Found {
         if !picture && !AUDIO.contains(&ext.as_str()) {
             continue;
         }
-        let Ok(md) = e.metadata() else { continue };
+        let md = match e.metadata() {
+            Ok(md) => md,
+            Err(e) => {
+                if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    out.unread.insert(rel_path(root, e.path().unwrap_or(root)));
+                }
+                continue;
+            }
+        };
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
         if picture {
             let dir = e.path().parent().map(|d| rel_path(root, d)).unwrap_or_default();
@@ -649,9 +657,9 @@ fn walk(root: &Path) -> Found {
     out
 }
 
-/// Whether a file is somewhere in a folder (both as the library writes them; "" is the music folder itself).
-fn is_in(rel: &str, folder: &str) -> bool {
-    folder.is_empty() || rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
+/// Whether a file, or a folder it's in, is one of these (all as the library writes them; "" is the music folder itself).
+fn is_in(rel: &str, these: &HashSet<String>) -> bool {
+    these.contains("") || these.contains(rel) || rel.match_indices('/').any(|(i, _)| these.contains(&rel[..i]))
 }
 
 /// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`). Those that couldn't
@@ -818,7 +826,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         // (what's in a folder that couldn't be read isn't known to be gone)
         let gone: HashSet<String> = known
             .iter()
-            .filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str()) && !unread.iter().any(|d| is_in(r, d)))
+            .filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str()) && !is_in(r, &unread))
             .map(|(r, _)| r.clone())
             .collect();
         // (only the songs that were gone when it was said: a drive that drops now takes others with it)
