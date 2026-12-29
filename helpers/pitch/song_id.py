@@ -279,13 +279,29 @@ def load_saved():
     return n
 
 
+def readable(rel):
+    """Only names in UTF-8 can be saved here and found again by the server. Another one (from an old archive) is left out,
+    and said once."""
+    try:
+        rel.encode()
+        return True
+    except UnicodeEncodeError:
+        if rel not in _odd:
+            _odd.add(rel)
+            log(f"left out, its file name isn't UTF-8 (rename it): {rel.encode(errors='replace').decode()}")
+        return False
+
+
+_odd = set()
+
+
 def library():
     """Every song, newest files first."""
     files = []
     for root, _, names in os.walk(MUSIC):
         for n in names:
-            if n.lower().endswith(EXTS):
-                full = os.path.join(root, n)
+            full = os.path.join(root, n)
+            if n.lower().endswith(EXTS) and readable(os.path.relpath(full, MUSIC)):
                 try:
                     files.append((os.path.getmtime(full), os.path.relpath(full, MUSIC)))
                 except OSError:
