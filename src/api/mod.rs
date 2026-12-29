@@ -140,6 +140,8 @@ pub struct NowPlaying {
     pub username: String,
     pub client: String,
     pub at: i64,
+    /// from a playback report: the position (ms), when it was true (ms), and the speed
+    pub playhead: Option<(i64, i64, f64)>,
 }
 
 pub type Shared = Arc<AppState>;

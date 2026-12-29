@@ -7055,6 +7055,7 @@ async fn every_call_has_a_recorded_shape() {
         ("getSimilarSongs", vec![("id", one.as_str())]),
         ("getLyrics", vec![("artist", "Alpha"), ("title", "One")]),
         ("reportPlayback", vec![("mediaId", one.as_str()), ("mediaType", "song"), ("positionMs", "1000"), ("state", "playing")]),
+        ("getNowPlaying", vec![]),
         ("createInternetRadioStation", vec![("streamUrl", "http://radio.example/s"), ("name", "Test FM")]),
         ("createBookmark", vec![("id", one.as_str()), ("position", "1000")]),
         ("deleteBookmark", vec![("id", one.as_str())]),
