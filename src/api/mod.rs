@@ -152,7 +152,8 @@ fn cors() -> tower_http::cors::CorsLayer {
     tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::Any)
         .allow_methods([Method::GET, Method::POST, Method::HEAD, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::RANGE, header::AUTHORIZATION])
+        // (Last-Event-ID: the live updates, picked up where they broke off)
+        .allow_headers([header::CONTENT_TYPE, header::RANGE, header::AUTHORIZATION, header::HeaderName::from_static("last-event-id")])
         .expose_headers([header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_DISPOSITION])
         .max_age(std::time::Duration::from_secs(86400))
 }
