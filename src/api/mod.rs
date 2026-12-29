@@ -89,6 +89,8 @@ pub struct AppState {
     pub similar: crate::similar::Cache,
     /// what each song sounds like, as an index for "sounds like" (see `crate::audio`)
     pub sound: crate::audio::Analysis,
+    /// AudioMuse-AI didn't answer in time: not asked again before this time (see sonic::ask)
+    pub audiomuse_rests_until: std::sync::atomic::AtomicI64,
     /// each user's "Made for you" today: user id → (day, song ids), so it stays the same all day (see for_you)
     pub for_you: std::sync::Mutex<HashMap<String, (i64, Vec<String>)>>,
     /// conversions working right now (see media::transcoded)
@@ -124,6 +126,7 @@ impl AppState {
             lastfm_pending: Default::default(),
             similar: Default::default(),
             sound: Default::default(),
+            audiomuse_rests_until: Default::default(),
             for_you: Default::default(),
             transcode_slots,
             search: Default::default(),

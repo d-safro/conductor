@@ -188,3 +188,32 @@ async fn overlapping_changes_to_a_playlist_all_stay() {
     );
     assert_eq!(s.entries(&p).await, ["a", "d"]);
 }
+
+#[tokio::test]
+async fn a_hung_audiomuse_doesnt_hold_up_the_radio() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // it takes the connection and never answers
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = vec![];
+        loop {
+            held.push(l.accept().await.unwrap());
+        }
+    });
+    let s = Server::start(false, |c| c.audiomuse_url = Some(addr)).await;
+    s.songs(&["a", "b", "c"]).await;
+    // as Encore starts a radio: one call, then the other when that has nothing. An app gives up after 20-30 s.
+    let radio = async {
+        s.raw("getSonicSimilarTracks", &[("u", "boss"), ("p", "boss pass"), ("id", "a")]).await;
+        s.ok("boss", "getSimilarSongs2", &[("id", "a")]).await
+    };
+    let r = tokio::time::timeout(Duration::from_secs(18), radio).await.expect("no answer in 18 s");
+    assert_eq!(len(&r["similarSongs2"]["song"]), 3);
+    // the next ones don't wait for it again
+    let t = Instant::now();
+    s.ok("boss", "getSimilarSongs2", &[("id", "b")]).await;
+    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+}

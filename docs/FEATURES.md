@@ -273,8 +273,9 @@ The detailed list. The [README](../README.md) has the short version.
   Set `lidarr_url`, `lidarr_api_key`, and `lidarr_downloads` when Lidarr sees the downloads folder at another path.
 - **AudioMuse-AI** (optional; set `audiomuse_url` / `audiomuse_token`): `getSonicSimilarTracks` and `findSonicPath`
   from AudioMuse's analysis, and Encore's read-only recommendation calls at `/rest/audiomuse/<endpoint>` (an
-  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know) Conductor's
-  own analysis answers, and only for a song not analysed yet do these say "not available" (apps fall back).
+  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know, or when it
+  hasn't answered in 8 seconds, and then for the next two minutes) Conductor's own analysis answers, and only for a
+  song not analysed yet do these say "not available" (apps fall back).
 - **Scrobbling, for everyone** (`encore.scrobbling`): each user links their own **ListenBrainz** (their token,
   checked with ListenBrainz) and **Last.fm** (approved on Last.fm's own page; the server needs `lastfm_api_key` and
   `lastfm_secret`), in Encore's settings. Plays and "playing now" go to every service they linked; plays a service
