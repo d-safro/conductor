@@ -35,7 +35,8 @@ use crate::{
 
 const PAGE: &str = include_str!("../web/collab/index.html");
 const LIFETIME: i64 = 30 * 86400;
-const MAX_SONGS: usize = 500;
+/// Songs in the playlist that friends put there through its link (the owner's own don't count: it may be a long list).
+const MAX_SONGS: i64 = 500;
 /// (its own script by hash: crate::page)
 fn csp() -> &'static str {
     static C: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::page::csp(PAGE, CSP));
@@ -396,11 +397,20 @@ async fn action(
         if known == 0 {
             return err(StatusCode::BAD_REQUEST, "Unknown song");
         }
-        if ids.len() >= MAX_SONGS {
-            return err(StatusCode::CONFLICT, "The playlist is full");
-        }
         if ids.contains(&sid) {
             return Json(json!({ "ok": true, "already": true })).into_response();
+        }
+        let theirs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT track_id) FROM playlist_share_add WHERE token = ?
+             AND track_id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)",
+        )
+        .bind(&token)
+        .bind(&pid)
+        .fetch_one(&st.db)
+        .await
+        .unwrap_or(0);
+        if theirs >= MAX_SONGS {
+            return err(StatusCode::CONFLICT, "Friends have added as many songs as this link allows");
         }
         let r = sqlx::query(
             "INSERT INTO playlist_entry (playlist_id, position, track_id)

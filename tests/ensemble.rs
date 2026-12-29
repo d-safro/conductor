@@ -221,3 +221,33 @@ async fn what_the_host_said_before_doesnt_undo_what_they_said_after() {
     s.says(&tok, playhead(2, 19_980, false)).await;
     assert_eq!(playing().await, false);
 }
+
+#[tokio::test]
+async fn friends_can_add_to_a_long_playlist() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let (one, two, koi) = (s.song("One").await, s.song("Two").await, s.song("恋").await);
+    let list = s.ok("createPlaylist", &[("name", "Long"), ("songId", &one)]).await["playlist"]["id"].as_str().unwrap().to_string();
+    for i in 1..600 {
+        let q = sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)");
+        q.bind(&list).bind(i).bind(&one).execute(&s.st.db).await.unwrap();
+    }
+    let tok = s.ok("playlistShareStart", &[("id", &list)]).await["playlistShare"]["token"].as_str().unwrap().to_string();
+    let add = async |id: &str| s.guest_does(&format!("pl/{tok}/add"), json!({"id": id, "by": "Bob", "guest": "g1"})).await;
+    let (code, body) = add(&two).await;
+    assert_eq!(code, 200, "{body}");
+    // what friends themselves put in has a limit: 500 songs of theirs in the list (not those taken out since)
+    for i in 0..499 {
+        let q = sqlx::query("INSERT INTO playlist_share_add (token, track_id, by_name, guest, added_at) VALUES (?, ?, 'x', 'g2', 0)");
+        q.bind(&tok).bind(format!("theirs{i}")).execute(&s.st.db).await.unwrap();
+    }
+    assert_eq!(add(&koi).await.0, 200);
+    s.ok("updatePlaylist", &[("playlistId", &list), ("songIndexToRemove", "601")]).await;
+    for i in 0..499 {
+        let q = sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)");
+        q.bind(&list).bind(1000 + i).bind(format!("theirs{i}")).execute(&s.st.db).await.unwrap();
+    }
+    assert_eq!(add(&koi).await.0, 409);
+}

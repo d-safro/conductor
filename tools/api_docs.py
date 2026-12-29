@@ -98,7 +98,8 @@ EXTENSIONS = {
                      [("getSonicSimilarTracks", "Songs that sound like this one."),
                       ("findSonicPath", "A path of songs from one to another.")], ""),
     "encore.collabPlaylists": ("Chorus: friends add songs to your playlist through a link on the Jam listener "
-                               "(`/jam/pl/<token>`); they can take out only their own. Links last 30 days.",
+                               "(`/jam/pl/<token>`); they can take out only their own. Links last 30 days, and "
+                               "take 500 songs from friends, however long the playlist is.",
                                [("playlistShareStart", "A link for a playlist."), ("playlistShareEnd", "Stop it."),
                                 ("playlistShares", "Your playlists' links.")], ""),
     "encore.mixes": ("Repertoire: your mixes, as real playlists, per user: Discover Weekly, Release Radar, Daily Mix "
