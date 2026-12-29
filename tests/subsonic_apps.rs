@@ -338,6 +338,21 @@ async fn a_smart_playlists_changed_time_moves_with_its_songs() {
 }
 
 #[tokio::test]
+async fn extensions_are_told_before_a_login() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    // no login, and a made-up one (Aonsoku asks as dummy / dummy)
+    for login in [&[][..], &[("u", "dummy"), ("p", "dummy")]] {
+        let r = s.raw("getOpenSubsonicExtensions", login).await;
+        let names: Vec<&str> = r["openSubsonicExtensions"].as_array().unwrap_or_else(|| panic!("{r}")).iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(names.contains(&"songLyrics"), "{names:?}");
+    }
+    assert_eq!(s.raw("ping", &[]).await["error"]["code"], 10, "the rest still needs one");
+}
+
+#[tokio::test]
 async fn sounds_like_fills_up_from_your_own_library() {
     if !have_ffmpeg() {
         return;

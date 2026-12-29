@@ -388,6 +388,11 @@ async fn handle(State(st): State<Shared>, Path(method): Path<String>, req: Reque
         };
         return render(fmt, r.map(|v| Reply::Ok(json!({ "pair": v }))));
     }
+    if method == "getOpenSubsonicExtensions" {
+        // for anyone, whatever login came with it: apps ask before they have one (the OpenSubsonic spec says so, and
+        // Aonsoku asks with a made-up one)
+        return render(fmt, ok(extensions(&st.cfg)));
+    }
     let creds = Credentials { u: p.get("u"), p: p.get("p"), t: p.get("t"), s: p.get("s"), api_key: p.get("apiKey") };
     let user = match app_login(&st, &from, creds).await {
         Ok(u) => u,
@@ -463,6 +468,44 @@ pub(crate) fn request_from(st: &AppState, req: &Request) -> auth::Asker {
         .unwrap_or_default()
 }
 
+/// What this server can do beyond Subsonic (getOpenSubsonicExtensions).
+fn extensions(cfg: &Config) -> Value {
+    let all = json!([
+        { "name": "formPost", "versions": [1] },
+        { "name": "apiKeyAuthentication", "versions": [1] },
+        { "name": "songLyrics", "versions": [1] },
+        { "name": "transcodeOffset", "versions": [1] },
+        { "name": "indexBasedQueue", "versions": [1] },
+        { "name": "encore.devices", "versions": [1] },
+        { "name": "encore.sync", "versions": [1] },
+        { "name": "encore.pairing", "versions": [1] },
+        { "name": "encore.stats", "versions": [1] },
+        { "name": "encore.jam", "versions": [1, 2] },
+        { "name": "encore.smartPlaylists", "versions": [1] },
+        { "name": "encore.playlistImages", "versions": [1] },
+        { "name": "encore.sonic", "versions": [1] },
+        { "name": "encore.review", "versions": [1] },
+        { "name": "encore.collabPlaylists", "versions": [1] },
+        { "name": "encore.lyricsTranslation", "versions": [1] },
+        { "name": "encore.dj", "versions": [1] },
+        { "name": "encore.import", "versions": [1, 2] },
+        { "name": "encore.songId", "versions": [1] },
+        { "name": "encore.automix", "versions": [1] },
+        { "name": "encore.concerts", "versions": [1] },
+        { "name": "encore.mixes", "versions": [1] },
+        { "name": "encore.scrobbling", "versions": [1] },
+        { "name": "encore.forYou", "versions": [1] },
+        { "name": "encore.events", "versions": [1] },
+        { "name": "encore.requests", "versions": [1, 2] },
+        { "name": "encore.removeSongs", "versions": [1] },
+        { "name": "encore.search", "versions": [1] },
+        { "name": "encore.library", "versions": [1] },
+        { "name": "encore.tags", "versions": [1] },
+        { "name": "encore.account", "versions": [1, 2] },
+    ]);
+    json!({ "openSubsonicExtensions": all })
+}
+
 async fn dispatch(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
     if c.st.cfg.catalog
         && let Some(r) = catalog_api::intercept(c, method).await
@@ -477,39 +520,6 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
     match method {
         "ping" => empty(),
         "getLicense" => ok(json!({ "license": { "valid": true, "email": "", "licenseExpires": "2100-01-01T00:00:00Z" } })),
-        "getOpenSubsonicExtensions" => ok(json!({ "openSubsonicExtensions": [
-            { "name": "formPost", "versions": [1] },
-            { "name": "apiKeyAuthentication", "versions": [1] },
-            { "name": "songLyrics", "versions": [1] },
-            { "name": "transcodeOffset", "versions": [1] },
-            { "name": "indexBasedQueue", "versions": [1] },
-            { "name": "encore.devices", "versions": [1] },
-            { "name": "encore.sync", "versions": [1] },
-            { "name": "encore.pairing", "versions": [1] },
-            { "name": "encore.stats", "versions": [1] },
-            { "name": "encore.jam", "versions": [1, 2] },
-            { "name": "encore.smartPlaylists", "versions": [1] },
-            { "name": "encore.playlistImages", "versions": [1] },
-            { "name": "encore.sonic", "versions": [1] },
-            { "name": "encore.review", "versions": [1] },
-            { "name": "encore.collabPlaylists", "versions": [1] },
-            { "name": "encore.lyricsTranslation", "versions": [1] },
-            { "name": "encore.dj", "versions": [1] },
-            { "name": "encore.import", "versions": [1, 2] },
-            { "name": "encore.songId", "versions": [1] },
-            { "name": "encore.automix", "versions": [1] },
-            { "name": "encore.concerts", "versions": [1] },
-            { "name": "encore.mixes", "versions": [1] },
-            { "name": "encore.scrobbling", "versions": [1] },
-            { "name": "encore.forYou", "versions": [1] },
-            { "name": "encore.events", "versions": [1] },
-            { "name": "encore.requests", "versions": [1, 2] },
-            { "name": "encore.removeSongs", "versions": [1] },
-            { "name": "encore.search", "versions": [1] },
-            { "name": "encore.library", "versions": [1] },
-            { "name": "encore.tags", "versions": [1] },
-            { "name": "encore.account", "versions": [1, 2] },
-        ] })),
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
         "setSongTags" => tags_api::set_song_tags(c).await,
