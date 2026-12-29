@@ -272,8 +272,8 @@ EXTENSIONS = {
                         "Songs come from Soulseek, YouTube Music and TIDAL, whichever the server has turned on: "
                         "`sources` lists them in the order they're asked (soulseek, youtube, tidal), and each "
                         "request's `source` says where its file is from (\"\" while it's still looked for).",
-                        [("getRequests", "Newest first (songs by when they were asked for, Lidarr albums by their last "
-                          "search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
+                        [("getRequests", "Newest first (songs by when they were asked for, or, with `state=done` alone, by "
+                          "when they arrived; Lidarr albums by their last search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
                           "downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what "
                           "this user asked for (an admin; anyone else only their own). `offset`, `count` (default 50, "
                           "at most 500, 0 for the counts alone). `counts` and `onTrial` are of everything the filters "

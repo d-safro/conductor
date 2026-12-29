@@ -12,7 +12,7 @@ The songs asked for (Stagehand: hearted or added ⬇ songs, synced playlists; Au
 
 ## `getRequests`
 
-Newest first (songs by when they were asked for, Lidarr albums by their last search or download). `state`: only these (repeat it, or comma-separate): searching, queued, downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what this user asked for (an admin; anyone else only their own). `offset`, `count` (default 50, at most 500, 0 for the counts alone). `counts` and `onTrial` are of everything the filters but `state` leave, `total` of what `state` leaves too.
+Newest first (songs by when they were asked for, or, with `state=done` alone, by when they arrived; Lidarr albums by their last search or download). `state`: only these (repeat it, or comma-separate): searching, queued, downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what this user asked for (an admin; anyone else only their own). `offset`, `count` (default 50, at most 500, 0 for the counts alone). `counts` and `onTrial` are of everything the filters but `state` leave, `total` of what `state` leaves too.
 
 Parameters: `state`, `type`, `username`, `offset`, `count`.
 

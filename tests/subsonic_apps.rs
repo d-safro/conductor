@@ -485,3 +485,29 @@ async fn lyrics_while_the_music_drive_is_off() {
     let r = s.raw("getLyricsBySongId", &[&login[..], &[("id", "b")]].concat()).await;
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("drive")), "{r}");
 }
+
+#[tokio::test]
+async fn arrived_songs_come_newest_arrival_first() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |c| c.catalog = true).await;
+    // "late" was asked for first and arrived last; "new" is still looked for
+    for (key, status, asked, arrived) in [("dz-t-1", "done", 100, Some(900)), ("dz-t-2", "done", 200, Some(250)), ("dz-t-3", "done", 300, Some(350)), ("dz-t-4", "retry", 400, None)] {
+        sqlx::query("INSERT INTO request (key, title, artists_json, status, asked_at, arrived_at) VALUES (?, ?, '[\"Beta\"]', ?, ?, ?)")
+            .bind(key)
+            .bind(key)
+            .bind(status)
+            .bind(asked)
+            .bind(arrived)
+            .execute(&s.st.db)
+            .await
+            .unwrap();
+    }
+    let list = async |p: &[(&str, &str)]| {
+        let r = s.ok("boss", "getRequests", p).await;
+        r["requests"]["request"].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap()[5..].to_string()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(list(&[("state", "done"), ("count", "2")]).await, "1 3");
+    assert_eq!(list(&[]).await, "4 3 2 1", "all of them: by when they were asked for");
+}
