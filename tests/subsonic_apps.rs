@@ -487,6 +487,22 @@ async fn lyrics_while_the_music_drive_is_off() {
 }
 
 #[tokio::test]
+async fn a_paused_song_isnt_now_playing() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    s.songs(&["a"]).await;
+    let report = async |state: &str| {
+        s.ok("ann", "reportPlayback", &[("mediaId", "a"), ("mediaType", "song"), ("positionMs", "0"), ("state", state)]).await;
+        len(&s.ok("boss", "getNowPlaying", &[]).await["nowPlaying"]["entry"])
+    };
+    for (state, seen) in [("starting", 1), ("playing", 1), ("paused", 0), ("playing", 1), ("stopped", 0)] {
+        assert_eq!(report(state).await, seen, "{state}");
+    }
+}
+
+#[tokio::test]
 async fn arrived_songs_come_newest_arrival_first() {
     if !have_ffmpeg() {
         return;

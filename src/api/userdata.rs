@@ -131,7 +131,8 @@ fn now_playing_changed(c: &Ctx) {
 pub async fn report_playback(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("mediaId")?;
     match c.p.get("state").unwrap_or("playing") {
-        "stopped" => {
+        // (a paused song isn't playing: getNowPlaying has no way to say it's paused)
+        "stopped" | "paused" => {
             if c.st.now_playing.lock().await.remove(&(c.user.id.clone(), c.client.clone())).is_some() {
                 now_playing_changed(c);
             }
