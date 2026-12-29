@@ -151,6 +151,31 @@ async fn songs_that_cant_be_read_keep_their_details() {
     assert_eq!(s.list().await.len(), 3);
 }
 
+/// A song that's a link to another drive, which gives an error when it's asked what's there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_song_that_cant_be_looked_at_isnt_gone() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|m| {
+        tone(&m.join("1.flac"), &["title=One", "artist=Alpha"], &[]);
+        tone(&m.with_file_name("drive").join("2.flac"), &["title=Two", "artist=Alpha"], &[]);
+        std::os::unix::fs::symlink(m.with_file_name("drive").join("2.flac"), m.join("2.flac")).unwrap();
+    })
+    .await;
+    assert_eq!(s.list().await.len(), 2);
+    // (a file where its folder was: what's behind the link can't be asked, though it isn't said to be gone)
+    let drive = s.music.with_file_name("drive");
+    std::fs::rename(&drive, s.music.with_file_name("away")).unwrap();
+    std::fs::write(&drive, "").unwrap();
+    let rep = s.scan(false).await;
+    assert_eq!((rep.missing, s.list().await.len()), (0, 2), "{rep:?}");
+    // one that isn't there any more is gone
+    std::fs::remove_file(&drive).unwrap();
+    assert_eq!(s.scan(false).await.missing, 1);
+}
+
 #[tokio::test]
 async fn a_song_is_read_as_what_it_is_whatever_its_ending_says() {
     if !have_ffmpeg() {

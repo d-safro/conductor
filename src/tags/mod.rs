@@ -290,23 +290,6 @@ fn put_back(tag: &mut lofty::tag::Tag, field: &str, was: &[Value]) {
     }
 }
 
-/// The tag library can write an ID3 tag's several artists or genres in another order than they had, and the first is
-/// who a song is by. Given as one text (with ID3's own separator) they stay as they are.
-fn in_their_order(tag: &mut lofty::tag::Tag) {
-    use lofty::{prelude::ItemKey as K, tag::{ItemValue, TagItem, TagType}};
-    if tag.tag_type() != TagType::Id3v2 {
-        return;
-    }
-    for key in [K::TrackArtist, K::AlbumArtist, K::TrackArtists, K::Genre, K::Composer, K::MusicBrainzArtistId, K::MusicBrainzReleaseArtistId] {
-        let all: Vec<&str> = tag.get_strings(&key).collect();
-        if all.len() > 1 {
-            let one = all.join("\0");
-            tag.remove_key(&key);
-            tag.push(TagItem::new(key, ItemValue::Text(one)));
-        }
-    }
-}
-
 /// What the file's own tags say for these fields (null: nothing), to remember before they're changed; each also as it
 /// was written (`as_it_was`).
 fn file_tags(path: &Path, fields: &[String]) -> Result<Patch> {
@@ -398,7 +381,6 @@ fn write_file(path: &Path, p: &Patch) -> Result<()> {
             _ => {}
         }
     }
-    in_their_order(tag);
     write::save(tag, path).with_context(|| format!("writing the tags of {}", path.display()))?;
     Ok(())
 }

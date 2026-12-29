@@ -274,9 +274,21 @@ enum Sent<'a> {
     Upload(&'a [(&'a str, &'a str)], &'a [u8]),
 }
 
+/// qBittorrent is there and doesn't let Conductor in.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 async fn sign_in(st: &AppState, s: &Setup<'_>) -> Result<()> {
     let (Some(user), Some(pass)) = (st.cfg.qbittorrent_username.as_deref(), st.cfg.qbittorrent_password.as_deref()) else {
-        bail!("qBittorrent wants a sign-in (qbittorrent_username, qbittorrent_password)");
+        return Err(Refused("qBittorrent wants a sign-in (qbittorrent_username, qbittorrent_password)".into()).into());
     };
     let resp = st.torrents.http.post(format!("{}/api/v2/auth/login", s.qbit)).form(&[("username", user), ("password", pass)]).send().await;
     let resp = resp.map_err(|e| anyhow!("qBittorrent doesn't answer ({})", e.without_url()))?;
@@ -284,7 +296,7 @@ async fn sign_in(st: &AppState, s: &Setup<'_>) -> Result<()> {
     let ok = resp.status().is_success() && resp.text().await.unwrap_or_default().trim() != "Fails.";
     match cookie.filter(|c| ok && c.contains('=')) {
         Some(c) => *st.torrents.cookie.lock().unwrap() = Some(c),
-        None => bail!("qBittorrent doesn't take the sign-in (qbittorrent_username, qbittorrent_password)"),
+        None => return Err(Refused("qBittorrent doesn't take the sign-in (qbittorrent_username, qbittorrent_password)".into()).into()),
     }
     Ok(())
 }
@@ -314,7 +326,7 @@ async fn qbit(st: &AppState, path: &str, sent: Sent<'_>) -> Result<(StatusCode, 
                 continue;
             }
             if matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) {
-                bail!("qBittorrent refuses Conductor ({status})");
+                return Err(Refused(format!("qBittorrent refuses Conductor ({status})")).into());
             }
             return Ok((status, resp.text().await?));
         }
@@ -360,7 +372,17 @@ async fn sweep(st: &AppState) {
     let t = &st.torrents;
     let Some(since) = *t.stray.lock().unwrap() else { return };
     let Ok(_one) = t.adding.try_lock() else { return }; // (one being added now isn't in `held` yet)
-    let Ok(all) = tagged(st).await else { return };
+    let all = match tagged(st).await {
+        Ok(all) => all,
+        Err(e) => {
+            // (not asked again and again then: after five wrong passwords it locks this address out, and with it whoever
+            // else comes from there, for an hour. A restart, or the next torrent, looks again)
+            if e.is::<Refused>() {
+                *t.stray.lock().unwrap() = None;
+            }
+            return;
+        }
+    };
     let strays: Vec<String> = all.into_iter().filter(|h| !t.held.lock().unwrap().contains_key(h)).collect();
     if !strays.is_empty() {
         if let Err(e) = remove(st, &strays).await {

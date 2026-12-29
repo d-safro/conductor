@@ -10,7 +10,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use lofty::{config::WriteOptions, file::FileType, prelude::*, tag::Tag};
+use lofty::{
+    config::WriteOptions,
+    file::FileType,
+    id3::v2::Id3v2Tag,
+    prelude::*,
+    tag::{ItemValue, Tag, TagItem, TagType},
+};
 use tracing::warn;
 
 /// Write `tag` into the file at `path`. When its sound wouldn't be the same afterwards, or that can't be told, the
@@ -28,6 +34,32 @@ pub(crate) fn save(tag: &Tag, path: &Path) -> Result<()> {
     put_back(path, &old, &tmp, same_owner)
 }
 
+/// An ID3 tag with all there is in `tag`. The tag library's own way from one to the other loses some: of several
+/// lyricists or comments only the last is kept, the producer and MusicBrainz's number of the recording are left out.
+/// Its ID3 tag takes those, and what's there several times is given as one text (with ID3's own separator), so that
+/// all of it stays, in its order: the first artist is who a song is by. (Comments and lyrics may be several: each
+/// has its language. The people behind a song are a list of their own.)
+fn as_id3(tag: &Tag) -> Id3v2Tag {
+    use ItemKey as K;
+    let mut all: Vec<(&ItemKey, Vec<&str>)> = vec![];
+    for i in tag.items() {
+        let ItemValue::Text(text) = i.value() else { continue };
+        match all.iter_mut().find(|(key, _)| *key == i.key()) {
+            Some((_, texts)) => texts.push(text),
+            None => all.push((i.key(), vec![text])),
+        }
+    }
+    let apart = [K::Comment, K::Lyrics, K::Producer, K::Arranger, K::Engineer, K::MixDj, K::MixEngineer];
+    all.retain(|(key, texts)| texts.len() > 1 && !apart.contains(key));
+    let mut one = tag.clone();
+    for (key, texts) in all {
+        one.retain(|i| i.key() != key || i.value().text().is_none());
+        // (unchecked: a name the tag library doesn't know stays too)
+        one.push_unchecked(TagItem::new(key.clone(), ItemValue::Text(texts.join("\0"))));
+    }
+    one.into()
+}
+
 /// A copy of the file with these tags, its sound checked. True when it has the file's owner and is the only one
 /// (then it can simply take its place).
 fn tagged_copy(tag: &Tag, path: &Path, mut old: &File, tmp: &Path) -> Result<bool> {
@@ -35,7 +67,11 @@ fn tagged_copy(tag: &Tag, path: &Path, mut old: &File, tmp: &Path) -> Result<boo
     let heard = sound(path, kind).map_err(|e| anyhow!("its sound couldn't be checked: {e:#}"))?;
     let mut new = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(tmp).context("a copy couldn't be made beside it")?;
     std::io::copy(&mut old, &mut new)?;
-    tag.save_to_path(tmp, WriteOptions::default())?;
+    if tag.tag_type() == TagType::Id3v2 {
+        as_id3(tag).save_to_path(tmp, WriteOptions::default())?;
+    } else {
+        tag.save_to_path(tmp, WriteOptions::default())?;
+    }
     if sound(tmp, kind).ok() != Some(heard) {
         bail!("writing to it would have harmed its sound");
     }
@@ -368,6 +404,57 @@ mod tests {
             b[middle] ^= 1;
             std::fs::write(&p, &b).unwrap();
             assert_ne!(sound(&p, kind).ok(), Some(was), "{name}");
+        }
+    }
+
+    /// (what the tag library's own way of writing left out of an MP3 whose title was changed)
+    #[test]
+    fn everyone_behind_a_song_and_every_comment_stay_in_an_id3_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.mp3", "a.aiff", "a.wav"] {
+            let p = dir.path().join(name);
+            let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=2"]).arg(&p).status();
+            if !made.is_ok_and(|s| s.success()) {
+                return; // no ffmpeg here
+            }
+            let mut tag = Tag::new(TagType::Id3v2);
+            for (key, text) in [
+                (ItemKey::TrackTitle, "Old"),
+                (ItemKey::TrackArtist, "Zed\0Ann"),
+                (ItemKey::Lyricist, "Zed\0Ann"),
+                (ItemKey::Publisher, "Zed\0Ann"),
+                (ItemKey::Unknown("Dancers".into()), "Zed\0Ann"),
+                (ItemKey::Producer, "Zed"),
+                (ItemKey::Producer, "Ann"),
+                (ItemKey::MixEngineer, "Bob"),
+                (ItemKey::MusicBrainzRecordingId, "31f1aa2e"),
+                (ItemKey::RecordingDate, "1994-05-12"),
+                (ItemKey::TrackNumber, "3"),
+                (ItemKey::TrackTotal, "12"),
+            ] {
+                tag.push_unchecked(TagItem::new(key, ItemValue::Text(text.into())));
+            }
+            for (key, about, text) in [(ItemKey::Comment, "", "Nice"), (ItemKey::Comment, "iTunNORM", "0001"), (ItemKey::Lyrics, "", "La la")] {
+                let mut item = TagItem::new(key, ItemValue::Text(text.into()));
+                item.set_lang(*b"eng");
+                item.set_description(about.into());
+                tag.push(item);
+            }
+            Id3v2Tag::from(tag).save_to_path(&p, WriteOptions::default()).unwrap();
+            let read = || lofty::read_from_path(&p).unwrap().primary_tag().unwrap().clone();
+            let all = |t: &Tag| {
+                let mut v: Vec<String> = t.items().map(|i| format!("{:?} {:?} {} {:?}", i.key(), i.lang(), i.description(), i.value())).collect();
+                v.sort();
+                v
+            };
+            let mut new = read();
+            assert_eq!(new.item_count(), 19, "{name}: {:?}", all(&new));
+            new.set_title("New".into());
+            save(&new, &p).unwrap();
+            assert_eq!(all(&read()), all(&new), "{name}");
+            for key in [ItemKey::TrackArtist, ItemKey::Lyricist, ItemKey::Unknown("Dancers".into())] {
+                assert_eq!(read().get_strings(&key).collect::<Vec<_>>(), ["Zed", "Ann"], "{name}: {key:?}");
+            }
         }
     }
 }
