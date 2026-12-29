@@ -423,7 +423,7 @@
   $('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(searchTimer); search(); e.target.blur(); } });
   async function search() {
     const q = $('q').value.trim(), seq = ++searchSeq, out = $('results');
-    if (q.length < 2) { out.textContent = ''; return; }
+    if (!q) { out.textContent = ''; return; }
     try {
       const r = await fetch(base + '/search?q=' + encodeURIComponent(q) + '&g=' + encodeURIComponent(gid), { cache: 'no-store' });
       const j = await r.json();

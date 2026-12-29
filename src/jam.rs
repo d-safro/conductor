@@ -550,7 +550,7 @@ async fn search(
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
-    if text.chars().count() < 2 {
+    if text.is_empty() {
         return Json(json!({ "songs": [] })).into_response();
     }
     let owner = st.live.lock().jams.get(&token).map(|j| j.owner_id.clone()).unwrap_or_default();

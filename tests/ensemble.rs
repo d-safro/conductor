@@ -325,3 +325,18 @@ async fn an_ensemble_started_on_another_device_goes_on_there_only() {
     s.ok("jamEnd", &[("token", &tok), ("id", PHONE)]).await;
     assert_eq!(s.guest(&tok).await.0, 410);
 }
+
+#[tokio::test]
+async fn friends_find_a_song_whose_name_is_one_character() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let koi = s.song("恋").await;
+    let list = s.ok("createPlaylist", &[("name", "Party")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    let share = s.ok("playlistShareStart", &[("id", &list)]).await["playlistShare"]["token"].as_str().unwrap().to_string();
+    for link in [s.ensemble().await, format!("pl/{share}")] {
+        assert_eq!(s.guest(&format!("{link}/search?q=%E6%81%8B")).await.1["songs"][0]["id"], koi.as_str(), "{link}");
+        assert_eq!(s.guest(&format!("{link}/search?q=%20")).await.1["songs"], json!([]));
+    }
+}
