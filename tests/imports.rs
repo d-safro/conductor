@@ -310,6 +310,123 @@ async fn a_liked_song_that_was_downloaded_keeps_the_date_it_was_liked() {
     assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-02-03T00:00:00Z"));
 }
 
+const LONG: &str = "37i9dQZF1DXcBWIGoYBM5M";
+
+/// A signed-in Spotify with a playlist of 250 songs, whose public page shows the first 100. `bad`: the paths that
+/// fail, once `failing` is set.
+async fn long_spotify_playlist(bad: &'static [&'static str], failing: Arc<AtomicBool>) -> String {
+    stand_in(move |path: String, query: String| {
+        let failing = failing.load(Ordering::SeqCst);
+        async move {
+            let path = path.replace(LONG, "LONG");
+            if failing && bad.contains(&path.as_str()) {
+                return (if path.contains("token") { 400 } else { 503 }, json!({}));
+            }
+            let id = |i: usize| format!("{i:0>22}");
+            match path.as_str() {
+                "/acc/api/token" => (200, json!({ "access_token": "tok" })),
+                "/api/playlists/LONG" => (200, json!({ "name": "Long", "description": "" })),
+                "/api/playlists/LONG/items" => {
+                    let from: usize = query.split('&').find_map(|x| x.strip_prefix("offset=")).and_then(|x| x.parse().ok()).unwrap_or(0);
+                    let items: Vec<Value> = (from..(from + 100).min(250))
+                        .map(|i| json!({ "track": { "type": "track", "id": id(i), "name": format!("Song {i}"), "artists": [{ "name": "Alpha" }], "duration_ms": 100_000 } }))
+                        .collect();
+                    (200, json!({ "items": items, "next": (from + 100 < 250).then(|| format!("/playlists/{LONG}/items?limit=100&offset={}", from + 100)) }))
+                }
+                "/embed/playlist/LONG" => {
+                    let rows: Vec<Value> = (0..100)
+                        .map(|i| json!({ "entityType": "track", "title": format!("Song {i}"), "subtitle": "Alpha", "duration": 100_000, "uri": format!("spotify:track:{}", id(i)) }))
+                        .collect();
+                    let next = json!({ "props": { "pageProps": { "state": { "data": { "entity": { "type": "playlist", "name": "Long", "trackList": rows } } } } } });
+                    (200, json!(format!(r#"<script id="__NEXT_DATA__" type="application/json">{next}</script>"#)))
+                }
+                _ => (404, json!({})),
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_linked_playlist_isnt_cut_when_its_service_fails() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for bad in [&["/api/playlists/LONG"][..], &["/acc/api/token"], &["/api/playlists/LONG/items", "/api/playlists/LONG/tracks"]] {
+        let failing = Arc::new(AtomicBool::new(false));
+        let base = long_spotify_playlist(bad, failing.clone()).await;
+        let s = state(&[("Song 0", "Alpha", "A", 100)], |c| {
+            c.spotify_web_url = base.clone();
+            c.spotify_api_url = format!("{base}/api");
+            c.spotify_accounts_url = format!("{base}/acc");
+        })
+        .await;
+        sqlx::query("INSERT INTO setting (key, value) VALUES ('spotify_token', '{\"client_id\":\"c\",\"refresh_token\":\"r\"}')").execute(&s.st.db).await.unwrap();
+        let input = json!({ "link": format!("https://open.spotify.com/playlist/{LONG}"), "login": true });
+        let keep = Options { keep_synced: Some(true), ..Options::only("playlists") };
+        // brought in while it fails: the public page's first 100 are better than nothing
+        failing.store(true, Ordering::SeqCst);
+        s.import(input.clone(), keep.clone()).await.unwrap();
+        let songs = async || -> (i64, Option<String>) { sqlx::query_as("SELECT songs, error FROM playlist_source").fetch_one(&s.st.db).await.unwrap() };
+        assert_eq!(songs().await, (100, None), "{bad:?}");
+        failing.store(false, Ordering::SeqCst);
+        let due = async || {
+            sqlx::query("UPDATE playlist_source SET synced_at = 1").execute(&s.st.db).await.unwrap();
+            jobs::update_due(&s.st).await.unwrap()
+        };
+        assert_eq!(due().await, 1);
+        assert_eq!(songs().await, (250, None), "{bad:?}: all of them once the sign-in works");
+        // then it fails: the playlist stays, and says why
+        failing.store(true, Ordering::SeqCst);
+        assert_eq!(due().await, 0);
+        let (n, why) = songs().await;
+        assert_eq!(n, 250, "{bad:?}");
+        assert!(why.as_deref().is_some_and(|w| w.contains("first 100") && w.contains("sign-in")), "{why:?}");
+        // the same when the link is pasted again
+        assert!(s.import(input, keep).await.is_err());
+        assert_eq!(songs().await.0, 250);
+        failing.store(false, Ordering::SeqCst);
+        assert_eq!(due().await, 1);
+        assert_eq!(songs().await, (250, None));
+    }
+}
+
+#[tokio::test]
+async fn a_linked_deezer_playlist_isnt_cut_when_a_page_fails() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let busy = json!({ "error": { "type": "Exception", "message": "Service busy", "code": 700 } });
+    for (status, answer) in [(200, busy), (403, json!({}))] {
+        let failing = Arc::new(AtomicBool::new(false));
+        let f = failing.clone();
+        let base = stand_in(move |path: String, query: String| {
+            let failure = f.load(Ordering::SeqCst).then(|| (status, answer.clone()));
+            async move {
+                let from: usize = query.split('&').find_map(|x| x.strip_prefix("index=")).and_then(|x| x.parse().ok()).unwrap_or(0);
+                match (path.as_str(), failure) {
+                    ("/playlist/5", _) => (200, json!({ "id": 5, "title": "Long" })),
+                    ("/playlist/5/tracks", Some(f)) if from == 100 => f,
+                    ("/playlist/5/tracks", _) => {
+                        let songs: Vec<Value> = (from..(from + 100).min(150)).map(|i| json!({ "id": 1000 + i, "title": format!("Song {i}"), "artist": { "name": "Alpha" }, "duration": 100 })).collect();
+                        (200, json!({ "data": songs, "next": (from == 0).then_some("more") }))
+                    }
+                    _ => (404, json!({})),
+                }
+            }
+        })
+        .await;
+        let s = state(&[("Song 0", "Alpha", "A", 100)], |c| c.deezer_url = base).await;
+        s.import(json!({ "link": "https://www.deezer.com/playlist/5" }), Options { keep_synced: Some(true), ..Options::only("playlists") }).await.unwrap();
+        failing.store(true, Ordering::SeqCst);
+        sqlx::query("UPDATE playlist_source SET synced_at = 1").execute(&s.st.db).await.unwrap();
+        jobs::update_due(&s.st).await.unwrap();
+        let (n, why): (i64, Option<String>) = sqlx::query_as("SELECT songs, error FROM playlist_source").fetch_one(&s.st.db).await.unwrap();
+        assert_eq!(n, 150, "{status}");
+        assert!(why.is_some_and(|w| w.contains("Deezer")), "{status}: it says why");
+    }
+}
+
 /// Spotify with these Liked Songs, and Deezer: it knows "Wanted" (by ISRC), and its answer about the song whose ISRC is
 /// SLOW waits until `gate` opens (`asked`: it's being asked).
 async fn synced(liked: Arc<std::sync::Mutex<Vec<Value>>>, songs: &[T], gate: Arc<tokio::sync::Semaphore>, asked: Arc<AtomicBool>) -> State {

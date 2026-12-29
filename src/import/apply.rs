@@ -558,12 +558,20 @@ async fn playlist_for(db: &Db, user: &str, l: &PlanList, source: &str, taken: &H
     .bind(user)
     .fetch_optional(db)
     .await?;
-    if linked.is_some() {
-        return Ok(linked);
+    if let Some(pid) = linked {
+        let songs: i64 = sqlx::query_scalar("SELECT songs FROM playlist_source WHERE playlist_id = ?").bind(&pid).fetch_one(db).await?;
+        if let Some(why) = &src.partial
+            && songs > (l.ids.len() + l.missing.len()) as i64
+        {
+            anyhow::bail!("{why} The playlist here has {songs} songs, so it's left as it is.");
+        }
+        return Ok(Some(pid));
     }
     let Some(named) = imported_playlist(db, user, &l.name, source, taken).await? else { return Ok(None) };
     let elsewhere: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_source WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
-    Ok((elsewhere == 0).then_some(named))
+    let songs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM playlist_entry WHERE playlist_id = ?").bind(&named).fetch_one(db).await?;
+    let cut = src.partial.is_some() && songs > l.ids.len() as i64;
+    Ok((elsewhere == 0 && !cut).then_some(named))
 }
 
 /// What importing the plan would change for this user (nothing is written).

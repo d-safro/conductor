@@ -137,6 +137,9 @@ pub struct Source {
     pub url: String,
     /// spotify · apple · deezer · tidal
     pub service: String,
+    /// why only some of its songs could be read, when that's so: a longer playlist here isn't cut to them
+    #[serde(skip)]
+    pub partial: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]

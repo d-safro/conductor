@@ -330,7 +330,8 @@ The detailed list. The [README](../README.md) has the short version.
     added, songs removed there go, the order follows. Songs you added here by hand don't survive an update; unlink the
     playlist to keep it as it is.
   - *Kept up to date:* a linked playlist can be read again by itself every `link_sync_hours` (a day), for playlists
-    that change (a weekly one, a friend's). One that can't be read any more keeps its songs and says why.
+    that change (a weekly one, a friend's). One that can't be read any more, or only in part, keeps its songs
+    and says why.
   - *What it needs:* Spotify, Apple Music and Deezer need no account and no key. Only what's public (or shared by
     link) can be read. Spotify without a sign-in gives a playlist's first 100 songs (the server's own Spotify
     sign-in, when Spotify sync has one, gives them all, for its owner and admins); Apple Music's page gives about
