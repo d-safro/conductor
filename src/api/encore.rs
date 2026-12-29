@@ -700,6 +700,7 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
     let listen = c.p.bool("listen");
     let (token, listen) = {
         let mut g = c.st.live.lock();
+        crate::jam::end_forgotten(&mut g);
         let existing = g.jams.values().find(|j| j.owner_id == c.user.id).map(|j| j.token.clone()); // one Jam per account
         let token = existing.unwrap_or_else(|| format!("{}{}", db::random_id(), &db::random_id()[..8]));
         let j = g.jams.entry(token.clone()).or_insert_with(|| live::Jam {
@@ -751,6 +752,7 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         play.insert("at".into(), at.min(now + 250).into());
     }
     let mut g = c.st.live.lock();
+    crate::jam::end_forgotten(&mut g);
     let Some(j) = g.jams.get_mut(token).filter(|j| j.owner_id == c.user.id) else { return Err(jam_gone()) };
     let mut songs: Vec<&Value> = vec![];
     if let Some(n) = state.get("now") {
@@ -790,6 +792,7 @@ pub async fn jam_poll(c: &Ctx) -> Result<Reply, ApiError> {
     let out =
         c.st.live
             .wait(wait, |g, last| {
+                crate::jam::end_forgotten(g);
                 let Some(j) = g.jams.get_mut(&token).filter(|j| j.owner_id == owner) else { return Some(None) };
                 let now = now_ms();
                 j.seen_ms = now;

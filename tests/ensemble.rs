@@ -176,3 +176,23 @@ async fn many_friends_behind_one_address_can_search_and_add() {
         }
     }
 }
+
+#[tokio::test]
+async fn an_ensemble_its_host_forgot_closes_after_12_hours() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.song("One").await;
+    let tok = s.ensemble().await;
+    s.says(&tok, json!({"now": {"id": one}, "queue": [], "listen": true})).await;
+    let quiet_for = |hours: i64| s.st.live.lock().jams.get_mut(&tok).unwrap().seen_ms -= hours * 3600 * 1000;
+    quiet_for(11);
+    assert_eq!(s.guest(&format!("{tok}/stream/{one}")).await.0, 200);
+    quiet_for(2);
+    assert_eq!(s.guest(&format!("{tok}/stream/{one}")).await.0, 410);
+    assert_eq!(s.guest(&tok).await.0, 410);
+    assert_eq!(s.guest(&format!("{tok}/search?q=one")).await.0, 410);
+    assert_eq!(s.guest_does(&format!("{tok}/add"), json!({"id": one})).await.0, 410);
+    assert_ne!(s.ensemble().await, tok, "the next Ensemble has a link of its own");
+}

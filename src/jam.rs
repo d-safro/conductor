@@ -84,8 +84,7 @@ pub async fn load(st: &AppState) {
 pub async fn save(st: &AppState) {
     let rows: Vec<(String, String, String, i64)> = {
         let mut g = st.live.lock();
-        let n = now_ms();
-        g.jams.retain(|_, j| n - j.seen_ms < LIFETIME_MS);
+        end_forgotten(&mut g);
         g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms)).collect()
     };
     let Ok(mut tx) = st.db.begin().await else { return };
@@ -115,9 +114,17 @@ fn err(code: StatusCode, msg: &str) -> Response {
     (code, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": msg }))).into_response()
 }
 
+/// Ends the Jams whose host's app wasn't heard from for `LIFETIME_MS` (it went away without End).
+pub(crate) fn end_forgotten(g: &mut live::Inner) {
+    let n = now_ms();
+    g.jams.retain(|_, j| n - j.seen_ms < LIFETIME_MS);
+}
+
 /// Is there such a Jam? (and touch nothing else)
 fn exists(st: &AppState, token: &str) -> bool {
-    token_ok(token) && st.live.lock().jams.contains_key(token)
+    let mut g = st.live.lock();
+    end_forgotten(&mut g);
+    token_ok(token) && g.jams.contains_key(token)
 }
 
 /// Who's asking, for the rate limits. X-Forwarded-For counts only when the connection comes from a proxy on this
@@ -336,6 +343,7 @@ async fn events(
             let now = now_ms();
             let news = {
                 let mut g = st.live.lock();
+                end_forgotten(&mut g);
                 match g.jams.get_mut(&token) {
                     None => None,
                     Some(j) => {
@@ -400,6 +408,9 @@ async fn stream(
 ) -> Response {
     if !token_ok(&token) || !id_ok(&id) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if !exists(&st, &token) {
+        return err(StatusCode::GONE, "This Jam has ended");
     }
     let allowed = st.live.lock().jams.get(&token).map(|j| (j.listen, j.may_stream(&id)));
     match allowed {
@@ -582,7 +593,7 @@ struct CoverQ {
 }
 
 async fn cover(State(st): State<Shared>, Path((token, id)): Path<(String, String)>, Query(q): Query<CoverQ>) -> Response {
-    let allowed = token_ok(&token) && st.live.lock().jams.get(&token).is_some_and(|j| j.covers.contains(&id));
+    let allowed = exists(&st, &token) && st.live.lock().jams.get(&token).is_some_and(|j| j.covers.contains(&id));
     if !allowed || id.len() > 80 || !id.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
         return StatusCode::NOT_FOUND.into_response();
     }
