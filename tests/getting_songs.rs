@@ -775,6 +775,38 @@ async fn no_torrent_is_left_in_qbittorrent() {
     }
 }
 
+/// qBittorrent locks an address out after five wrong passwords, the owner's own browser there with it.
+#[tokio::test]
+async fn a_refused_sign_in_isnt_tried_over_and_over() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let tries = Arc::new(Mutex::new(0));
+    let t = tries.clone();
+    let url = serve(move |_, p, _| match p {
+        "/api/v2/auth/login" => {
+            *t.lock().unwrap() += 1;
+            (200, json!("Fails."))
+        }
+        p if p.starts_with("/api/v2/") => (403, json!({})),
+        _ => (200, json!([])),
+    })
+    .await;
+    let s = Server::start(|c, d| {
+        c.prowlarr_url = Some(url.clone());
+        c.prowlarr_api_key = Some("k".into());
+        c.qbittorrent_url = Some(url);
+        c.qbittorrent_username = Some("me".into());
+        c.qbittorrent_password = Some("not it".into());
+        c.qbittorrent_downloads = Some(d.join("torrents"));
+    })
+    .await;
+    tokio::spawn(conductor::catalog::torrent::janitor(s.st.clone()));
+    until("it tries to sign in", async || *tries.lock().unwrap() > 0).await;
+    secs(2).await;
+    assert!(*tries.lock().unwrap() <= 2, "tried {} times", tries.lock().unwrap());
+}
+
 // ───────────── once it's here ─────────────
 
 #[tokio::test]
