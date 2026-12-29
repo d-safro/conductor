@@ -462,3 +462,26 @@ async fn a_linked_playlist_says_when_it_was_updated() {
     let r = s.ok("boss", "getLinkedPlaylists", &[]).await;
     assert_eq!(r["linkedPlaylists"]["playlist"][0]["synced"], 1798396797000_i64);
 }
+
+#[tokio::test]
+async fn lyrics_while_the_music_drive_is_off() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |c| c.lyrics_online = true).await;
+    s.songs(&["a", "b"]).await;
+    sqlx::query("UPDATE track SET has_lyrics = 1 WHERE id = 'b'").execute(&s.st.db).await.unwrap();
+    sqlx::query("INSERT INTO lyrics_cache (track_id, body, synced, fetched_at) VALUES ('a', '[00:01.00]found before', 1, ?)")
+        .bind(db::now())
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    std::fs::rename(s.dir.path().join("music"), s.dir.path().join("away")).unwrap();
+    let login = [("u", "boss"), ("p", "boss pass")];
+    // none in its file: what was found online is as good as ever
+    let r = s.raw("getLyricsBySongId", &[&login[..], &[("id", "a")]].concat()).await;
+    assert_eq!(r["lyricsList"]["structuredLyrics"][0]["line"][0]["value"], "found before", "{r}");
+    // its own are on the drive: said, and never "it has none"
+    let r = s.raw("getLyricsBySongId", &[&login[..], &[("id", "b")]].concat()).await;
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("drive")), "{r}");
+}
