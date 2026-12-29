@@ -201,15 +201,17 @@ async fn entries(c: &Ctx, found: Vec<(String, Option<f64>)>, skip: &[&str]) -> V
 pub async fn similar(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?.to_string();
     let count = c.p.int("count").unwrap_or(50).clamp(1, 500);
+    let wider = items::wider(c, count as usize);
     if let Some(v) =
-        ask(&c.st, "similar_tracks", &[("item_id", id.clone()), ("n", count.to_string()), ("eliminate_duplicates", "true".into())]).await
+        ask(&c.st, "similar_tracks", &[("item_id", id.clone()), ("n", wider.to_string()), ("eliminate_duplicates", "true".into())]).await
     {
-        let list = entries(c, songs_in(&v), &[&id]).await;
+        let mut list = entries(c, songs_in(&v), &[&id]).await;
+        list.truncate(count as usize);
         if !list.is_empty() {
             return ok(json!({ "sonicMatch": list }));
         }
     }
-    let found = crate::audio::sounds_like(&c.st, &id, items::wider(c, count as usize), crate::audio::SOUNDS_LIKE)
+    let found = crate::audio::sounds_like(&c.st, &id, wider, crate::audio::SOUNDS_LIKE)
         .await
         .ok_or_else(not_available)?;
     let mut list = entries(c, found.into_iter().map(|(x, s)| (x, Some(1.0 - s as f64))).collect(), &[&id]).await;

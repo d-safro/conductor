@@ -217,3 +217,36 @@ async fn a_hung_audiomuse_doesnt_hold_up_the_radio() {
     s.ok("boss", "getSimilarSongs2", &[("id", "b")]).await;
     assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
 }
+
+#[tokio::test]
+async fn sounds_like_fills_up_from_your_own_library() {
+    if !have_ffmpeg() {
+        return;
+    }
+    use axum::extract::Request;
+    // like AudioMuse: the n nearest songs of the whole server
+    let known: Arc<Mutex<Vec<String>>> = Arc::default();
+    let k = known.clone();
+    let am = serve(axum::Router::new().fallback(move |req: Request| {
+        let known = k.clone();
+        async move {
+            let q: std::collections::HashMap<String, String> =
+                form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).into_owned().collect();
+            let n: usize = q["n"].parse().unwrap();
+            let near: Vec<Value> = known.lock().unwrap().iter().filter(|i| **i != q["item_id"]).take(n).map(|i| json!({ "item_id": i, "distance": 0.1 })).collect();
+            axum::Json(near)
+        }
+    }))
+    .await;
+    let s = Server::start(true, |c| c.audiomuse_url = Some(am)).await;
+    let ids: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
+    s.songs(&ids.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    known.lock().unwrap().extend(ids.iter().cloned());
+    // every 5th is ann's: 8 of 40
+    let mine: Vec<(&str, &str)> = ids.iter().step_by(5).map(|i| ("id", i.as_str())).collect();
+    s.ok("ann", "addToLibrary", &mine).await;
+    for (user, count, want) in [("boss", "5", 5), ("ann", "5", 5), ("ann", "20", 7)] {
+        let r = s.ok(user, "getSonicSimilarTracks", &[("id", "s00"), ("count", count)]).await;
+        assert_eq!(len(&r["sonicMatch"]), want, "{user}, {count} asked for");
+    }
+}
