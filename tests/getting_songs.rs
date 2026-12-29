@@ -428,3 +428,30 @@ async fn hearted_while_deezer_doesnt_answer() {
     // and one song's trouble leaves what an app hears of the others as it was
     s.ok("lookupSongs", &[("id", "dz-t-54"), ("id", "dz-t-53"), ("fetch", "true")]).await;
 }
+
+// ───────────── how they're going ─────────────
+
+#[tokio::test]
+async fn every_song_asked_about_is_answered() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dz = deezer(Arc::default()).await;
+    let s = Server::start(|c, _| {
+        c.deezer_url = dz;
+        c.trial_per_day = 0;
+    })
+    .await;
+    let one = s.db("SELECT id FROM track").await;
+    let ids: Vec<String> = (1..=150).map(|n| format!("dz-t-{n}")).collect();
+    for n in 1..=149 {
+        s.ask(n, 1).await;
+    }
+    s.run(&format!("UPDATE request SET status = 'done', local_id = '{one}' WHERE key = 'dz-t-149'")).await;
+    let params: Vec<(&str, &str)> = ids.iter().map(|k| ("id", k.as_str())).chain([("fetch", "true")]).collect();
+    let r = s.ok("lookupSongs", &params).await;
+    let songs = r["lookupSongs"]["song"].as_array().unwrap();
+    assert_eq!(songs.len(), 150);
+    assert_eq!((&songs[148]["status"], &songs[148]["songId"]), (&json!("ready"), &json!(one)));
+    assert_eq!(songs[149]["status"], "limit", "one nobody asked for yet");
+}

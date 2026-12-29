@@ -599,13 +599,19 @@ fn instant_words(c: &Ctx, out: &mut [Value]) {
 /// fetch=true first asks for each one on trial (you're playing it, queued it, or autoplay / radio picked it);
 /// `ahead` gets songs about to play ready to play at once (instant.rs).
 async fn lookup_songs(c: &Ctx) -> Result<Reply, ApiError> {
-    let keys: Vec<String> = c.p.all("id").into_iter().filter(|k| dz_id(k, 't').is_some()).take(100).map(String::from).collect();
+    let keys: Vec<String> = c.p.all("id").into_iter().filter(|k| dz_id(k, 't').is_some()).take(5000).map(String::from).collect();
     let fetch = c.p.bool("fetch") == Some(true);
     let mut stat = status_map(c, &keys).await;
     let mut out = vec![];
+    let mut asked = 0;
     for k in &keys {
         let mut v = status_json(k, stat.get(k));
         if fetch && (v["status"] == "none" || v["status"] == "notfound") {
+            // (each is a question to Deezer: so many at a time. The rest aren't in the answer, and an app asks again)
+            asked += 1;
+            if asked > 100 {
+                continue;
+            }
             let t = c.st.catalog.dz.get(&format!("track/{}", dz_id(k, 't').unwrap()), &[]).await;
             let mine = catalog::find(&c.st, sv(&t, "title"), sv(&t["artist"], "name"), sv(&t["album"], "title"), t["duration"].as_i64()).await;
             if let Some(m) = mine {
