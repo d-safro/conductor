@@ -358,6 +358,19 @@ async fn extensions_are_told_before_a_login() {
 }
 
 #[tokio::test]
+async fn an_api_key_says_whose_it_is() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    let key = auth::create_api_key(&s.st.db, "ann", "an app").await.unwrap();
+    let r = s.raw("tokenInfo", &[("apiKey", &key)]).await;
+    assert_eq!(r["tokenInfo"], json!({ "username": "ann" }), "{r}");
+    assert_eq!(s.raw("tokenInfo", &[("apiKey", "nope")]).await["error"]["code"], 44);
+    assert_eq!(s.raw("tokenInfo", &[("u", "ann"), ("p", "ann pass")]).await["error"]["code"], 10, "no key to tell of");
+}
+
+#[tokio::test]
 async fn sounds_like_fills_up_from_your_own_library() {
     if !have_ffmpeg() {
         return;

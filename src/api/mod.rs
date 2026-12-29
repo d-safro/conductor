@@ -523,6 +523,7 @@ async fn dispatch_plain(c: &Ctx, method: &str) -> Result<Reply, ApiError> {
     match method {
         "ping" => empty(),
         "getLicense" => ok(json!({ "license": { "valid": true, "email": "", "licenseExpires": "2100-01-01T00:00:00Z" } })),
+        "tokenInfo" => users::token_info(c).await,
         "getSongTags" => tags_api::get_song_tags(c).await,
         "getTagSuggestions" => tags_api::get_tag_suggestions(c).await,
         "setSongTags" => tags_api::set_song_tags(c).await,
