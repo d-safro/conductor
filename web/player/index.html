@@ -483,14 +483,15 @@ function setRepeat(r) {
 }
 function refreshQueueView() { if (location.hash === '#/queue') { const y = scrollY; $('view').innerHTML = VIEWS.queue(); scrollTo(0, y) } }
 
+let place = 0; // where the song in `au` is to start, until it's loaded (the next song's own takes its place)
 function load(play, at = 0) {
   const s = Q[I];
   if (!s) return;
   const p = { id: s.id };
   if (s.suffix && !NATIVE.test(s.suffix)) { p.format = 'mp3'; p.maxBitRate = 320 }
   au.src = url('stream', p);
+  place = at;
   applyLevel();
-  if (at) au.addEventListener('loadedmetadata', () => { au.currentTime = at }, { once: true });
   played = 0; lastT = at; scrobbled = false;
   if (play) au.play().catch(() => {});
   nowPlaying(); save(); refreshQueueView();
@@ -511,7 +512,7 @@ function prev() {
 }
 const toggle = () => { if (!Q[I]) return; au.paused ? au.play().catch(() => {}) : au.pause() };
 const dur = () => isFinite(au.duration) && au.duration > 0 ? au.duration : (Q[I] && Q[I].duration) || 0;
-function save() { store.set(QKEY, { q: Q, i: I, t: au.currentTime || 0, shuffle, repeat, orig: orig && orig.map(s => Q.indexOf(s)) }) }
+function save() { store.set(QKEY, { q: Q, i: I, t: place || au.currentTime || 0, shuffle, repeat, orig: orig && orig.map(s => Q.indexOf(s)) }) }
 
 function nowPlaying() {
   const s = Q[I];
@@ -579,7 +580,8 @@ au.onpause = () => {
   save();
 };
 au.onended = () => next(true);
-au.onloadedmetadata = au.onseeked = () => { tick(); position(true) };
+au.onloadedmetadata = () => { if (place) au.currentTime = place; place = 0; tick(); position(true) };
+au.onseeked = () => { tick(); position(true) };
 au.onerror = () => { if (au.getAttribute('src')) toast("Couldn't play this song") };
 let lastPos = 0;
 function position(force) {
