@@ -219,3 +219,26 @@ async fn an_episode_heard_again_goes_on_where_you_stopped() {
     s.ok("setPodcastProgress", &[("id", id), ("position", "615000")]).await;
     assert_eq!(s.episode(id).await["played"], true);
 }
+
+#[tokio::test]
+async fn a_show_removed_while_its_episodes_are_saved_leaves_nothing_behind() {
+    let days = ["Fri, 13 Nov 2026 08:00:00 GMT", "Thu, 12 Nov 2026 08:00:00 GMT", "Wed, 11 Nov 2026 08:00:00 GMT"];
+    let h = host(&[("a", days[0]), ("b", days[1]), ("c", days[2])], true).await;
+    let s = Server::start(|_| {}).await;
+    let r = s.ok("createPodcastChannel", &[("url", &format!("{}/feed.xml", h.base))]).await;
+    let show = r["podcastChannel"]["id"].as_str().unwrap().to_string();
+    for e in s.episodes().await {
+        s.ok("downloadPodcastEpisode", &[("id", e["id"].as_str().unwrap())]).await;
+    }
+    tokio::spawn(podcasts::worker(s.st.clone()));
+    let dir = s.folder().join("Show");
+    wait_for(async || dir.join("2026-11-13 a.part").is_file(), "the first download under way").await;
+    s.ok("deletePodcastChannel", &[("id", &show)]).await;
+    h.gate.add_permits(1000);
+    wait_for(async || !dir.join("2026-11-13 a.part").is_file(), "the download over").await;
+    for _ in 0..2 {
+        s.round().await;
+    }
+    assert!(!dir.exists(), "left behind: {:?}", std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+    assert_eq!(h.fetched.load(SeqCst), 1, "the others aren't fetched any more");
+}

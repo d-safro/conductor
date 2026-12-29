@@ -375,7 +375,15 @@ async fn download(st: &AppState, e: &EpRow) -> Result<()> {
     }
     saved?;
     let size = tokio::fs::metadata(&dst).await.map(|m| m.len() as i64).unwrap_or(0);
-    sqlx::query("UPDATE episode SET file = ?, size = ? WHERE id = ?").bind(&rel).bind(size).bind(&e.id).execute(&st.db).await?;
+    let known = sqlx::query("UPDATE episode SET file = ?, size = ? WHERE id = ?").bind(&rel).bind(size).bind(&e.id).execute(&st.db).await?;
+    if known.rows_affected() == 0 {
+        // its show was removed meanwhile, with everything saved of it
+        let _ = tokio::fs::remove_file(&dst).await;
+        if let Some(d) = dst.parent() {
+            let _ = tokio::fs::remove_dir(d).await; // only if it's empty now
+        }
+        return Ok(());
+    }
     info!(show = %e.show_title, episode = %e.title, "podcast episode downloaded");
     Ok(())
 }
@@ -461,6 +469,11 @@ async fn upkeep(st: &AppState) -> Result<()> {
             }
             let want = e.pinned || (i as i64) < keep;
             if want && e.file.is_none() {
+                // (the downloads before it can take long: the show may be gone by now)
+                let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode WHERE id = ?").bind(&e.id).fetch_one(&st.db).await?;
+                if known == 0 {
+                    break;
+                }
                 if let Err(err) = download(st, e).await {
                     warn!(episode = %e.title, "couldn't download: {err:#}");
                 }
@@ -587,19 +600,17 @@ pub async fn subscribe(st: &AppState, url: &str) -> Result<(String, bool)> {
 
 /// Remove a show, its downloaded episodes and everyone's progress in it.
 pub async fn unsubscribe(st: &AppState, id: &str) -> Result<()> {
-    let files: Vec<String> = sqlx::query_scalar(
-        "SELECT file FROM episode e WHERE podcast_id = ?1 AND file IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM episode o WHERE o.file = e.file AND o.podcast_id != ?1)",
-    )
-    .bind(id)
-    .fetch_all(&st.db)
-    .await?;
-    for f in files {
-        let _ = tokio::fs::remove_file(folder(st).join(f)).await; // (not one another show's episode has too)
-    }
     let title: Option<String> = sqlx::query_scalar("SELECT title FROM podcast WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
     sqlx::query("DELETE FROM podcast_progress WHERE episode_id IN (SELECT id FROM episode WHERE podcast_id = ?)").bind(id).execute(&st.db).await?;
+    // (the files as the episodes go: one just being saved is either among them, or finds its episode gone and goes too)
+    let files: Vec<Option<String>> =
+        sqlx::query_scalar("DELETE FROM episode WHERE podcast_id = ? RETURNING file").bind(id).fetch_all(&st.db).await?;
     sqlx::query("DELETE FROM podcast WHERE id = ?").bind(id).execute(&st.db).await?;
+    for f in files.into_iter().flatten() {
+        if !shared(st, &f, id).await {
+            let _ = tokio::fs::remove_file(folder(st).join(f)).await; // (not one another show's episode has too)
+        }
+    }
     if let Some(t) = title {
         let _ = tokio::fs::remove_dir(folder(st).join(safe(&t))).await; // only if it's empty now
     }
