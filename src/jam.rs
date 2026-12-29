@@ -157,17 +157,34 @@ fn jam_changed(st: &AppState, owner: &str) {
     st.live.publish("jam", live::Audience::User(owner.to_string()), json!({}));
 }
 
-/// At most `n` requests a minute from one address to one Jam.
+/// At most `n` requests a minute from one address to one Jam (one that's refused doesn't count).
 fn limited(st: &AppState, token: &str, ip: &str, n: usize) -> bool {
     let now = now_ms();
     let mut g = st.live.lock();
     let Some(j) = g.jams.get_mut(token) else { return false };
-    let hits = j.hits.entry(ip.to_string()).or_default();
-    hits.retain(|t| now - t < 60_000);
-    hits.push(now);
-    let over = hits.len() > n;
+    let over = over_limit(j.hits.entry(ip.to_string()).or_default(), now, n);
     trim_hits(&mut j.hits, now, 500);
     over
+}
+
+/// Searches and changes a minute from one address, all friends there together: behind a proxy in Docker, or on one
+/// Wi-Fi, a whole party has the same one. Each friend has a smaller share of it, by the id their page gives itself (a
+/// page that gives none shares one with the others that don't).
+pub(crate) const PER_ADDRESS: usize = 300;
+
+/// Counts a request among those of the last minute, unless there were `n` already.
+pub(crate) fn over_limit(hits: &mut Vec<i64>, now: i64, n: usize) -> bool {
+    hits.retain(|t| now - t < 60_000);
+    if hits.len() >= n {
+        return true;
+    }
+    hits.push(now);
+    false
+}
+
+/// Who a friend is for the limits: their address, and the id their page gives itself.
+pub(crate) fn friend_at(ip: &str, guest: &str) -> String {
+    format!("{ip} guest {}", guest.chars().take(40).collect::<String>())
 }
 
 /// Keeps a table of requests a minute to about `cap` entries: past it, those not heard from in a minute go, then
@@ -501,6 +518,8 @@ async fn here(
 #[serde(default)]
 struct SearchQ {
     q: String,
+    /// the asking friend's guest id
+    g: String,
 }
 
 async fn search(
@@ -513,7 +532,8 @@ async fn search(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 40) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&st, &token, &ip, PER_ADDRESS) || limited(&st, &token, &friend_at(&ip, &q.g), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
@@ -589,7 +609,8 @@ async fn action(
     if !exists(&st, &token) {
         return err(StatusCode::GONE, "This Jam has ended");
     }
-    if limited(&st, &token, &client_ip(&st.cfg, &h, peer), 60) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&st, &token, &ip, PER_ADDRESS) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 8192 {
@@ -598,6 +619,9 @@ async fn action(
     let Ok(Value::Object(b)) = serde_json::from_slice::<Value>(if body.is_empty() { b"{}" } else { &body }) else {
         return err(StatusCode::BAD_REQUEST, "Bad request");
     };
+    if limited(&st, &token, &friend_at(&ip, b.get("g").and_then(Value::as_str).unwrap_or("")), 60) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
     let by: String =
         b.get("by").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("A guest").chars().take(30).collect();
     let sid = b.get("id").map(|v| match v {

@@ -125,7 +125,7 @@
 
   async function post(kind, body) {
     try {
-      const r = await fetch(base + '/' + kind, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ by: me || 'A guest' }, body)) });
+      const r = await fetch(base + '/' + kind, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ by: me || 'A guest', g: gid }, body)) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { toast(j.error || 'That didn\'t work'); return null; }
       setTimeout(poll, 700);
@@ -419,7 +419,7 @@
     const q = $('q').value.trim(), seq = ++searchSeq, out = $('results');
     if (q.length < 2) { out.textContent = ''; return; }
     try {
-      const r = await fetch(base + '/search?q=' + encodeURIComponent(q), { cache: 'no-store' });
+      const r = await fetch(base + '/search?q=' + encodeURIComponent(q) + '&g=' + encodeURIComponent(gid), { cache: 'no-store' });
       const j = await r.json();
       if (seq !== searchSeq) return;
       out.textContent = '';

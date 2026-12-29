@@ -144,3 +144,35 @@ async fn where_a_device_says_it_is_when_it_says_hello_again_has_its_time() {
     s.ok("deviceHello", &[("id", PHONE), ("name", "Phone"), ("state", &state)]).await;
     assert!(at().await >= said);
 }
+
+#[tokio::test]
+async fn many_friends_behind_one_address_can_search_and_add() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let one = s.song("One").await;
+    let list = s.ok("createPlaylist", &[("name", "Party")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    let share = s.ok("playlistShareStart", &[("id", &list)]).await["playlistShare"]["token"].as_str().unwrap().to_string();
+    // (Conductor in Docker, a proxy on another computer, or one Wi-Fi: every friend has the same address)
+    for link in [s.ensemble().await, format!("pl/{share}")] {
+        for friend in 1..=8 {
+            for _ in 0..12 {
+                assert_eq!(s.guest(&format!("{link}/search?q=tw&g=friend{friend}")).await.0, 200, "{link}: friend {friend}'s search");
+            }
+        }
+        let add = json!({"id": one, "by": "Bob", "g": "friend9", "guest": "friend9"});
+        assert_eq!(s.guest_does(&format!("{link}/add"), add).await.0, 200, "{link}: a song after the others' searches");
+        // one of them alone still can't ask without end, and neither can someone who says they're new each time
+        let mut n = 0;
+        while s.guest(&format!("{link}/search?q=tw&g=friend1")).await.0 == 200 {
+            n += 1;
+            assert!(n < 40, "{link}: no limit on one friend's searches");
+        }
+        let mut n = 0;
+        while s.guest(&format!("{link}/search?q=tw&g=new{n}")).await.0 == 200 {
+            n += 1;
+            assert!(n < 300, "{link}: no limit on one address's searches");
+        }
+    }
+}

@@ -104,7 +104,7 @@ async function search() {
   const q = $('q').value.trim();
   if (q.length < 2) { $('results').innerHTML = ''; return; }
   try {
-    const r = await api('/search?q=' + encodeURIComponent(q));
+    const r = await api('/search?q=' + encodeURIComponent(q) + '&g=' + encodeURIComponent(me));
     $('results').innerHTML = r.songs.length ? r.songs.map(x => `<div class="row">${img(x.cover)}<div class="grow"><div class="t">${esc(x.title)}</div>
       <div class="a">${esc(x.artist)}${x.album ? ' · ' + esc(x.album) : ''}</div></div><div class="acts">
       <button class="${ids.has(x.id) ? '' : 'primary'}" data-add="${esc(x.id)}" ${ids.has(x.id) ? 'disabled' : ''}>${ids.has(x.id) ? 'In it' : 'Add'}</button></div></div>`).join('')

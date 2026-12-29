@@ -30,6 +30,7 @@ use std::sync::Mutex;
 use crate::{
     api::{ApiError, Ctx, Reply, Shared, media, ok},
     db::{self, now},
+    jam::{PER_ADDRESS, client_ip, friend_at},
 };
 
 const PAGE: &str = include_str!("../web/collab/index.html");
@@ -183,13 +184,11 @@ fn ended() -> Response {
     err(StatusCode::GONE, "This link has been stopped")
 }
 
+/// (as in Ensemble: see `jam::PER_ADDRESS`)
 fn limited(token: &str, ip: &str, n: usize) -> bool {
     let now = db::now_ms();
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let hits = g.hits.entry((token.to_string(), ip.to_string())).or_default();
-    hits.retain(|t| now - t < 60_000);
-    hits.push(now);
-    let over = hits.len() > n;
+    let over = crate::jam::over_limit(g.hits.entry((token.to_string(), ip.to_string())).or_default(), now, n);
     crate::jam::trim_hits(&mut g.hits, now, 2000);
     over
 }
@@ -281,6 +280,8 @@ async fn state(State(st): State<Shared>, Path(token): Path<String>, Query(q): Qu
 #[serde(default)]
 struct SearchQ {
     q: String,
+    /// the asking friend's guest id
+    g: String,
 }
 
 async fn search(
@@ -293,7 +294,8 @@ async fn search(
     let Some((_, owner)) = live(&st.db, &token).await else {
         return ended();
     };
-    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 40) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&token, &ip, PER_ADDRESS) || limited(&token, &friend_at(&ip, &q.g), 40) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     let text: String = q.q.trim().chars().take(100).collect();
@@ -353,7 +355,8 @@ async fn action(
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some((pid, owner)) = live(&st.db, &token).await else { return ended() };
-    if limited(&token, &crate::jam::client_ip(&st.cfg, &h, peer), 30) {
+    let ip = client_ip(&st.cfg, &h, peer);
+    if limited(&token, &ip, PER_ADDRESS) {
         return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
     }
     if body.len() > 4096 {
@@ -371,6 +374,9 @@ async fn action(
     };
     let by = Some(text("by", 30)).filter(|s| !s.is_empty()).unwrap_or_else(|| "A friend".into());
     let guest = text("guest", 40);
+    if limited(&token, &friend_at(&ip, &guest), 30) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Slow down a little");
+    }
     let sid = text("id", 80);
     let ids: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
         .bind(&pid)
