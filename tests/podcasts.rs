@@ -184,3 +184,16 @@ async fn an_episode_saved_after_it_was_finished_stays() {
     s.round().await;
     assert_eq!(s.episode(id).await["downloaded"], false);
 }
+
+#[tokio::test]
+async fn a_finished_episode_among_the_newest_isnt_fetched_over_and_over() {
+    let (s, h, ids) = weekly(|c| c.podcast_keep = 3).await;
+    wait_for(async || s.episodes().await.iter().all(|e| e["downloaded"] == true), "the newest three saved").await;
+    s.finished(&ids[2], 8).await;
+    for _ in 0..4 {
+        s.round().await;
+    }
+    assert_eq!(h.fetched.load(SeqCst), 3, "each once");
+    assert_eq!(s.episode(&ids[2]).await["downloaded"], false, "played over a week ago: gone");
+    assert_eq!(s.episode(&ids[1]).await["downloaded"], true);
+}

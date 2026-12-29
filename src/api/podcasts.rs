@@ -11,6 +11,7 @@
 //! again.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -420,16 +421,44 @@ pub async fn worker(st: Arc<AppState>) {
     }
 }
 
+/// Episodes finished more than `podcast_clean_days` ago by everyone who started them (and since someone last asked to
+/// save it: heard before that, it was asked for all the same).
+async fn played_out(st: &AppState) -> Result<HashSet<String>> {
+    let days = st.cfg.podcast_clean_days;
+    if days <= 0 {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT pr.episode_id FROM podcast_progress pr JOIN episode e ON e.id = pr.episode_id
+         GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ? AND MAX(pr.at) > e.pinned_at",
+    )
+    .bind(now() - days * 86_400)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 async fn upkeep(st: &AppState) -> Result<()> {
     let keep = st.cfg.podcast_keep;
     let shows: Vec<String> = sqlx::query_scalar("SELECT id FROM podcast").fetch_all(&st.db).await?;
     for show in shows {
+        let (played, at) = (played_out(st).await?, now());
         let eps: Vec<EpRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{EP_SELECT} WHERE e.podcast_id = ? ORDER BY e.published_at DESC")))
             .bind("")
             .bind(&show)
             .fetch_all(&st.db)
             .await?;
         for (i, e) in eps.iter().enumerate() {
+            if played.contains(&e.id) {
+                // one of the newest too: fetched again, it would only go again (unless it was asked for just now)
+                if e.pinned || e.file.is_some() {
+                    let r = sqlx::query("UPDATE episode SET pinned = 0 WHERE id = ? AND pinned_at < ?").bind(&e.id).bind(at).execute(&st.db).await?;
+                    if r.rows_affected() > 0 {
+                        remove_file(st, &e.id).await;
+                    }
+                }
+                continue;
+            }
             let want = e.pinned || (i as i64) < keep;
             if want && e.file.is_none() {
                 if let Err(err) = download(st, e).await {
@@ -438,22 +467,6 @@ async fn upkeep(st: &AppState) -> Result<()> {
             } else if !want && e.file.is_some() {
                 remove_file(st, &e.id).await; // an older automatic download: make room
             }
-        }
-    }
-    // episodes saved on the server, finished more than N days ago by everyone who started them (and since someone
-    // last asked to save it: heard before that, it was asked for all the same)
-    let days = st.cfg.podcast_clean_days;
-    if days > 0 {
-        let old: Vec<String> = sqlx::query_scalar(
-            "SELECT pr.episode_id FROM podcast_progress pr JOIN episode e ON e.id = pr.episode_id WHERE e.file IS NOT NULL
-             GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ? AND MAX(pr.at) > e.pinned_at",
-        )
-        .bind(now() - days * 86_400)
-        .fetch_all(&st.db)
-        .await?;
-        for id in old {
-            sqlx::query("UPDATE episode SET pinned = 0 WHERE id = ?").bind(&id).execute(&st.db).await?;
-            remove_file(st, &id).await;
         }
     }
     Ok(())
