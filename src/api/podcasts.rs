@@ -7,7 +7,8 @@
 //! Feeds are checked every 2 hours. Nothing is downloaded on its own (`podcast_keep = 0`): episodes stream from the
 //! podcast's own server, through here; the ones asked for (downloadPodcastEpisode) are kept in the podcast folder
 //! (not the music folder). `podcast_keep = 3` also keeps the newest 3 of every show. Played episodes saved on the
-//! server go `podcast_clean_days` after they were finished (0: never).
+//! server go `podcast_clean_days` after they were finished (0: never); one saved after that stays until it's finished
+//! again.
 
 use std::{
     path::{Path, PathBuf},
@@ -439,12 +440,13 @@ async fn upkeep(st: &AppState) -> Result<()> {
             }
         }
     }
-    // episodes saved on the server, finished more than N days ago by everyone who started them
+    // episodes saved on the server, finished more than N days ago by everyone who started them (and since someone
+    // last asked to save it: heard before that, it was asked for all the same)
     let days = st.cfg.podcast_clean_days;
     if days > 0 {
         let old: Vec<String> = sqlx::query_scalar(
             "SELECT pr.episode_id FROM podcast_progress pr JOIN episode e ON e.id = pr.episode_id WHERE e.file IS NOT NULL
-             GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ?",
+             GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ? AND MAX(pr.at) > e.pinned_at",
         )
         .bind(now() - days * 86_400)
         .fetch_all(&st.db)
@@ -628,7 +630,8 @@ pub async fn refresh_all(c: &Ctx) -> Result<Reply, ApiError> {
 
 pub async fn download_episode(c: &Ctx) -> Result<Reply, ApiError> {
     need_admin(c)?;
-    sqlx::query("UPDATE episode SET pinned = 1 WHERE id = ?").bind(c.p.req("id")?).execute(&c.st.db).await?; // kept until you delete it
+    // kept until you delete it, or finish it from now on
+    sqlx::query("UPDATE episode SET pinned = 1, pinned_at = ? WHERE id = ?").bind(now()).bind(c.p.req("id")?).execute(&c.st.db).await?;
     c.st.podcast_wake.notify_one();
     empty()
 }

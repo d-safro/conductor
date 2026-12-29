@@ -1,0 +1,186 @@
+//! Podcasts: what's saved on the server and for how long, episodes heard again, and feeds written loosely. A server
+//! in-process, with a podcast's own server standing in.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use axum::{extract::Request, response::IntoResponse};
+use conductor::{
+    api::{
+        self, AppState,
+        podcasts::{self, parse_feed},
+    },
+    auth::{self, Secrets},
+    config::{Config, LibraryConfig},
+    db, library,
+};
+use serde_json::Value;
+
+struct Server {
+    base: String,
+    st: Arc<AppState>,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    async fn start(tune: impl FnOnce(&mut Config)) -> Server {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let mut cfg = Config {
+            data_dir: dir.path().join("data"),
+            libraries: vec![LibraryConfig { name: "Music".into(), path: music, sentinel: None, scan_threads: None }],
+            catalog: false,
+            lyrics_online: false,
+            covers_fetch: false,
+            concerts: false,
+            info_online: false,
+            podcast_local: true,
+            ..Config::default()
+        };
+        tune(&mut cfg);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+        let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+        auth::create_user(&pool, &secrets, "me", "pw", true).await.unwrap();
+        let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+        let st = Arc::new(AppState::new(pool, secrets, cfg, libs));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = api::router(st.clone());
+        tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+        Server { base, st, _dir: dir }
+    }
+    async fn ok(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", "me"), ("p", "pw"), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        let r: Value = reqwest::get(format!("{}/rest/{method}.view?{}", self.base, q.finish())).await.unwrap().json().await.unwrap();
+        assert_eq!(r["subsonic-response"]["status"], "ok", "{method}: {r}");
+        r["subsonic-response"].clone()
+    }
+    async fn episodes(&self) -> Vec<Value> {
+        self.ok("getPodcasts", &[]).await["podcasts"]["channel"][0]["episode"].as_array().unwrap().clone()
+    }
+    async fn episode(&self, id: &str) -> Value {
+        self.ok("getPodcastEpisode", &[("id", id)]).await["podcastEpisode"].clone()
+    }
+    /// Finished (or heard) `days` ago.
+    async fn days_ago(&self, id: &str, days: i64) {
+        sqlx::query("UPDATE podcast_progress SET at = at - ? WHERE episode_id = ?")
+            .bind(days * 86_400)
+            .bind(id)
+            .execute(&self.st.db)
+            .await
+            .unwrap();
+    }
+    async fn finished(&self, id: &str, days: i64) {
+        self.ok("setPodcastProgress", &[("id", id), ("played", "true")]).await;
+        self.days_ago(id, days).await;
+    }
+    /// The worker's round (every 10 minutes), now; done when every episode it had to fetch or delete is.
+    async fn round(&self) {
+        self.st.podcast_wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    fn folder(&self) -> PathBuf {
+        podcasts::folder(&self.st)
+    }
+}
+
+async fn wait_for(mut f: impl AsyncFnMut() -> bool, what: &str) {
+    let t = Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// A feed: (title, pubDate) of each episode, an hour long, at `base`/<title>.mp3.
+fn feed(base: &str, eps: &[(&str, &str)]) -> String {
+    let items: String = eps
+        .iter()
+        .map(|(t, d)| {
+            format!(
+                r#"<item><title>{t}</title><guid>{t}</guid><pubDate>{d}</pubDate><itunes:duration>3600</itunes:duration><enclosure url="{base}/{t}.mp3" type="audio/mpeg"/></item>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0"?><rss xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"><channel><title>Show</title>{items}</channel></rss>"#
+    )
+}
+
+/// A podcast's own server: the feed can be changed, episodes counted, and held back after their first bytes.
+struct Host {
+    base: String,
+    feed: Arc<Mutex<String>>,
+    fetched: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+async fn host(eps: &[(&str, &str)], held: bool) -> Host {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let feed = Arc::new(Mutex::new(feed(&base, eps)));
+    let fetched = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(if held { 0 } else { 1000 }));
+    let (f, n, g) = (feed.clone(), fetched.clone(), gate.clone());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let (f, n, g) = (f.clone(), n.clone(), g.clone());
+        async move {
+            if req.uri().path() == "/feed.xml" {
+                return f.lock().unwrap().clone().into_response();
+            }
+            n.fetch_add(1, SeqCst);
+            let body = futures_util::stream::unfold((0, g), |(i, g)| async move {
+                if i == 3 {
+                    return None;
+                }
+                if i == 1 {
+                    let _p = g.acquire().await.unwrap();
+                }
+                Some((Ok::<_, std::io::Error>(vec![7u8; 20_000]), (i + 1, g)))
+            });
+            axum::body::Body::from_stream(body).into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    Host { base, feed, fetched, gate }
+}
+
+/// Three weekly episodes, the newest from yesterday, followed, with the worker going. Their ids, newest first.
+async fn weekly(tune: impl FnOnce(&mut Config)) -> (Server, Host, Vec<String>) {
+    let day = |n| (chrono::Utc::now() - chrono::Duration::days(n)).to_rfc2822();
+    let h = host(&[("a", &day(1)), ("b", &day(8)), ("c", &day(15))], false).await;
+    let s = Server::start(tune).await;
+    tokio::spawn(podcasts::worker(s.st.clone()));
+    s.ok("createPodcastChannel", &[("url", &format!("{}/feed.xml", h.base))]).await;
+    let ids = s.episodes().await.iter().map(|e| e["id"].as_str().unwrap().to_string()).collect();
+    (s, h, ids)
+}
+
+#[tokio::test]
+async fn an_episode_saved_after_it_was_finished_stays() {
+    let (s, h, ids) = weekly(|_| {}).await;
+    let id = ids[2].as_str();
+    s.finished(id, 8).await;
+    s.ok("downloadPodcastEpisode", &[("id", id)]).await;
+    wait_for(async || h.fetched.load(SeqCst) == 1, "fetched").await;
+    for _ in 0..3 {
+        s.round().await;
+    }
+    assert_eq!((s.episode(id).await["downloaded"].as_bool(), h.fetched.load(SeqCst)), (Some(true), 1));
+    // heard since it was saved, over a week ago: it goes, as documented
+    s.ok("setPodcastProgress", &[("id", id), ("played", "true")]).await;
+    sqlx::query("UPDATE episode SET pinned_at = pinned_at - 9 * 86400").execute(&s.st.db).await.unwrap();
+    s.days_ago(id, 8).await;
+    s.round().await;
+    assert_eq!(s.episode(id).await["downloaded"], false);
+}
