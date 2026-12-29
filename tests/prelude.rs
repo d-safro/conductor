@@ -374,6 +374,44 @@ async fn yes_with(config: &Path, args: &[&str], drives: Vec<Drive>) -> String {
     String::from_utf8(out).unwrap()
 }
 
+/// The music step again: each folder's name and settings stay (they were made up anew: "Music", "Music 2").
+#[tokio::test]
+async fn the_music_step_again_keeps_the_folders_names() {
+    let base = services().await;
+    let p = place(&base);
+    let (dl, new) = (p.root.join("dl"), p.root.join("new"));
+    for d in [&dl, &new] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("b.mp3"), b"x").unwrap();
+    }
+    let before = format!(
+        "import_library = \"Downloads\"\n[[libraries]]\nname = \"Main\"\npath = {:?}\nscan_threads = 4\n[[libraries]]\nname = \"Downloads\"\npath = {:?}\n",
+        p.music, dl
+    );
+    let libs = || -> Vec<(String, PathBuf, Option<usize>)> {
+        conductor::config::Config::load(Some(p.config.clone())).unwrap().libraries.into_iter().map(|l| (l.name, l.path, l.scan_threads)).collect()
+    };
+    let (main, downloads) = (("Main".to_string(), p.music.clone(), Some(4)), ("Downloads".to_string(), dl.clone(), None));
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &["", "", "", "", ""]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone()], "Enter to every question");
+    yes(&p.config, &["--yes", "music"]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone()], "--yes");
+    // one more folder gets a name of its own
+    scripted(&p.config, &["music"], &["", "", "", "", new.to_str().unwrap(), "", ""]).await;
+    assert_eq!(libs(), [main.clone(), downloads.clone(), ("Music 3".to_string(), new.clone(), None)]);
+    // in another order, and one taken out
+    yes(&p.config, &["--yes", "music", "--music", dl.to_str().unwrap()]).await;
+    assert_eq!(libs(), [downloads]);
+    // one whose place changed is the same folder still: the library goes by the name when its folder has moved
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &[new.to_str().unwrap(), "", p.music.to_str().unwrap(), "", ""]).await;
+    assert_eq!(libs().iter().map(|l| (l.0.as_str(), l.1.clone())).collect::<Vec<_>>(), [("Music", new.clone()), ("Main", p.music.clone())]);
+    std::fs::write(&p.config, &before).unwrap();
+    scripted(&p.config, &["music"], &[new.to_str().unwrap(), "", "", "", ""]).await;
+    assert_eq!(libs()[0], ("Main".to_string(), new, Some(4)));
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()

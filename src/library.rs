@@ -124,7 +124,7 @@ fn trimmed_root(p: &str) -> &str {
 }
 
 /// Two spellings of one folder: the same once trimmed, and on Windows in any case and with either slash.
-fn same_root(a: &str, b: &str) -> bool {
+pub(crate) fn same_root(a: &str, b: &str) -> bool {
     let (a, b) = (trimmed_root(a), trimmed_root(b));
     if cfg!(windows) { a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\")) } else { a == b }
 }

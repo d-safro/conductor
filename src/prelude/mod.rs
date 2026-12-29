@@ -415,23 +415,18 @@ impl Wizard<'_> {
                 self.ui.say("  so while it's unplugged your songs stay in the library instead of looking deleted.");
             }
             let sentinel = self.ask_or("sentinel", "A file that must be in it for the drive to count as connected (Enter: none)", cur_sentinel, if unplug.is_some() { ".library-id" } else { "" });
-            let mut t = Table::new();
-            t.insert("name".into(), (if i == 0 { "Music".to_string() } else { format!("Music {}", i + 1) }).into());
-            t.insert("path".into(), path.clone().into());
-            if !sentinel.is_empty() {
-                if !p.join(&sentinel).exists() && self.ui.yes(&format!("{sentinel} isn't there yet; make it now?"), unplug.is_some()) {
-                    let _ = std::fs::write(p.join(&sentinel), b"conductor\n");
-                }
-                t.insert("sentinel".into(), sentinel.into());
+            if !sentinel.is_empty() && !p.join(&sentinel).exists() && self.ui.yes(&format!("{sentinel} isn't there yet; make it now?"), unplug.is_some()) {
+                let _ = std::fs::write(p.join(&sentinel), b"conductor\n");
             }
-            libs.push(toml::Value::Table(t));
+            libs.push((path, sentinel));
             i += 1;
             if self.ui.auto() && i >= wanted.len() {
                 break;
             }
         }
         if !libs.is_empty() {
-            self.d.set("libraries", toml::Value::Array(libs));
+            let had = self.d.cfg.get("libraries").and_then(|l| l.as_array()).into_iter().flatten().filter_map(|l| l.as_table().cloned()).collect();
+            self.d.set("libraries", toml::Value::Array(music_folders(had, libs)));
         }
         Ok(())
     }
@@ -1763,6 +1758,38 @@ impl Wizard<'_> {
         }
         self.ui.say("  Change any part later: conductor setup (or conductor setup vpn, …)");
     }
+}
+
+/// The `libraries` for the folders answered (path, sentinel): the entry that's there, with its name and what else is
+/// set in it, else a new one. An answer in the place of a folder that's gone from the list is that one, moved (its
+/// songs keep their ids by its name: `library::ensure_libraries`).
+fn music_folders(had: Vec<Table>, answers: Vec<(String, String)>) -> Vec<toml::Value> {
+    let mut had: Vec<Option<Table>> = had.into_iter().map(Some).collect();
+    let text = |t: &Table, k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let mut own: Vec<Option<Table>> = answers
+        .iter()
+        .map(|(path, _)| had.iter_mut().find(|h| h.as_ref().is_some_and(|t| crate::library::same_root(&text(t, "path"), path)))?.take())
+        .collect();
+    for (o, h) in own.iter_mut().zip(&mut had).filter(|(o, _)| o.is_none()) {
+        *o = h.take();
+    }
+    let mut names: HashSet<String> = own.iter().flatten().map(|t| text(t, "name")).collect();
+    let mut out = vec![];
+    for (i, ((path, sentinel), own)) in answers.into_iter().zip(own).enumerate() {
+        let mut t = own.unwrap_or_else(|| {
+            let name = (i + 1..).map(|n| if n == 1 { "Music".to_string() } else { format!("Music {n}") }).find(|n| !names.contains(n)).unwrap_or_default();
+            names.insert(name.clone());
+            Table::from_iter([("name".to_string(), name.into())])
+        });
+        t.insert("path".into(), path.into());
+        if sentinel.is_empty() {
+            t.remove("sentinel");
+        } else {
+            t.insert("sentinel".into(), sentinel.into());
+        }
+        out.push(toml::Value::Table(t));
+    }
+    out
 }
 
 /// Where a proxy on this computer reaches a listener: "0.0.0.0:4533" (every address) is 127.0.0.1:4533.
