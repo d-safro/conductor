@@ -202,9 +202,9 @@ pub fn router(state: Shared) -> Router {
 }
 
 /// A request's address as it may be logged: passwords, tokens and keys in the query (`p`, `t`, `s`, `apiKey`,
-/// the /setup `token`) are left out.
+/// the /setup `token`, the `login` handed over by pairApprove) are left out.
 pub fn loggable_uri(uri: &axum::http::Uri) -> String {
-    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password", "currentpassword"];
+    const SECRET: &[&str] = &["p", "t", "s", "apikey", "token", "password", "currentpassword", "login"];
     let Some(q) = uri.query() else { return uri.path().to_string() };
     let kept: Vec<String> = form_urlencoded::parse(q.as_bytes())
         .map(|(k, v)| if SECRET.contains(&k.to_ascii_lowercase().as_str()) { format!("{k}=…") } else { format!("{k}={v}") })
@@ -807,6 +807,8 @@ mod tests {
         let l = loggable_uri(&u);
         assert_eq!(l, "/rest/stream.view?u=me&p=…&t=…&s=…&apiKey=…&id=42&c=app");
         assert_eq!(loggable_uri(&"/rest/changePassword?password=a&currentPassword=b".parse().unwrap()), "/rest/changePassword?password=…&currentPassword=…");
+        let pair = "/rest/pairApprove?code=123456&login=%7B%22user%22%3A%22me%22%2C%22pass%22%3A%22secret%22%7D";
+        assert_eq!(loggable_uri(&pair.parse().unwrap()), "/rest/pairApprove?code=123456&login=…");
         assert_eq!(loggable_uri(&"/setup?token=abc".parse().unwrap()), "/setup?token=…");
         assert_eq!(loggable_uri(&"/health".parse().unwrap()), "/health");
     }
