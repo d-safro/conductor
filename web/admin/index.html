@@ -236,7 +236,7 @@ async function loadReqs() {
   $('reqs').innerHTML = '<tr><th>Song</th><th>State</th><th>From</th><th>Searches</th><th>Asked</th><th></th></tr>' + rows.map((x) => {
     const artist = (JSON.parse(x.artists_json || '[]')[0]) || '';
     const st = x.local_id ? 'ready' : x.status;
-    const acts = x.local_id ? '' : `<button class="act" data-retry="${esc(x.key)}">Retry</button> <button class="act" data-cancel="${esc(x.key)}">Cancel</button>`;
+    const acts = x.local_id || x.status === 'done' ? '' : `<button class="act" data-retry="${esc(x.key)}">Retry</button> <button class="act" data-cancel="${esc(x.key)}">Cancel</button>`;
     return `<tr><td>${esc(artist)} – ${esc(x.title)}${x.trial ? ' <span class="pill">trial</span>' : ''}</td><td>${pill(st)}</td><td>${esc(from[x.source] || (x.slsk_user ? 'Soulseek' : ''))}</td><td class="num">${x.searches}</td><td>${when(x.asked_at)}</td><td>${acts}</td></tr>`;
   }).join('') || '<tr><td class="muted">Nothing asked for yet.</td></tr>';
 }

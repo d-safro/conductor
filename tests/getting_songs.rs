@@ -539,3 +539,43 @@ async fn cancelled_before_its_turn() {
     until("the last is asked for", async || sl.lock().unwrap().asked.iter().any(|a| a.1.contains("Song3"))).await;
     assert!(!sl.lock().unwrap().searches.iter().any(|q| q.contains("Song2")), "nobody wants it any more");
 }
+
+#[tokio::test]
+async fn retried_or_cancelled_when_its_filed_already() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    sl.lock().unwrap().finds = true;
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    // filed, and not in the library before the scan that's running is over
+    s.st.scan.scanning.store(true, std::sync::atomic::Ordering::SeqCst);
+    tone(&s.music.join("Songs/Beta/Beta - Song80.flac"));
+    s.ask(80, 1).await;
+    s.run(&format!("UPDATE request SET status = 'done', rel = 'Songs/Beta/Beta - Song80.flac', arrived_at = {}", db::now())).await;
+    let listed = s.ok("getRequests", &[]).await;
+    assert_eq!(listed["requests"]["request"][0]["actions"], json!([]), "nothing to do: it has come");
+    for method in ["retryRequest", "cancelRequest"] {
+        assert_eq!(s.call(method, &[("id", "dz-t-80")]).await["error"]["code"], 0, "{method}");
+    }
+    s.work();
+    secs(2).await;
+    s.st.scan.scanning.store(false, std::sync::atomic::Ordering::SeqCst);
+    until("it's in the library", async || s.db("SELECT local_id FROM request").await != "NULL").await;
+    assert!(sl.lock().unwrap().asked.is_empty(), "not downloaded again");
+}
+
+#[tokio::test]
+async fn retried_on_its_way_from_soulseek() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    sl.lock().unwrap().transfers = json!([{ "id": "t81", "filename": r"Music\Beta\Second\Song81.flac", "state": "Queued, Remotely", "size": 9 }]);
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    s.queued(81).await;
+    s.ok("retryRequest", &[("id", "dz-t-81")]).await;
+    // it may come from someone else now: the first download would be a file nobody files
+    until("slskd is told to stop", async || sl.lock().unwrap().removed.contains(&"peer/t81".into())).await;
+    assert_eq!(s.db("SELECT status FROM request").await, "retry");
+}
