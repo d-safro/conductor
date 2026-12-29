@@ -774,3 +774,29 @@ async fn no_torrent_is_left_in_qbittorrent() {
         until("it's removed again", async || q.lock().unwrap().gone).await;
     }
 }
+
+// ───────────── once it's here ─────────────
+
+#[tokio::test]
+async fn a_heart_that_couldnt_be_written_is_written_later() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    let me = s.db("SELECT id FROM user").await;
+    let pid = s.ok("createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    tone(&s.music.join("Songs/Beta/Beta - Song90.flac"));
+    s.ask(90, 1).await;
+    s.run(&format!("UPDATE request SET status = 'done', rel = 'Songs/Beta/Beta - Song90.flac', arrived_at = {}", db::now())).await;
+    s.run(&format!("INSERT INTO request_want (key, user_id, star, playlist_id) VALUES ('dz-t-90', '{me}', 1, ''), ('dz-t-90', '{me}', 0, '{pid}')")).await;
+    // the disk is full, say, while it's taken into the library
+    s.run("CREATE TRIGGER full BEFORE INSERT ON annotation BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END").await;
+    s.work();
+    until("it's in the library", async || s.db("SELECT local_id FROM request").await != "NULL").await;
+    secs(1).await;
+    s.run("DROP TRIGGER full").await;
+    until("it's hearted", async || s.db("SELECT COUNT(*) FROM annotation WHERE starred_at IS NOT NULL").await == "1").await;
+    until("it's in the playlist", async || s.db("SELECT COUNT(*) FROM playlist_entry").await == "1").await;
+    until("all is done", async || s.db("SELECT COUNT(*) FROM request_want WHERE done = 0").await == "0").await;
+}

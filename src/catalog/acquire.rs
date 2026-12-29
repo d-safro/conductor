@@ -849,8 +849,19 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
 
 /// Filed songs: scan, find them in the library, apply what was asked. One whose file is gone, or that a scan
 /// still doesn't see an hour after it was filed, is given up on (shown as not found; asking again looks again),
-/// so it doesn't make a scan every round.
+/// so it doesn't make a scan every round. What couldn't be applied (the disk full, the database busy) is tried again
+/// every round.
 async fn adopt(st: &AppState) -> Result<()> {
+    let late: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.key, r.local_id FROM request r JOIN track t ON t.id = r.local_id
+         WHERE r.status = 'done' AND t.missing_since IS NULL
+           AND EXISTS (SELECT 1 FROM request_want w JOIN user u ON u.id = w.user_id WHERE w.key = r.key AND w.done = 0)",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for (key, id) in late {
+        wants_or_later(st, &key, &id).await;
+    }
     let done: Vec<(String, String, Option<i64>)> =
         sqlx::query_as("SELECT key, rel, arrived_at FROM request WHERE status = 'done' AND local_id IS NULL AND rel IS NOT NULL")
             .fetch_all(&st.db)
@@ -884,16 +895,24 @@ async fn adopt(st: &AppState) -> Result<()> {
                 .fetch_optional(&st.db)
                 .await?;
         if let Some(id) = local {
-            sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(&key).execute(&st.db).await?;
-            // fetched only for accounts with their own library: it's theirs, not the shared library's
+            // fetched only for accounts with their own library: it's theirs, not the shared library's (said first: once
+            // `local_id` is there, nothing looks at this again)
             crate::shelf::arrived(st, &key, &id).await?;
-            apply_wants(st, &key, &id).await?;
+            sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(&key).execute(&st.db).await?;
+            wants_or_later(st, &key, &id).await;
         } else if now() - at.unwrap_or(0) > 3600 {
             give_up(st, &key, "the scan doesn't see its file").await?;
         }
     }
     st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// `apply_wants`; what fails now is done in a later round (`adopt`), and doesn't keep the other songs waiting.
+async fn wants_or_later(st: &AppState, key: &str, local: &str) {
+    if let Err(e) = apply_wants(st, key, local).await {
+        warn!(key, "what was asked for an arrived song (a heart, a playlist) isn't written yet, tried again soon: {e:#}");
+    }
 }
 
 async fn give_up(st: &AppState, key: &str, why: &str) -> Result<()> {
