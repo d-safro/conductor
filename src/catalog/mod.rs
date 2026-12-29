@@ -679,12 +679,22 @@ pub async fn trials_today(st: &AppState) -> i64 {
         .unwrap_or(0)
 }
 
-/// Add a request for this Deezer track (false when Deezer doesn't know it).
-async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folder: Option<&str>) -> Result<bool> {
-    let Some(tid) = dz_id(key, 't') else { return Ok(false) };
+/// What `new_request` did.
+#[derive(PartialEq)]
+enum Asked {
+    New,
+    /// someone else (or another call of the same app) asked for it while Deezer was asked about it
+    Already,
+    /// Deezer doesn't know the song
+    Unknown,
+}
+
+/// Add a request for this Deezer track.
+async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folder: Option<&str>) -> Result<Asked> {
+    let Some(tid) = dz_id(key, 't') else { return Ok(Asked::Unknown) };
     let t = st.catalog.dz.get(&format!("track/{tid}"), &[]).await;
     if s(&t, "title").is_empty() {
-        return Ok(false);
+        return Ok(Asked::Unknown);
     }
     let main = s(&t["artist"], "name").to_string();
     let mut names = vec![main.clone()];
@@ -694,9 +704,9 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
             names.push(nm.to_string());
         }
     }
-    sqlx::query(
+    let r = sqlx::query(
         "INSERT INTO request (key, title, artists_json, album, duration_ms, isrc, folder, trial, trial_at, trial_user, asked_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+         VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (key) DO NOTHING",
     )
     .bind(key)
     .bind(s(&t, "title"))
@@ -711,8 +721,11 @@ async fn new_request(st: &AppState, key: &str, user_id: &str, trial: bool, folde
     .bind(now())
     .execute(&st.db)
     .await?;
+    if r.rows_affected() == 0 {
+        return Ok(Asked::Already);
+    }
     tracing::info!(song = %format!("{main} - {}", s(&t, "title")), trial, "asked for");
-    Ok(true)
+    Ok(Asked::New)
 }
 
 /// Ask for this Deezer track. False when Deezer doesn't know it (or, on trial, today's trials are used up).
@@ -777,7 +790,7 @@ async fn ask_into(
     if trial && known.is_none() && trials_today(st).await >= st.cfg.trial_per_day {
         return Ok(false); // enough trials today; it keeps playing the preview
     }
-    if known.is_none() && !new_request(st, key, user_id, trial, folder).await? {
+    if known.is_none() && new_request(st, key, user_id, trial, folder).await? == Asked::Unknown {
         return Ok(false);
     } else if known.as_deref() == Some("notfound") {
         // asked again later: look once more
@@ -887,8 +900,10 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
         sqlx::query_scalar("SELECT status FROM request WHERE key = ?").bind(key).fetch_optional(&st.db).await?;
     match known.as_deref() {
         None => {
-            if !new_request(st, key, user_id, true, None).await? {
-                return Ok(false);
+            match new_request(st, key, user_id, true, None).await? {
+                Asked::New => {}
+                Asked::Already => return Ok(true), // (it's theirs, not the mix's)
+                Asked::Unknown => return Ok(false),
             }
             sqlx::query("UPDATE request SET mix = ?, trial_hours = ? WHERE key = ?")
                 .bind(mix)

@@ -375,3 +375,26 @@ async fn an_album_still_arriving_or_whole_isnt_given_up() {
     assert_eq!(album_after(5, [whole, waits]).await, ("downloading".into(), 0));
     assert_eq!(album_after(7, [whole, waits]).await, ("retry".into(), 2), "nothing more came in six hours");
 }
+
+// ───────────── asking for a song ─────────────
+
+#[tokio::test]
+async fn hearted_the_moment_its_played() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dz = deezer(Arc::default()).await;
+    let s = Server::start(|c, _| c.deezer_url = dz).await;
+    // both ask Deezer about it at once: whoever is second finds it asked for already
+    let (play, heart, again) = tokio::join!(
+        s.call("lookupSongs", &[("id", "dz-t-50"), ("fetch", "true")]),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            s.call("star", &[("id", "dz-t-50")]).await
+        },
+        s.call("star", &[("id", "dz-t-50")]),
+    );
+    assert_eq!((&play["status"], &heart["status"], &again["status"]), (&json!("ok"), &json!("ok"), &json!("ok")), "{play} {heart} {again}");
+    assert_eq!(s.db("SELECT COUNT(*) FROM request_want WHERE star = 1").await, "1");
+    assert_eq!(s.db("SELECT trial || folder FROM request").await, "0Songs", "for keeps");
+}
