@@ -460,6 +460,46 @@ fn a_downloader_that_does_not_start_keeps_the_answers() {
     assert_eq!((c.vpn.as_str(), c.downloads_require_vpn, c.slskd_url.is_some()), ("gluetun", true, true));
 }
 
+/// "No" to what's on takes it out (it left it on, and the summary said so of only some of it).
+#[tokio::test]
+async fn no_to_what_is_on_turns_it_off() {
+    let base = services().await;
+    let p = place(&base);
+    let cfg = || conductor::config::Config::load(Some(p.config.clone())).unwrap();
+    // Enter ("No") to Lidarr, AudioMuse, Pitch and Metronome; Last.fm asks for its key and its secret
+    let own = format!("{}listenbrainz_url = \"{base}\"\nlistenbrainz_user = \"me\"\n", read(&p.config));
+    std::fs::write(&p.config, own).unwrap();
+    let out = scripted(&p.config, &["services"], &["", "y", "tok-lb", "y", "key-lfm", "sec-lfm", "", "", "", "y", "https://jam.invalid", "n"]).await;
+    let c = cfg();
+    assert!(c.listenbrainz_token.is_some() && c.lastfm_secret.is_some() && c.jam_public_url.is_some(), "{out}");
+    assert!(out.contains("Also: ListenBrainz, Last.fm, Ensemble"), "{out}");
+    // Enter keeps them
+    scripted(&p.config, &["services"], &["", "", "", "", "", "", "", "", "", "", "", "n"]).await;
+    assert_eq!(cfg().jam_public_url.as_deref(), Some("https://jam.invalid"));
+    let out = scripted(&p.config, &["services"], &["", "n", "n", "", "", "", "n", "n"]).await;
+    let c = cfg();
+    assert_eq!((c.listenbrainz_token, c.listenbrainz_user, c.lastfm_api_key, c.lastfm_secret, c.jam_public_url), (None, None, None, None, None));
+    assert!(out.contains("Also: nothing else"), "{out}");
+    // yes, but nothing given: not a blank token (which counted as one)
+    scripted(&p.config, &["services"], &["", "y", "", "y", "", "", "", "", "", "y", "", "n"]).await;
+    let c = cfg();
+    assert_eq!((c.listenbrainz_token, c.lastfm_api_key, c.lastfm_secret, c.jam_public_url), (None, None, None, None));
+
+    // "No VPN" after a proxy: nothing goes through it any more
+    let px = proxy().await;
+    scripted(&p.config, &["vpn"], &["3", &px, "y", "y"]).await;
+    assert!(conductor::net::downloads_proxy(&cfg()).is_some());
+    scripted(&p.config, &["vpn"], &["4"]).await;
+    let c = cfg();
+    assert!(c.vpn == "none" && conductor::net::downloads_proxy(&c).is_none() && conductor::net::metadata_proxy(&c).is_none());
+    // one set by hand, without that step, stays unless you say so
+    std::fs::write(p.config.with_file_name("secrets.toml"), format!("proxy = \"{px}\"\n")).unwrap();
+    yes(&p.config, &["--yes", "vpn"]).await;
+    assert!(cfg().proxy.is_some());
+    scripted(&p.config, &["vpn"], &["4", "y"]).await;
+    assert!(cfg().proxy.is_none());
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()

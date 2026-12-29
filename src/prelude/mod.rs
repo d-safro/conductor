@@ -733,6 +733,7 @@ impl Wizard<'_> {
             };
             let c = self.ui.choose("The downloader:", &["Inside a VPN (WireGuard; Linux with Docker)", "No VPN (this computer's own connection)"], def);
             if c == 1 {
+                self.no_proxy(false);
                 self.d.set("downloads_require_vpn", false); // no VPN: nothing to wait for
                 return Ok(()); // made on its own after this step
             }
@@ -769,6 +770,7 @@ impl Wizard<'_> {
             1 => self.vpn_gluetun().await?,
             2 => self.vpn_proxy().await?,
             _ => {
+                self.no_proxy(self.d.str("vpn").as_deref() == Some("proxy"));
                 self.d.set("vpn", "none");
                 self.d.set("downloads_require_vpn", false);
                 self.d.set("vpn_port_sync", false);
@@ -779,6 +781,18 @@ impl Wizard<'_> {
         let kill = self.ui.yes("Pause downloads whenever the VPN is down (never use the open connection)?", def);
         self.d.set("downloads_require_vpn", kill);
         Ok(())
+    }
+
+    /// "No VPN": the proxy goes too (Conductor uses it whatever `vpn` says). Only when you say so, unless it's what
+    /// was chosen here before (`sure`).
+    fn no_proxy(&mut self, sure: bool) {
+        let Some(url) = self.d.str("proxy") else { return };
+        if sure
+            || self.ui.yes(&format!("A proxy is set for Conductor's own download traffic ({}): take it out too?", crate::net::redact(&url)), false)
+        {
+            self.d.unset("proxy");
+            self.d.unset("proxy_metadata");
+        }
     }
 
     async fn report_check(&mut self) -> Option<bool> {
@@ -1124,23 +1138,35 @@ impl Wizard<'_> {
             }
         }
         // ListenBrainz
-        let on = self.d.str("listenbrainz_token").is_some() || self.f.get("listenbrainz-token").is_some();
+        let on = self.d.str("listenbrainz_token").or_else(|| self.d.str("listenbrainz_user")).is_some() || self.f.get("listenbrainz-token").is_some();
         if self.ui.yes("ListenBrainz (plays sent there, its discovery playlists)?", on) {
             let tok = self.secret_or("listenbrainz-token", "LISTENBRAINZ_TOKEN", "Your ListenBrainz token (listenbrainz.org/settings)", self.d.str("listenbrainz_token"));
-            let base = self.d.str("listenbrainz_url").unwrap_or_else(|| Config::default().listenbrainz_url);
-            let r = http().get(format!("{}/1/validate-token", base.trim_end_matches('/'))).header("Authorization", format!("Token {tok}")).send().await;
-            let ok = match r {
-                Ok(r) => r.json::<Value>().await.map(|v| v["valid"] == true).unwrap_or(false),
-                Err(_) => false,
-            };
-            self.say_check("ListenBrainz", ok);
-            self.d.set("listenbrainz_token", tok);
+            if tok.is_empty() {
+                self.ui.say("  ! no token: plays aren't sent there");
+                self.d.unset("listenbrainz_token");
+            } else {
+                let base = self.d.str("listenbrainz_url").unwrap_or_else(|| Config::default().listenbrainz_url);
+                let r = http().get(format!("{}/1/validate-token", base.trim_end_matches('/'))).header("Authorization", format!("Token {tok}")).send().await;
+                let ok = match r {
+                    Ok(r) => r.json::<Value>().await.map(|v| v["valid"] == true).unwrap_or(false),
+                    Err(_) => false,
+                };
+                self.say_check("ListenBrainz", ok);
+                self.d.set("listenbrainz_token", tok);
+            }
+        } else {
+            self.d.unset("listenbrainz_token");
+            self.d.unset("listenbrainz_user");
         }
         // Last.fm (Transpose by user name; with the shared secret, everyone can link their Last.fm to scrobble there)
         let on = self.d.str("lastfm_api_key").is_some() || self.f.get("lastfm-key").is_some();
         if self.ui.yes("A Last.fm API key (to bring in Last.fm scrobbles, and scrobble there)?", on) {
             let key = self.secret_or("lastfm-key", "LASTFM_API_KEY", "Last.fm API key (last.fm/api/account/create)", self.d.str("lastfm_api_key"));
-            self.d.set("lastfm_api_key", key);
+            if key.is_empty() {
+                self.d.unset("lastfm_api_key");
+            } else {
+                self.d.set("lastfm_api_key", key);
+            }
             let secret = self.secret_or(
                 "lastfm-secret",
                 "LASTFM_SECRET",
@@ -1152,6 +1178,9 @@ impl Wizard<'_> {
             } else {
                 self.d.set("lastfm_secret", secret.trim().to_string());
             }
+        } else {
+            self.d.unset("lastfm_api_key");
+            self.d.unset("lastfm_secret");
         }
         // AudioMuse
         let c = self.how("AudioMuse-AI (songs that sound alike; it listens to each song once)?", "audiomuse", self.d.str("audiomuse_url").is_some() || self.f.get("audiomuse-url").is_some());
@@ -1250,10 +1279,17 @@ impl Wizard<'_> {
         let on = self.d.str("jam_public_url").is_some() || self.f.get("jam-public-url").is_some();
         if self.ui.yes("Ensemble: let friends join a Jam (and open share links) from the internet?", on) {
             let url = self.ask_or("jam-public-url", "The guest page's public address (https://…)", self.d.str("jam_public_url"), "");
-            if !url.starts_with("https://") {
-                self.ui.say("  ! not https: friends' browsers may warn");
+            if url.is_empty() {
+                self.ui.say("  ! no address: Jam and share links stay off");
+                self.d.unset("jam_public_url");
+            } else {
+                if !url.starts_with("https://") {
+                    self.ui.say("  ! not https: friends' browsers may warn");
+                }
+                self.d.set("jam_public_url", url);
             }
-            self.d.set("jam_public_url", url);
+        } else {
+            self.d.unset("jam_public_url");
         }
         // AI: off unless chosen
         let on = self.f.has("ai") || self.d.str("ollama_url").is_some();
@@ -1766,7 +1802,7 @@ impl Wizard<'_> {
             format!("VPN for downloads: {vpn}{}", if self.d.bool("downloads_require_vpn") == Some(true) { ", downloads pause while it's down" } else { "" }),
             format!("From outside (Jam, share links): {}", self.d.str("jam_public_url").unwrap_or_else(|| "not set up".into())),
             format!("Also: {}", {
-                let also: Vec<&str> = [("lidarr_url", "Lidarr"), ("listenbrainz_token", "ListenBrainz"), ("audiomuse_url", "AudioMuse"), ("songid_url", "Pitch"), ("mixinfo_dir", "Metronome"), ("jam_public_url", "Ensemble"), ("ollama_url", "AI")]
+                let also: Vec<&str> = [("lidarr_url", "Lidarr"), ("listenbrainz_token", "ListenBrainz"), ("lastfm_api_key", "Last.fm"), ("audiomuse_url", "AudioMuse"), ("songid_url", "Pitch"), ("mixinfo_dir", "Metronome"), ("jam_public_url", "Ensemble"), ("ollama_url", "AI")]
                     .iter()
                     .filter(|(k, _)| set(&self.d, k))
                     .map(|(_, n)| *n)
