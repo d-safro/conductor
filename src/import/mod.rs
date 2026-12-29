@@ -93,6 +93,11 @@ impl Song {
         let version = if version.is_empty() { version } else { format!("|{version}") };
         format!("n:{}|{}{version}", tk(&self.title), ak(&self.artist))
     }
+    /// `key`, telling apart what it doesn't: the same song from another album (studio and live), of another length or
+    /// another file. Matching looks at those, so each is looked up by itself.
+    pub fn exact_key(&self) -> (String, String, String, i64, Option<String>) {
+        (self.key(), self.title.clone(), self.album.clone(), self.duration_ms / 1000, self.path.clone())
+    }
     /// Something to match on at all.
     pub fn usable(&self) -> bool {
         !self.title.trim().is_empty() || self.isrc.is_some() || self.mbid.is_some() || self.spotify.is_some() || self.path.is_some()
@@ -193,7 +198,7 @@ impl Parsed {
     /// Drop repeats (the same liked song twice, the same album, artist or podcast).
     pub fn tidy(&mut self) {
         let mut seen = std::collections::HashSet::new();
-        self.liked.retain(|(s, _)| s.usable() && seen.insert(s.key()));
+        self.liked.retain(|(s, _)| s.usable() && seen.insert(s.exact_key()));
         let mut seen = std::collections::HashSet::new();
         self.albums.retain(|a| !a.title.is_empty() && seen.insert((a.title.to_lowercase(), a.artist.to_lowercase())));
         let mut seen = std::collections::HashSet::new();

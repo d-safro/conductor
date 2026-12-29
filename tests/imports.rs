@@ -291,6 +291,36 @@ async fn two_playlists_of_one_name_stay_two() {
 }
 
 #[tokio::test]
+async fn a_song_on_two_albums_keeps_two_sets_of_marks() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let heads: &[T] = &[("Once in a Lifetime", "Talking Heads", "Remain in Light", 259), ("Once in a Lifetime", "Talking Heads", "Stop Making Sense", 325)];
+    let t = |id: i64, album: &str, ms: i64, plays: i64, rating: i64| {
+        format!(
+            "<key>{id}</key><dict><key>Track ID</key><integer>{id}</integer><key>Name</key><string>Once in a Lifetime</string><key>Artist</key><string>Talking Heads</string>\
+             <key>Album</key><string>{album}</string><key>Total Time</key><integer>{ms}</integer><key>Play Count</key><integer>{plays}</integer><key>Rating</key><integer>{rating}</integer>\
+             <key>Loved</key><true/></dict>"
+        )
+    };
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Tracks</key><dict>{}{}</dict><key>Playlists</key><array><dict><key>Name</key><string>Both</string>
+           <key>Playlist Items</key><array><dict><key>Track ID</key><integer>1</integer></dict><dict><key>Track ID</key><integer>2</integer></dict></array></dict></array></dict></plist>"#,
+        t(1, "Remain in Light", 259_000, 3, 100),
+        t(2, "Stop Making Sense", 325_000, 40, 40)
+    );
+    let s = state(heads, |_| {}).await;
+    let r = s.export(&[("Library.xml", &xml)], Options::default()).await;
+    assert_eq!(s.marks().await, [("Once in a Lifetime / Remain in Light".to_string(), 3, 5), ("Once in a Lifetime / Stop Making Sense".to_string(), 40, 2)]);
+    assert_eq!(s.songs_of("Both").await.len(), 2);
+    assert_eq!(r["changes"]["hearts"], 2, "both loved");
+    // the exact files
+    let s = state(heads, |_| {}).await;
+    s.export(&[("Both.m3u", "Talking Heads/Remain in Light/01 Once in a Lifetime.flac\nTalking Heads/Stop Making Sense/02 Once in a Lifetime.flac\n")], Options::default()).await;
+    assert_eq!(s.songs_of("Both").await.len(), 2);
+}
+
+#[tokio::test]
 async fn a_liked_song_that_was_downloaded_keeps_the_date_it_was_liked() {
     if !have_ffmpeg() {
         return;

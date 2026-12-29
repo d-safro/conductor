@@ -205,15 +205,15 @@ pub fn plan(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, S
 /// `plan`, also knowing the songs an earlier import asked for that have arrived since (`arrived`: `Song::key` →
 /// the library song): a download's file needn't be named as the other service names the song.
 pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<String, String>, arrived: &HashMap<String, String>) -> Plan {
-    let mut cache: HashMap<String, Option<(usize, How)>> = HashMap::new();
+    let mut cache: HashMap<_, Option<(usize, How)>> = HashMap::new(); // by `Song::exact_key`
     let mut missing: HashMap<String, Missing> = HashMap::new();
     let mut out = Plan { source: p.sources.iter().cloned().collect::<Vec<_>>().join(", "), ..Default::default() };
     let r = &mut out.report;
     r.sources = p.sources.iter().cloned().collect();
     r.notes = p.notes.clone();
     let mut find = |s: &Song| -> Option<usize> {
-        let k = s.key();
-        let hit = *cache.entry(k.clone()).or_insert_with(|| {
+        let hit = *cache.entry(s.exact_key()).or_insert_with(|| {
+            let k = s.key();
             lib.find(s)
                 .or_else(|| {
                     let isrc = isrcs.get(&k)?;
@@ -384,9 +384,14 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
         podcasts: out.podcasts.len(),
         album_songs: album_songs_have,
     };
-    r.songs = cache.len();
-    r.songs_matched = cache.values().filter(|v| v.is_some()).count();
-    for (_, how) in cache.values().flatten() {
+    let mut songs: HashMap<&str, Option<How>> = HashMap::new(); // counted once each, whatever albums they're on
+    for (k, hit) in &cache {
+        let e = songs.entry(&k.0).or_insert(None);
+        *e = e.or(hit.map(|(_, how)| how));
+    }
+    r.songs = songs.len();
+    r.songs_matched = songs.values().filter(|v| v.is_some()).count();
+    for how in songs.values().flatten() {
         *r.by.entry(*how).or_insert(0) += 1;
     }
     r.match_rate = if r.songs == 0 { 1.0 } else { (r.songs_matched as f64 / r.songs as f64 * 1000.0).round() / 1000.0 };
