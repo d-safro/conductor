@@ -113,6 +113,9 @@ pub struct Missing {
     #[serde(flatten)]
     pub song: Song,
     pub liked: bool,
+    /// when it was liked, if known
+    #[serde(skip)]
+    pub liked_at: Option<i64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub playlists: Vec<String>,
     /// the same playlists, by their place in the plan's (two can have one name)
@@ -223,7 +226,7 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
         hit.map(|(i, _)| i)
     };
     let mut want = |s: &Song, f: &dyn Fn(&mut Missing)| {
-        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, playlists: vec![], lists: vec![], plays: 0, of_album: false });
+        let m = missing.entry(s.key()).or_insert_with(|| Missing { song: s.clone(), liked: false, liked_at: None, playlists: vec![], lists: vec![], plays: 0, of_album: false });
         f(m);
     };
     let note = |out: &mut Plan, i: usize| {
@@ -243,7 +246,10 @@ pub fn plan_with(p: &Parsed, lib: &Library, opts: &Options, isrcs: &HashMap<Stri
                         out.stars.push((id, *at));
                     }
                 }
-                None => want(s, &|m| m.liked = true),
+                None => want(s, &|m| {
+                    m.liked = true;
+                    m.liked_at = m.liked_at.or(*at);
+                }),
             }
         }
     }
@@ -904,8 +910,10 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 crate::catalog::ask_for_album(st, &key, user).await?
             } else if opts.auto {
                 crate::catalog::ask_synced(st, &key, user, m.liked, pl, None).await?
+            } else if m.liked {
+                crate::catalog::ask_liked(st, &key, user, m.liked_at, pl).await?
             } else {
-                crate::catalog::ask(st, &key, user, m.liked, pl, false).await?
+                crate::catalog::ask(st, &key, user, false, pl, false).await?
             };
             if asked {
                 // it joins each of its playlists when it arrives

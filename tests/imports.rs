@@ -289,3 +289,23 @@ async fn two_playlists_of_one_name_stay_two() {
     s.export(&[("a/Mix.m3u", "#EXTINF:100,Alpha - One\nx/One.flac\n"), ("b/Mix.m3u", "#EXTINF:100,Alpha - Two\nx/Two.flac\n")], Options::default()).await;
     assert_eq!(s.lists().await.len(), 2);
 }
+
+#[tokio::test]
+async fn a_liked_song_that_was_downloaded_keeps_the_date_it_was_liked() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dz = deezer_with_wanted().await;
+    let s = state(&[AB[0], ("The file that came", "Nobody", "Y", 100)], |c| {
+        c.deezer_url = dz;
+        c.catalog = true;
+    })
+    .await;
+    let csv = "\"Track URI\",\"Track Name\",\"Artist Name(s)\",\"Album Name\",\"Added At\"\n\
+        \"spotify:track:4uLU6hMCjMI75M1A2tKUQC\",\"One\",\"Alpha\",\"A\",\"2016-02-03T00:00:00Z\"\n\
+        \"spotify:track:4uLU6hMCjMI75M1A2tKUQD\",\"Wanted\",\"Nobody\",\"Y\",\"2015-02-03T00:00:00Z\"\n";
+    s.export(&[("Liked_Songs.csv", csv)], Options { ask_missing: 10, ..Options::default() }).await;
+    assert_eq!(s.starred("One").await, db::parse_iso("2016-02-03T00:00:00Z"));
+    s.arrives("dz-t-7", "The file that came").await;
+    assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-02-03T00:00:00Z"));
+}

@@ -744,13 +744,18 @@ pub async fn can_ask(st: &AppState, key: &str) -> Result<bool> {
 /// Ask for this Deezer track. False when Deezer doesn't know it (or, on trial, today's trials are used up).
 /// trial: you played / queued it; it goes to the Trial folder and is deleted unless you keep it.
 pub async fn ask(st: &AppState, key: &str, user_id: &str, star: bool, playlist: Option<&str>, trial: bool) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star, album: false }, playlist, trial, By::Someone).await
+    ask_into(st, key, user_id, Want { star, album: false, at: None }, playlist, trial, By::Someone).await
+}
+
+/// `ask` for a song that was liked elsewhere, `at` that time: its heart here gets that date.
+pub async fn ask_liked(st: &AppState, key: &str, user_id: &str, at: Option<i64>, playlist: Option<&str>) -> Result<bool> {
+    ask_into(st, key, user_id, Want { star: true, album: false, at }, playlist, false, By::Someone).await
 }
 
 /// Ask for a song of an album you hearted (Spotify's "save album"): it's downloaded and kept like a hearted one,
 /// but once it's here the heart goes on the album it lands on, not on the song (it doesn't fill Liked songs).
 pub async fn ask_for_album(st: &AppState, key: &str, user_id: &str) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star: false, album: true }, None, false, By::Someone).await
+    ask_into(st, key, user_id, Want { star: false, album: true, at: None }, None, false, By::Someone).await
 }
 
 /// `ask` for a sync that runs by itself (Spotify, ListenBrainz). A new request is filed into `folder` (Discovery/)
@@ -765,7 +770,7 @@ pub async fn ask_synced(
     playlist: Option<&str>,
     folder: Option<&str>,
 ) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star, album: false }, playlist, false, By::Sync(folder)).await
+    ask_into(st, key, user_id, Want { star, album: false, at: None }, playlist, false, By::Sync(folder)).await
 }
 
 /// What to do for you once the song is here: heart it, and/or heart the album it lands on.
@@ -773,6 +778,8 @@ pub async fn ask_synced(
 struct Want {
     star: bool,
     album: bool,
+    /// when it was liked, if not now
+    at: Option<i64>,
 }
 
 /// Who asks: someone now (a heart, a play, an import), or a sync (with the folder for what it brings).
@@ -829,8 +836,9 @@ async fn ask_into(
         // asked again: what was done already (done = 1) isn't done twice, only what's asked now (hearting the
         // album doesn't heart again a song you unhearted since it arrived)
         sqlx::query(
-            "INSERT INTO request_want (key, user_id, star, album, playlist_id) VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO request_want (key, user_id, star, album, playlist_id, starred_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (key, user_id, playlist_id) DO UPDATE SET
+               starred_at = CASE WHEN star AND NOT done THEN COALESCE(starred_at, excluded.starred_at) ELSE excluded.starred_at END,
                star = CASE WHEN done THEN excluded.star ELSE (star OR excluded.star) END,
                album = CASE WHEN done THEN excluded.album ELSE (album OR excluded.album) END,
                done = 0",
@@ -840,6 +848,7 @@ async fn ask_into(
         .bind(want.star)
         .bind(want.album)
         .bind(playlist.unwrap_or(""))
+        .bind(want.at)
         .execute(&st.db)
         .await?;
     }
