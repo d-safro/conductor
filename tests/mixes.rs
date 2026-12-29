@@ -689,3 +689,35 @@ async fn a_cover_is_looked_for_again_soon_when_a_service_was_away() {
 }
 
 // ── Romanized lyrics ──
+
+#[tokio::test]
+async fn lyrics_in_any_other_alphabet_are_romanized() {
+    let source = Arc::new(Mutex::new("bg"));
+    let (said, asked) = (source.clone(), Arc::new(AtomicUsize::new(0)));
+    let n = asked.clone();
+    let ai = serve(move |_, _| {
+        n.fetch_add(1, SeqCst);
+        let content = json!({ "source": *said.lock().unwrap(), "lines": ["Az obicham", "teb"] });
+        Some(json!({ "message": { "content": content.to_string() } }))
+    })
+    .await;
+    let s = start(&[], |c| c.ollama_url = Some(ai)).await;
+    let ask = async |id: &str, a: &str, b: &str| {
+        let q = [("id", id), ("lang", "en"), ("mode", "romanize"), ("line", a), ("line", b)];
+        let r = s.ok("translateLyrics", &q).await["lyricsTranslation"].clone();
+        (r["same"].as_bool().unwrap(), r["lines"].as_array().unwrap().len())
+    };
+    for l in ["bg", "sr", "fa", "ka", "", "en"] {
+        *source.lock().unwrap() = l;
+        assert_eq!(ask(l, "Аз обичам", "теб").await, (false, 2), "{l:?}");
+    }
+    *source.lock().unwrap() = "es";
+    assert_eq!(ask("es", "¿Dónde está?", "¡Señor!").await, (true, 0), "Latin letters already");
+    // an answer from before, when these were called Latin, isn't believed
+    s.exec("UPDATE translation_cache SET json = '{\"lang\":\"en\",\"source\":\"bg\",\"same\":true,\"lines\":[]}'").await;
+    *source.lock().unwrap() = "bg";
+    assert_eq!(ask("bg", "Аз обичам", "теб").await, (false, 2));
+    let before = asked.load(SeqCst);
+    assert_eq!((ask("bg", "Аз обичам", "теб").await, ask("es", "¿Dónde está?", "¡Señor!").await), ((false, 2), (true, 0)));
+    assert_eq!(asked.load(SeqCst), before, "remembered");
+}

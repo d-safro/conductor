@@ -38,7 +38,16 @@ const LANGS: &[(&str, &str)] = &[
     ("zh", "Chinese"),
     ("sv", "Swedish"),
 ];
-const ROMANIZABLE: &[&str] = &["ja", "ko", "zh", "ru", "uk", "ar", "he", "hi", "el"];
+
+/// Whether a line has letters that aren't Latin ones, so there's something to romanize (whatever the language).
+fn other_letters(line: &str) -> bool {
+    line.chars().any(|c| {
+        c.is_alphabetic()
+            && !matches!(c, '\0'..='\u{2af}' | '\u{1d00}'..='\u{1dbf}' | '\u{1e00}'..='\u{1eff}' | '\u{2071}'..='\u{209c}'
+                | '\u{212a}'..='\u{212b}' | '\u{2c60}'..='\u{2c7f}' | '\u{a722}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}'
+                | '\u{fb00}'..='\u{fb06}' | '\u{ff21}'..='\u{ff5a}')
+    })
+}
 
 fn prompt(lines: &[&str], lang: &str, mode: &str) -> String {
     let target = LANGS.iter().find(|(k, _)| *k == lang).map(|(_, v)| *v).unwrap_or(lang);
@@ -104,11 +113,14 @@ pub async fn translate_lyrics(c: &Ctx) -> Result<Reply, ApiError> {
         format!("{:x}", h.finalize())
     };
     let reply = |v: Value| ok(json!({ "lyricsTranslation": v }));
+    let to_romanize = mode == "romanize" && lines.iter().any(|l| other_letters(l));
     if let Some(j) = sqlx::query_scalar::<_, String>("SELECT json FROM translation_cache WHERE key = ?")
         .bind(&key)
         .fetch_optional(&c.st.db)
         .await?
         .and_then(|j| serde_json::from_str::<Value>(&j).ok())
+        // (up to 1.15 "already in the Latin alphabet" was said of Bulgarian, Persian and others: asked again)
+        .filter(|j| !(to_romanize && j["same"] == true))
     {
         return reply(j);
     }
@@ -140,8 +152,7 @@ pub async fn translate_lyrics(c: &Ctx) -> Result<Reply, ApiError> {
     };
     let Some(got) = got else { return reply(json!({ "error": "failed" })) };
     let source: String = got["source"].as_str().unwrap_or("").to_lowercase().chars().take(2).collect();
-    let same = (mode == "translate" && source == lang)
-        || (mode == "romanize" && !source.is_empty() && !ROMANIZABLE.contains(&source.as_str()));
+    let same = if mode == "romanize" { !to_romanize } else { source == lang };
     let res = if same {
         json!({ "lang": lang, "source": source, "same": true, "lines": [] })
     } else {
