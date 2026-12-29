@@ -300,6 +300,15 @@ async fn radar_song_in_its_second_week(album: &str) {
 }
 
 #[tokio::test]
+async fn a_release_radar_song_stays_while_its_still_in_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    radar_song_in_its_second_week("New Single").await;
+    radar_song_in_its_second_week("Alpha Bootlegs").await; // the downloaded file names its album otherwise
+}
+
+#[tokio::test]
 async fn release_radar_changes_when_there_are_as_many_songs_as_last_week() {
     if !have_ffmpeg() {
         return;

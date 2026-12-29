@@ -538,6 +538,15 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     let mut seen = HashSet::new();
     names.retain(|n| seen.insert(n.to_lowercase()));
     names.truncate(100);
+    // albums there only for songs on trial, such as last week's from here: they're not yours yet
+    let on_trial: HashSet<String> = sqlx::query_scalar(
+        "SELECT album_id FROM track WHERE missing_since IS NULL GROUP BY album_id HAVING MIN(rel_path LIKE 'Trial/%') = 1",
+    )
+    .fetch_all(&st.db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
     let mut out: Vec<Cand> = vec![];
     for name in names {
         if out.is_empty() && st.catalog.dz.failures() >= failed + 3 {
@@ -550,7 +559,8 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
                 continue;
             }
             let title = al["title"].as_str().unwrap_or("");
-            if let Some(album_id) = catalog::library_album(st, &name, title).await {
+            let album = catalog::library_album(st, &name, title).await;
+            if let Some(album_id) = album.filter(|a| !on_trial.contains(a)) {
                 let mine = lib.songs.iter().filter(|s| s.album_id == album_id).take(3);
                 out.extend(mine.map(|s| Cand { key: format!("lib:{}", s.id), artist: name.clone() }));
             } else {

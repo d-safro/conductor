@@ -936,7 +936,20 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
                 .execute(&st.db)
                 .await?;
         }
-        Some(_) => {}
+        // in this mix again: `hours` from now
+        Some(_) => {
+            sqlx::query(
+                "UPDATE request SET trial_hours = ?1 + (?2 - arrived_at) / 3600.0
+                 WHERE key = ?3 AND mix = ?4 AND trial_user = ?5 AND trial = 1 AND arrived_at IS NOT NULL",
+            )
+            .bind(hours)
+            .bind(now())
+            .bind(key)
+            .bind(mix)
+            .bind(user_id)
+            .execute(&st.db)
+            .await?;
+        }
     }
     st.acquire_wake.notify_one();
     Ok(true)
