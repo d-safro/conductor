@@ -342,14 +342,19 @@ async fn extensions_are_told_before_a_login() {
     if !have_ffmpeg() {
         return;
     }
-    let s = Server::start(false, |_| {}).await;
+    let s = Server::start(false, |c| c.catalog = true).await;
     // no login, and a made-up one (Aonsoku asks as dummy / dummy)
     for login in [&[][..], &[("u", "dummy"), ("p", "dummy")]] {
         let r = s.raw("getOpenSubsonicExtensions", login).await;
         let names: Vec<&str> = r["openSubsonicExtensions"].as_array().unwrap_or_else(|| panic!("{r}")).iter().filter_map(|e| e["name"].as_str()).collect();
         assert!(names.contains(&"songLyrics"), "{names:?}");
+        assert!(names.contains(&"encore.catalog"), "{names:?}");
     }
     assert_eq!(s.raw("ping", &[]).await["error"]["code"], 10, "the rest still needs one");
+    // songs you don't have aren't offered: neither is their extension
+    let s = Server::start(false, |_| {}).await;
+    let r = s.raw("getOpenSubsonicExtensions", &[]).await;
+    assert!(!r["openSubsonicExtensions"].as_array().unwrap().iter().any(|e| e["name"] == "encore.catalog"), "{r}");
 }
 
 #[tokio::test]

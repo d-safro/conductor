@@ -470,7 +470,7 @@ pub(crate) fn request_from(st: &AppState, req: &Request) -> auth::Asker {
 
 /// What this server can do beyond Subsonic (getOpenSubsonicExtensions).
 fn extensions(cfg: &Config) -> Value {
-    let all = json!([
+    let mut all = json!([
         { "name": "formPost", "versions": [1] },
         { "name": "apiKeyAuthentication", "versions": [1] },
         { "name": "songLyrics", "versions": [1] },
@@ -503,6 +503,9 @@ fn extensions(cfg: &Config) -> Value {
         { "name": "encore.tags", "versions": [1] },
         { "name": "encore.account", "versions": [1, 2] },
     ]);
+    if cfg.catalog {
+        all.as_array_mut().unwrap().push(json!({ "name": "encore.catalog", "versions": [1] }));
+    }
     json!({ "openSubsonicExtensions": all })
 }
 
