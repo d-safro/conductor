@@ -767,14 +767,14 @@ pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
 /// `apply_wants` for one of those who asked (`only`: their id), or for all of them.
 pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<&str>) -> Result<()> {
     crate::scrobble::song_arrived(st, key, local, only).await?;
-    let wants: Vec<(String, bool, bool, String)> = sqlx::query_as(
-        "SELECT user_id, star, album, playlist_id FROM request_want WHERE key = ?1 AND done = 0 AND (?2 IS NULL OR user_id = ?2)",
+    let wants: Vec<(String, bool, bool, String, Option<i64>)> = sqlx::query_as(
+        "SELECT user_id, star, album, playlist_id, starred_at FROM request_want WHERE key = ?1 AND done = 0 AND (?2 IS NULL OR user_id = ?2)",
     )
     .bind(key)
     .bind(only)
     .fetch_all(&st.db)
     .await?;
-    for (user, star, album, pid) in wants {
+    for (user, star, album, pid, liked_at) in wants {
         // whoever asked has it in their library (its heart or playlist follows); a song one of their mixes found
         // is only in the mix, and a song asked into someone else's playlist is in that one's library
         let owner: Option<String> = sqlx::query_scalar(
@@ -809,7 +809,10 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
                 .execute(&st.db)
                 .await?;
             sqlx::query("UPDATE annotation SET starred_at = COALESCE(starred_at, ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
-                .bind(now()).bind(&user).bind(local).execute(&st.db).await?;
+                .bind(liked_at.unwrap_or_else(now)).bind(&user).bind(local).execute(&st.db).await?;
+            // (a heart from Spotify's Liked Songs: taken off here, the next sync doesn't put it back)
+            sqlx::query("INSERT OR IGNORE INTO spotify_heart (user_id, track_id) SELECT ?, ? FROM playlist WHERE id = ? AND comment = ?")
+                .bind(&user).bind(local).bind(&pid).bind(crate::spotify::MARK).execute(&st.db).await?;
         }
         if !pid.is_empty() {
             // at the end, in one statement: the playlist may be written at the same time (a discovery list being

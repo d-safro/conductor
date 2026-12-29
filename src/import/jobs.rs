@@ -230,7 +230,9 @@ pub async fn create(st: &Arc<AppState>, user: &str, input: Value) -> Result<Stri
             let p = read(&st, &input).await?;
             let plan = plan(&st, &p, &Options::default()).await?;
             let changes = apply::preview(&st.db, &user, &plan).await?;
+            let note = apply::podcast_note(&st.db, &user, &plan).await?;
             let mut report = plan.report;
+            report.notes.extend(note);
             report.changes = Some(changes);
             anyhow::Ok((plan.source, report))
         }
@@ -339,7 +341,9 @@ pub async fn run(st: &AppState, id: &str, user: &str, input: &Value, opts: &Opti
     let p = read(st, input).await?;
     let plan = plan(st, &p, opts).await?;
     let changes = apply::apply(st, id, user, &plan, opts).await?;
+    let note = apply::podcast_note(&st.db, user, &plan).await?;
     let mut report = plan.report;
+    report.notes.extend(note);
     info!(batch = %id, plays = changes.plays, hearts = changes.hearts, playlists = changes.playlists_new + changes.playlists_updated, "import done");
     report.changes = Some(changes);
     let report = serde_json::to_value(&report)?;

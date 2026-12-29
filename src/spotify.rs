@@ -196,10 +196,10 @@ async fn find_local(st: &AppState, s: &Song) -> Option<String> {
 }
 
 /// Your copy of a song asked for before, once it's here.
-async fn arrived(st: &AppState, key: &str) -> Option<String> {
+async fn arrived(db: impl sqlx::SqliteExecutor<'_>, key: &str) -> Option<String> {
     sqlx::query_scalar("SELECT t.id FROM request r JOIN track t ON t.id = r.local_id WHERE r.key = ? AND t.missing_since IS NULL")
         .bind(key)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await
         .ok()
         .flatten()
@@ -270,6 +270,12 @@ pub async fn client(st: &AppState) -> Result<Option<Client>> {
     }
 }
 
+/// A song of a list being synced: here, or asked for (its request).
+enum Slot {
+    Here(String),
+    Coming(String),
+}
+
 /// One sync. Returns (lists, songs you have, songs asked for).
 pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     let Some(tok) = setting(st, "spotify_token").await else { return Ok((0, 0, 0)) };
@@ -313,41 +319,46 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     let (mut have_n, mut asked_n) = (0, 0);
     for (name, songs) in &lists {
         let pid = playlist(st, &owner, name).await?;
-        let mut ids: Vec<String> = vec![];
-        let mut liked_at: Vec<Option<i64>> = vec![]; // beside ids: when Spotify says each was liked
+        let mut slots: Vec<(Slot, Option<i64>)> = vec![]; // each with when Spotify says it was liked
         for s in songs {
             match find_local(st, s).await {
-                Some(t) => {
-                    if !ids.contains(&t) {
-                        ids.push(t);
-                        liked_at.push(s.liked_at);
-                    }
-                }
+                Some(t) => slots.push((Slot::Here(t), s.liked_at)),
                 None => {
                     if st.cfg.read_only {
                         continue;
                     }
-                    if let Some(key) = deezer_key(st, s).await
-                        && catalog::ask_synced(st, &key, &owner, name == LIKED, Some(&pid), None).await?
-                    {
-                        // here already, but its own tags call it another version (whoever shared it tagged it): it's
-                        // the one that came for this song, and stays in the list
-                        match arrived(st, &key).await {
-                            Some(t) => {
-                                if !ids.contains(&t) {
-                                    ids.push(t);
-                                    liked_at.push(s.liked_at);
-                                }
-                            }
-                            None => asked_n += 1,
-                        }
+                    let Some(key) = deezer_key(st, s).await else { continue };
+                    // here already, but its own tags call it another version (whoever shared it tagged it): it's
+                    // the one that came for this song, and stays in the list
+                    if let Some(t) = arrived(&st.db, &key).await {
+                        slots.push((Slot::Here(t), s.liked_at));
+                    } else if catalog::ask_synced(st, &key, &owner, name == LIKED, Some(&pid), None).await? {
+                        slots.push((Slot::Coming(key), s.liked_at));
                     }
                 }
             }
         }
-        have_n += ids.len();
         let mut tx = st.db.begin().await?;
         sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(&pid).execute(&mut *tx).await?;
+        // looking them all up takes minutes: a song asked for that has arrived by now has its place too
+        // (from here on nothing else writes: one that arrives next is added after this)
+        let mut ids: Vec<String> = vec![];
+        let mut liked_at: Vec<Option<i64>> = vec![]; // beside ids
+        for (slot, at) in slots {
+            let here = match slot {
+                Slot::Here(t) => Some(t),
+                Slot::Coming(key) => arrived(&mut *tx, &key).await,
+            };
+            match here {
+                Some(t) if !ids.contains(&t) => {
+                    ids.push(t);
+                    liked_at.push(at);
+                }
+                Some(_) => {}
+                None => asked_n += 1,
+            }
+        }
+        have_n += ids.len();
         for (i, id) in ids.iter().enumerate() {
             sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
                 .bind(&pid)
@@ -382,7 +393,20 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                 }
                 above = at.or(above);
             }
+            let given: std::collections::HashSet<String> =
+                sqlx::query_scalar("SELECT track_id FROM spotify_heart WHERE user_id = ?").bind(&owner).fetch_all(&mut *tx).await?.into_iter().collect();
+            let hearted: std::collections::HashSet<String> =
+                sqlx::query_scalar("SELECT item_id FROM annotation WHERE user_id = ? AND item_kind = 'track' AND starred_at IS NOT NULL")
+                    .bind(&owner)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
             for (id, at) in ids.iter().zip(&liked_at) {
+                if given.contains(id) && !hearted.contains(id) {
+                    continue; // hearted by a sync before, and taken off here since: it stays off
+                }
+                sqlx::query("INSERT OR IGNORE INTO spotify_heart (user_id, track_id) VALUES (?, ?)").bind(&owner).bind(id).execute(&mut *tx).await?;
                 sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                     .bind(&owner)
                     .bind(id)
@@ -393,6 +417,14 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                 sqlx::query("UPDATE annotation SET starred_at = COALESCE(?, starred_at, ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
                     .bind(*at)
                     .bind(now())
+                    .bind(&owner)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // no longer liked on Spotify: liked there again, it's a new heart (not one whose file is only away now)
+            for id in given.iter().filter(|id| !ids.contains(id)) {
+                sqlx::query("DELETE FROM spotify_heart WHERE user_id = ?1 AND track_id = ?2 AND EXISTS (SELECT 1 FROM track WHERE id = ?2 AND missing_since IS NULL)")
                     .bind(&owner)
                     .bind(id)
                     .execute(&mut *tx)

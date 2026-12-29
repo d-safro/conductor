@@ -156,7 +156,9 @@ pub async fn run(st: Arc<AppState>, args: &[&str]) -> Result<()> {
                 let p = jobs::read(&st, &input).await?;
                 let plan = jobs::plan(&st, &p, &opts).await?;
                 let changes = apply::preview(&st.db, &user, &plan).await?;
+                let note = apply::podcast_note(&st.db, &user, &plan).await?;
                 let mut report = plan.report;
+                report.notes.extend(note);
                 report.changes = Some(changes);
                 print_report(&report);
                 println!("Dry run: nothing was changed.");

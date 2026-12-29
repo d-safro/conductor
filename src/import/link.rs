@@ -393,6 +393,8 @@ struct Read {
     description: String,
     songs: Vec<Song>,
     notes: Vec<String>,
+    /// why these aren't all of its songs, if so (`Source::partial`)
+    partial: Option<String>,
 }
 
 // ───────────── Spotify ─────────────
@@ -408,7 +410,8 @@ fn spotify_entity(next: &Value, kind: Kind) -> Result<Read> {
     if kind == Kind::Album {
         out.artist = first_artist(&text("subtitle"));
     }
-    for row in e["trackList"].as_array().into_iter().flatten() {
+    let rows = e["trackList"].as_array().cloned().unwrap_or_default();
+    for row in &rows {
         if row["entityType"].as_str().is_some_and(|t| t != "track") {
             continue; // an episode in a playlist
         }
@@ -418,7 +421,8 @@ fn spotify_entity(next: &Value, kind: Kind) -> Result<Read> {
         s.duration_ms = row["duration"].as_i64().unwrap_or(0);
         out.songs.push(s);
     }
-    if kind == Kind::Playlist && out.songs.len() >= 100 {
+    if kind == Kind::Playlist && rows.len() >= 100 {
+        out.partial = Some("Spotify's public page shows only a playlist's first 100 songs.".into());
         out.notes.push(
             "Spotify's public page shows a playlist's first 100 songs, and that's what was read. For a longer one, split it there, or bring in Spotify's export of your data instead.".into(),
         );
@@ -431,27 +435,27 @@ fn first_artist(names: &str) -> String {
     names.replace('\u{a0}', " ").split(',').next().unwrap_or("").trim().to_string()
 }
 
-/// Through the Spotify account the server is signed in to. None: there's none, or it can't see this one.
-async fn spotify_signed_in(st: &AppState, l: &Link) -> Option<Read> {
-    let c = crate::spotify::client(st).await.ok()??;
+/// Through the Spotify account the server is signed in to. None: there's none, or it sees no songs in this one.
+async fn spotify_signed_in(st: &AppState, l: &Link) -> Result<Option<Read>> {
+    let Some(c) = crate::spotify::client(st).await? else { return Ok(None) };
     let id = &l.id;
     let mut out = Read::default();
     match l.kind {
         Kind::Playlist => {
-            let meta = c.get(&format!("/playlists/{id}")).await.ok()?;
+            let meta = c.get(&format!("/playlists/{id}")).await?;
             out.title = meta["name"].as_str().unwrap_or("").to_string();
             out.description = plain(meta["description"].as_str().unwrap_or(""));
             let items = match c.pages(&format!("/playlists/{id}/items?limit=100")).await {
                 Ok(i) => i,
-                Err(_) => c.pages(&format!("/playlists/{id}/tracks?limit=100")).await.ok()?,
+                Err(_) => c.pages(&format!("/playlists/{id}/tracks?limit=100")).await?,
             };
             out.songs = items.iter().filter_map(|i| super::online::sp_song(if i["item"].is_object() { &i["item"] } else { &i["track"] })).collect();
         }
         _ => {
-            let meta = c.get(&format!("/albums/{id}")).await.ok()?;
+            let meta = c.get(&format!("/albums/{id}")).await?;
             out.title = meta["name"].as_str().unwrap_or("").to_string();
             out.artist = meta["artists"][0]["name"].as_str().unwrap_or("").to_string();
-            let items = c.pages(&format!("/albums/{id}/tracks?limit=50")).await.ok()?;
+            let items = c.pages(&format!("/albums/{id}/tracks?limit=50")).await?;
             out.songs = items
                 .iter()
                 .filter_map(super::online::sp_song)
@@ -462,19 +466,28 @@ async fn spotify_signed_in(st: &AppState, l: &Link) -> Option<Read> {
                 .collect();
         }
     }
-    (!out.songs.is_empty()).then_some(out)
+    Ok((!out.songs.is_empty()).then_some(out))
 }
 
 async fn spotify(st: &AppState, l: &Link, signed_in: bool) -> Result<Read> {
-    if signed_in && let Some(r) = spotify_signed_in(st, l).await {
-        return Ok(r);
+    let mut failed = None;
+    if signed_in {
+        match spotify_signed_in(st, l).await {
+            Ok(Some(r)) => return Ok(r),
+            Ok(None) => {}
+            Err(e) => failed = Some(format!("{e:#}")),
+        }
     }
     let url = format!("{}/embed/{}/{}", st.cfg.spotify_web_url.trim_end_matches('/'), l.kind.word(), l.id);
     let Some(html) = page(&client(st, true)?, &url, "Spotify").await? else {
         bail!("Spotify doesn't show that {} (is it private, or the link mistyped?)", l.kind.word());
     };
     let next = script_json(&html, "__NEXT_DATA__").context("Spotify's page for it couldn't be read (Spotify may have changed its pages: update Conductor)")?;
-    spotify_entity(&next, l.kind)
+    let mut out = spotify_entity(&next, l.kind)?;
+    if let (Some(e), Some(partial)) = (failed, &mut out.partial) {
+        *partial = format!("The server's Spotify sign-in couldn't read it ({e}). {partial}");
+    }
+    Ok(out)
 }
 
 // ───────────── Apple Music ─────────────
@@ -623,6 +636,7 @@ async fn apple(st: &AppState, l: &Link) -> Result<Read> {
         }
     }
     if let Some(n) = total.filter(|n| *n > out.songs.len()) {
+        out.partial = Some(format!("Apple Music's page lists only {} of this playlist's {n} songs.", out.songs.len()));
         out.notes.push(format!(
             "Apple Music's page lists {} of this playlist's {n} songs, and that's what was read.",
             out.songs.len()
@@ -638,8 +652,8 @@ async fn deezer_get(st: &AppState, c: &reqwest::Client, path: &str) -> Result<Va
     let url = format!("{}/{path}", st.cfg.deezer_url.trim_end_matches('/'));
     for _ in 0..4 {
         let v = json(c, &url, None, "Deezer").await?.unwrap_or_default();
-        if v["error"]["code"] == 4 {
-            tokio::time::sleep(Duration::from_millis(1500)).await; // too many requests: wait a moment
+        if v["error"]["code"] == 4 || v["error"]["code"] == 700 {
+            tokio::time::sleep(Duration::from_millis(1500)).await; // too many requests, or it's busy: wait a moment
             continue;
         }
         return Ok(v);
@@ -662,7 +676,11 @@ async fn deezer(st: &AppState, l: &Link) -> Result<Read> {
     };
     for index in (0..10_000).step_by(100) {
         let p = deezer_get(st, &c, &format!("{word}/{id}/tracks?index={index}&limit=100")).await?;
-        let data = p["data"].as_array().cloned().unwrap_or_default();
+        // (no list isn't the end of the list: a playlist read half would lose the rest here)
+        let data = p["data"].as_array().cloned().with_context(|| match p["error"]["message"].as_str() {
+            Some(why) => format!("Deezer didn't give the {word}'s songs: {why}"),
+            None => format!("Deezer didn't give the {word}'s songs"),
+        })?;
         for t in &data {
             let mut s = super::online::dz_song(t);
             if l.kind == Kind::Album {
@@ -822,7 +840,7 @@ pub async fn read(st: &AppState, text: &str, spotify_login: bool) -> Result<Pars
             name: Some(r.title.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("{name} playlist")),
             description: r.description,
             songs: r.songs,
-            source: Some(Source { link: l.key(), url: l.url.clone(), service: l.service.id().into() }),
+            source: Some(Source { link: l.key(), url: l.url.clone(), service: l.service.id().into(), partial: r.partial }),
         }),
         _ => {
             p.albums.push(Album { title: r.title, artist: r.artist });

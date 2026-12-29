@@ -298,20 +298,22 @@ The detailed list. The [README](../README.md) has the short version.
   you have go straight in, the rest are downloaded into `Discovery/` and join as they arrive; when the next list
   comes, songs you didn't keep (heart, 4+, another playlist) are deleted and kept ones move to `Songs/`. (Explo's job.)
 - **Spotify sync** (spotify-sync + `music-download songs`): every 6 hours your Spotify Liked Songs and chosen playlists
-  become playlists here ("Synced from Spotify"), in Spotify's order, Liked Songs hearted; songs you don't have are
+  become playlists here ("Synced from Spotify"), in Spotify's order, Liked Songs hearted (one whose heart you
+  take off here stays so, though it's still in Spotify's Liked Songs); songs you don't have are
   matched on Deezer (ISRC first) and asked for. The login and choices come from spotify.py's folder via
   `import-music-lookup`.
 - **Imports waiting**: at most 5 per user (being read, or read and not started), each up to 2 GB; start or discard
   one to make room. Uploads not started are removed after a day.
 - **Transpose**, imports from other services (`conductor import`, Podium's Transpose tab, `encore.import`): your liked songs
   (→ hearts), saved albums (→ starred), followed artists (→ follows), playlists (in order), listening history (→ plays
-  with their times; under 30 s → skips), ratings, play counts and podcasts, from:
+  with their times; under 30 s → skips), ratings, play counts and podcasts (an admin's import only: they're the same for everyone), from:
   Spotify (account data, extended streaming history, Exportify CSVs, or the signed-in account), Apple Music / iTunes
   (Library.xml, Apple's privacy export), YouTube Music (Google Takeout; history as JSON), Last.fm (by user name;
   `lastfm_api_key`), ListenBrainz's export, Deezer (a public profile), and M3U / CSV playlists. The format is told
   from the files. Songs are matched by Spotify id, ISRC, MusicBrainz id or path first, then by name (a live, acoustic
   or remixed version only by the same version, else it's a song you don't have); you see what was found, the match
-  rate and what would change before anything does; plays already there aren't added twice;
+  rate and what would change before anything does; plays already there aren't added twice,
+  and the playlists an import made are updated by the next one from the same service;
   each import can be undone; songs you don't have can be asked for (off unless you give a number). Only music data is
   read: IP addresses, countries, devices and searches in the exports are never stored, and an upload is deleted
   once imported. `--to URL --as USER` sends an import to any Subsonic server instead (stars, playlists, past plays
@@ -330,7 +332,8 @@ The detailed list. The [README](../README.md) has the short version.
     added, songs removed there go, the order follows. Songs you added here by hand don't survive an update; unlink the
     playlist to keep it as it is.
   - *Kept up to date:* a linked playlist can be read again by itself every `link_sync_hours` (a day), for playlists
-    that change (a weekly one, a friend's). One that can't be read any more keeps its songs and says why.
+    that change (a weekly one, a friend's). One that can't be read any more, or only in part, keeps its songs
+    and says why.
   - *What it needs:* Spotify, Apple Music and Deezer need no account and no key. Only what's public (or shared by
     link) can be read. Spotify without a sign-in gives a playlist's first 100 songs (the server's own Spotify
     sign-in, when Spotify sync has one, gives them all, for its owner and admins); Apple Music's page gives about

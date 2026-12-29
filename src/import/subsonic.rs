@@ -159,20 +159,21 @@ impl Server {
         }
         // playlists: one made by an earlier import (same name, marked) is filled again
         let lists = self.call("getPlaylists", &[]).await?;
-        let mut existing: HashMap<String, String> = HashMap::new();
+        // (an export can have two of one name: each is filled once)
+        let mut existing: HashMap<String, std::collections::VecDeque<String>> = HashMap::new();
         for p in lists["playlists"]["playlist"].as_array().into_iter().flatten() {
             if p["comment"].as_str().unwrap_or("").contains("Imported from")
                 && let (Some(n), Some(id)) = (p["name"].as_str(), p["id"].as_str())
             {
-                existing.entry(n.to_string()).or_insert(id.to_string());
+                existing.entry(n.to_string()).or_default().push_back(id.to_string());
             }
         }
         for l in &plan.playlists {
             let mut params: Vec<(&str, String)> = l.ids.iter().map(|i| ("songId", i.clone())).collect();
-            match existing.get(&l.name) {
+            match existing.get_mut(&l.name).and_then(|ids| ids.pop_front()) {
                 Some(id) => {
                     c.playlists_updated += 1;
-                    params.push(("playlistId", id.clone()));
+                    params.push(("playlistId", id));
                     if !dry {
                         self.call("createPlaylist", &params).await?; // replaces its songs
                     }

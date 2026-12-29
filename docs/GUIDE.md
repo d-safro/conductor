@@ -201,6 +201,7 @@ computer, the restored settings' `data_dir` is set to where the data was restore
 Prelude offers it (`conductor setup import`), or by hand: stop Navidrome, copy its data folder, then
 `conductor import-navidrome /copy/navidrome.db --artwork /copy/artwork`. Songs keep their ids, so apps carry on where
 they were; plays, ratings, stars, playlists (with smart rules and pictures), play queues and passwords come along.
+It reads the database of Navidrome 0.53 and later (an older one: start a newer Navidrome once on the copy first).
 
 ## When something's off
 
