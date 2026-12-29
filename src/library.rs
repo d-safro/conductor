@@ -72,6 +72,8 @@ pub struct ScanReport {
     pub missing: usize,
     pub unchanged: usize,
     pub skipped_missing_guard: bool,
+    /// files the drive gave an error for: what's known of them stays, and the next scan reads them
+    pub unreadable: usize,
 }
 
 /// Is this library's folder really there (and not an empty mount point)?
@@ -263,12 +265,47 @@ fn untagged(path: &Path) -> Meta {
 }
 
 pub fn read_meta(path: &Path) -> Meta {
+    try_read_meta(path).unwrap_or_else(|_| untagged(path))
+}
+
+/// A song's file being read, which keeps the error the drive gave, if any: the tag reader passes some of them over
+/// (then a song has no length), or calls them damage.
+struct Reading<'a> {
+    file: std::fs::File,
+    failed: &'a std::cell::RefCell<Option<std::io::Error>>,
+}
+
+impl std::io::Read for Reading<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        self.file.read(b).inspect_err(|e| {
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                *self.failed.borrow_mut() = Some(std::io::Error::new(e.kind(), e.to_string()));
+            }
+        })
+    }
+}
+
+impl std::io::Seek for Reading<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// What a file's tags say. An error when the file itself couldn't be read: that says nothing about its tags.
+fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
     let mut m = untagged(path);
     // Pictures are skipped here (they're often most of a file's tag bytes); covers are read when asked for.
     let opts = lofty::config::ParseOptions::new().read_cover_art(false);
-    let Ok(tf) = lofty::probe::Probe::open(path).and_then(|p| p.options(opts).read()) else {
-        return m;
-    };
+    let failed = std::cell::RefCell::new(None);
+    let mut file = lofty::probe::Probe::new(std::io::BufReader::new(Reading { file: std::fs::File::open(path)?, failed: &failed })).options(opts);
+    if let Some(kind) = lofty::file::FileType::from_path(path) {
+        file = file.set_file_type(kind);
+    }
+    let read = file.read();
+    if let Some(e) = failed.take() {
+        return Err(e);
+    }
+    let Ok(tf) = read else { return Ok(m) };
     let p = tf.properties();
     m.duration_ms = p.duration().as_millis() as i64;
     m.bitrate = p.audio_bitrate().or(p.overall_bitrate()).unwrap_or(0) as i64;
@@ -352,7 +389,7 @@ pub fn read_meta(path: &Path) -> Meta {
             m.artist.clone()
         };
     }
-    m
+    Ok(m)
 }
 
 /// How Navidrome joins several artists into one name.
@@ -456,14 +493,16 @@ fn walk(root: &Path) -> Vec<FileStat> {
     out
 }
 
-/// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`).
+/// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`). Those that couldn't
+/// be read are left out.
 fn read_all(files: Vec<FileStat>, threads: usize) -> Vec<(FileStat, Meta)> {
-    read_all_with(files, threads, read_meta)
+    read_all_with(files, threads, try_read_meta)
 }
 
-fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> Meta) -> Vec<(FileStat, Meta)> {
+fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> std::io::Result<Meta>) -> Vec<(FileStat, Meta)> {
     let threads = threads.clamp(1, 16);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicUsize::new(0);
     let mut out: Vec<Option<Meta>> = vec![None; files.len()];
     let slots: Vec<std::sync::Mutex<&mut Option<Meta>>> = out.iter_mut().map(std::sync::Mutex::new).collect();
     std::thread::scope(|s| {
@@ -476,15 +515,20 @@ fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> Meta) 
                     // scan goes on
                     let m = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&f.abs))).unwrap_or_else(|_| {
                         warn!(file = %f.abs.display(), "the tags couldn't be read (the reader failed)");
-                        untagged(&f.abs)
+                        Ok(untagged(&f.abs))
                     });
-                    **slots[i].lock().unwrap() = Some(m);
+                    match m {
+                        Ok(m) => **slots[i].lock().unwrap() = Some(m),
+                        // (a drive that drops: not a line for each of its songs)
+                        Err(e) if failed.fetch_add(1, Ordering::Relaxed) < 5 => warn!(file = %f.abs.display(), "couldn't be read: {e}"),
+                        Err(_) => {}
+                    }
                 }
             });
         }
     });
     drop(slots);
-    files.into_iter().zip(out).map(|(f, m)| (f, m.unwrap_or_default())).collect()
+    files.into_iter().zip(out).filter_map(|(f, m)| Some((f, m?))).collect()
 }
 
 /// Songs written to the database per transaction while scanning.
@@ -600,7 +644,9 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             .cloned()
             .collect();
         rep.unchanged += files.len() - changed.len();
+        let to_read = changed.len();
         let metas = tokio::task::spawn_blocking(move || read_all(changed, threads)).await?;
+        rep.unreadable += to_read - metas.len();
         let mut moved = find_moved(db, &walked, at, &metas, &followed, &left_out).await?;
 
         let now = db::now();
@@ -637,6 +683,13 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
                 over = Some(fixed);
             }
             store(&mut tx, &ids, *lib_id, f, over.as_ref().unwrap_or(m), now).await?;
+        }
+
+        if metas.len() < to_read && !is_online(lib) {
+            // (it went away while its files were read: those that were are kept, the others wait for the next scan)
+            tx.commit().await?;
+            offline(&mut rep, lib);
+            continue;
         }
 
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
@@ -847,9 +900,9 @@ pub async fn reread_file(db: &Db, lib_id: i64, root: &Path, rel: &str, over: Opt
     let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
     let f = FileStat { rel: rel.to_string(), abs: abs.clone(), size: md.len() as i64, mtime };
     let mut m = tokio::task::spawn_blocking(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_meta(&abs))).unwrap_or_else(|_| untagged(&abs))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_read_meta(&abs))).unwrap_or_else(|_| Ok(untagged(&abs)))
     })
-    .await?;
+    .await??;
     if let Some(o) = over {
         crate::tags::put_over(&mut m, o);
     }
@@ -1057,11 +1110,11 @@ mod genre_tests {
 
     #[test]
     fn a_reader_that_falls_over_is_one_unreadable_file() {
-        fn picky(p: &Path) -> Meta {
+        fn picky(p: &Path) -> std::io::Result<Meta> {
             if p.ends_with("bad.mp3") {
                 panic!("strange file");
             }
-            Meta { title: "fine".into(), ..Default::default() }
+            Ok(Meta { title: "fine".into(), ..Default::default() })
         }
         let f = |name: &str| FileStat { rel: name.into(), abs: PathBuf::from("/m").join(name), size: 1, mtime: 1 };
         let out = read_all_with(vec![f("a.mp3"), f("bad.mp3"), f("c.mp3")], 2, picky);
