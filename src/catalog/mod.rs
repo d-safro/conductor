@@ -637,8 +637,10 @@ pub async fn discoveries(st: &AppState, user_id: &str) -> Vec<(String, String, V
     .unwrap_or_default();
     let mut sections = vec![];
     let mut seen = HashSet::new();
+    let failed = st.catalog.dz.failures();
     for (name, _) in rows {
-        if sections.len() >= 6 {
+        // (nothing yet and Deezer doesn't answer: not waited for each of them)
+        if sections.len() >= 6 || (sections.is_empty() && st.catalog.dz.failures() >= failed + 3) {
             break;
         }
         let Some(a) = dz_artist(st, &name).await else { continue };
@@ -934,7 +936,20 @@ pub async fn ask_for_mix(st: &AppState, key: &str, user_id: &str, mix: &str, hou
                 .execute(&st.db)
                 .await?;
         }
-        Some(_) => {}
+        // in this mix again: `hours` from now
+        Some(_) => {
+            sqlx::query(
+                "UPDATE request SET trial_hours = ?1 + (?2 - arrived_at) / 3600.0
+                 WHERE key = ?3 AND mix = ?4 AND trial_user = ?5 AND trial = 1 AND arrived_at IS NOT NULL",
+            )
+            .bind(hours)
+            .bind(now())
+            .bind(key)
+            .bind(mix)
+            .bind(user_id)
+            .execute(&st.db)
+            .await?;
+        }
     }
     st.acquire_wake.notify_one();
     Ok(true)

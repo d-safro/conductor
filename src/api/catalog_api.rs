@@ -527,7 +527,7 @@ async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     Ok(r)
 }
 
-/// Playing a ⬇ song: if you have it after all, the play counts for your copy.
+/// Playing a ⬇ song: if you have it after all, the play counts for your copy; else once it has arrived.
 async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
     let mut rest = Params::default();
     // the places of the ids left out: a play's `time` is the one at its id's place, so theirs go too
@@ -552,8 +552,13 @@ async fn scrobble(c: &Ctx) -> Result<Reply, ApiError> {
                 None => {
                     left_out.push(place);
                     // playing a ⬇ song (any app reports "now playing"): it's downloaded on trial
-                    if let Err(e) = catalog::ask(&c.st, v, &c.user.id, false, None, true).await {
-                        tracing::warn!("couldn't start a trial download for {v}: {e:#}");
+                    match catalog::ask(&c.st, v, &c.user.id, false, None, true).await {
+                        Ok(true) if c.p.bool("submission").unwrap_or(true) => {
+                            let at = c.p.all("time").get(place).and_then(|t| t.parse::<i64>().ok()).map_or_else(crate::db::now, |ms| ms / 1000);
+                            crate::scrobble::wait_for_song(&c.st, &c.user.id, v, at, &c.client).await?;
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("couldn't start a trial download for {v}: {e:#}"),
                     }
                 }
             }

@@ -43,7 +43,7 @@ Paths may use `~`. A setting that isn't there takes the default shown.
 |---|---|---|
 | `podcast_dir` | (not set) | Where podcast episodes saved on the server go (default: <data_dir>/podcasts). Not the music folder. |
 | `podcast_keep` | 0 | Also keep the newest N episodes of every show saved on the server (0: only the ones asked for). |
-| `podcast_clean_days` | 7 | Played episodes saved on the server go after this many days (0: never). |
+| `podcast_clean_days` | 7 | Played episodes saved on the server go after this many days (0: never). One saved after it was played stays until it's played again. |
 | `podcast_local` | false | Let podcast feeds, episodes and pictures come from this computer or your own network (off: internet only). |
 
 ## Stagehand: songs you don't have, and downloads

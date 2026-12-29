@@ -7,11 +7,13 @@
 //! Feeds are checked every 2 hours. Nothing is downloaded on its own (`podcast_keep = 0`): episodes stream from the
 //! podcast's own server, through here; the ones asked for (downloadPodcastEpisode) are kept in the podcast folder
 //! (not the music folder). `podcast_keep = 3` also keeps the newest 3 of every show. Played episodes saved on the
-//! server go `podcast_clean_days` after they were finished (0: never).
+//! server go `podcast_clean_days` after they were finished (0: never); one saved after that stays until it's finished
+//! again.
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -21,6 +23,7 @@ use axum::{
     http::{StatusCode, header},
 };
 use futures_util::StreamExt;
+use regex::Regex;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
@@ -126,9 +129,164 @@ fn text(n: roxmltree::Node, ns: Option<&str>, name: &str) -> String {
     child(n, ns, name).and_then(|c| c.text()).unwrap_or("").trim().to_string()
 }
 
+/// HTML's names for characters, which XML doesn't have, as feeds use them.
+const HTML_NAMES: &[(&str, char)] = &[
+    ("nbsp", '\u{a0}'),
+    ("ndash", '–'),
+    ("mdash", '—'),
+    ("hellip", '…'),
+    ("lsquo", '‘'),
+    ("rsquo", '’'),
+    ("ldquo", '“'),
+    ("rdquo", '”'),
+    ("laquo", '«'),
+    ("raquo", '»'),
+    ("bull", '•'),
+    ("middot", '·'),
+    ("copy", '©'),
+    ("reg", '®'),
+    ("trade", '™'),
+    ("deg", '°'),
+    ("euro", '€'),
+    ("pound", '£'),
+    ("agrave", 'à'),
+    ("aacute", 'á'),
+    ("acirc", 'â'),
+    ("atilde", 'ã'),
+    ("auml", 'ä'),
+    ("aring", 'å'),
+    ("aelig", 'æ'),
+    ("ccedil", 'ç'),
+    ("egrave", 'è'),
+    ("eacute", 'é'),
+    ("ecirc", 'ê'),
+    ("euml", 'ë'),
+    ("iacute", 'í'),
+    ("icirc", 'î'),
+    ("iuml", 'ï'),
+    ("ntilde", 'ñ'),
+    ("ograve", 'ò'),
+    ("oacute", 'ó'),
+    ("ocirc", 'ô'),
+    ("otilde", 'õ'),
+    ("ouml", 'ö'),
+    ("oslash", 'ø'),
+    ("ugrave", 'ù'),
+    ("uacute", 'ú'),
+    ("ucirc", 'û'),
+    ("uuml", 'ü'),
+    ("szlig", 'ß'),
+    ("Agrave", 'À'),
+    ("Aacute", 'Á'),
+    ("Auml", 'Ä'),
+    ("Aring", 'Å'),
+    ("Ccedil", 'Ç'),
+    ("Egrave", 'È'),
+    ("Eacute", 'É'),
+    ("Ntilde", 'Ñ'),
+    ("Oacute", 'Ó'),
+    ("Ouml", 'Ö'),
+    ("Oslash", 'Ø'),
+    ("Uacute", 'Ú'),
+    ("Uuml", 'Ü'),
+];
+
+/// A feed an XML reader refuses, with what's usually wrong put right: HTML's names for characters (`&nbsp;`), a plain
+/// "&", and control characters. What's in CDATA stays as it is. Its doctype goes: nothing needs it, and one made to
+/// could blow a small feed up to any size.
+fn mended(xml: &str) -> String {
+    static DOCTYPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)^((?:<\?.*?\?>|<!--.*?-->|\s)*)<!DOCTYPE[^>\[]*(?:\[.*?\]\s*)?>").unwrap()
+    });
+    static AMP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<!\[CDATA\[.*?\]\]>|&(?:([A-Za-z][A-Za-z0-9]*);|#(?:[0-9]+|x[0-9A-Fa-f]+);)?").unwrap()
+    });
+    let xml: String = xml.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')).collect();
+    AMP.replace_all(&DOCTYPE.replace(&xml, "$1"), |m: &regex::Captures| {
+        let all = &m[0];
+        match m.get(1).map(|n| n.as_str()) {
+            Some("amp" | "lt" | "gt" | "quot" | "apos") => all.to_string(),
+            Some(n) => HTML_NAMES.iter().find(|(k, _)| *k == n).map_or_else(|| format!("&amp;{n};"), |(_, c)| c.to_string()),
+            None if all == "&" => "&amp;".into(),
+            None => all.to_string(),
+        }
+    })
+    .into_owned()
+}
+
+/// When an episode came out (0: it doesn't say, or not in a way that can be read). Feeds are written loosely: zones by
+/// other names, months and days in full, the wrong day of the week, the date as in the web's own formats.
+fn published(d: &str) -> i64 {
+    let d = d.trim();
+    if let Ok(t) = chrono::DateTime::parse_from_rfc2822(d).or_else(|_| chrono::DateTime::parse_from_rfc3339(d)) {
+        return t.timestamp();
+    }
+    static RSS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[A-Za-z]+[,.]?\s+)?(\d{1,2})[\s-]+([A-Za-z]{3})[A-Za-z]*[.,]?[\s-]+(\d{4})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(.*)$").unwrap()
+    });
+    static ISO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?(.*)$").unwrap()
+    });
+    let n = |m: &regex::Captures, i: usize| m.get(i).and_then(|x| x.as_str().parse::<u32>().ok()).unwrap_or(0);
+    let (year, month, day, m) = if let Some(m) = RSS.captures(d) {
+        const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+        let Some(month) = MONTHS.iter().position(|x| m[2].eq_ignore_ascii_case(x)) else { return 0 };
+        (n(&m, 3), month as u32 + 1, n(&m, 1), m)
+    } else if let Some(m) = ISO.captures(d) {
+        (n(&m, 1), n(&m, 2), n(&m, 3), m)
+    } else {
+        return 0;
+    };
+    chrono::NaiveDate::from_ymd_opt(year as i32, month, day)
+        .and_then(|x| x.and_hms_opt(n(&m, 4), n(&m, 5), n(&m, 6)))
+        .map_or(0, |t| t.and_utc().timestamp() - zone(&m[7]))
+}
+
+/// A time zone's seconds ahead of UTC ("+02:00", "GMT-3", "CEST"); one that isn't known counts as UTC.
+fn zone(z: &str) -> i64 {
+    let z = z.trim().to_ascii_uppercase();
+    let name: String = z.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let rest = z[name.len()..].trim_start();
+    if let Some(sign) = rest.chars().next().filter(|c| matches!(c, '+' | '-')) {
+        let (h, m) = rest[1..].split_once(':').unwrap_or_else(|| {
+            let digits = rest[1..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - 1);
+            rest[1..1 + digits].split_at(digits.min(if digits == 3 { 1 } else { 2 }))
+        });
+        let secs = h.parse::<i64>().unwrap_or(0) * 3600 + m.get(..2).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
+        return if secs > 14 * 3600 { 0 } else if sign == '-' { -secs } else { secs };
+    }
+    let hours = match name.as_str() {
+        "WEST" | "BST" | "CET" | "MEZ" => 1,
+        "CEST" | "MESZ" | "EET" | "SAST" => 2,
+        "EEST" | "MSK" => 3,
+        "SGT" | "AWST" => 8,
+        "JST" | "KST" => 9,
+        "AEST" => 10,
+        "AEDT" => 11,
+        "NZST" => 12,
+        "NZDT" => 13,
+        "BRT" => -3,
+        "EDT" => -4,
+        "EST" | "CDT" => -5,
+        "CST" | "MDT" => -6,
+        "MST" | "PDT" => -7,
+        "PST" => -8,
+        _ => 0,
+    };
+    hours * 3600
+}
+
 /// An RSS podcast feed.
 pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
-    let doc = roxmltree::Document::parse(xml).context("That address isn't a podcast feed")?;
+    let xml = xml.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
+    let fixed;
+    let doc = match roxmltree::Document::parse(xml) {
+        Ok(d) => d,
+        Err(_) => {
+            fixed = mended(xml);
+            roxmltree::Document::parse(&fixed).context("That address isn't a podcast feed")?
+        }
+    };
     let ch = doc.descendants().find(|n| n.has_tag_name("channel")).ok_or_else(|| anyhow!("That address isn't a podcast feed"))?;
     let image = child(ch, Some(ITUNES), "image")
         .and_then(|i| i.attribute("href"))
@@ -150,7 +308,6 @@ pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
         let Some(enc) = child(it, None, "enclosure") else { continue };
         let Some(eurl) = enc.attribute("url").filter(|u| !u.is_empty()) else { continue };
         let guid = Some(text(it, None, "guid")).filter(|g| !g.is_empty()).unwrap_or_else(|| eurl.to_string());
-        let published = chrono::DateTime::parse_from_rfc2822(&text(it, None, "pubDate")).map(|d| d.timestamp()).unwrap_or(0);
         let body = [text(it, Some(CONTENT), "encoded"), text(it, None, "description"), text(it, Some(ITUNES), "summary")]
             .into_iter()
             .find(|s| !s.is_empty())
@@ -160,7 +317,7 @@ pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
             guid,
             title: text(it, None, "title"),
             description: strip_html(&body).chars().take(4000).collect(),
-            published,
+            published: published(&text(it, None, "pubDate")),
             duration: seconds(&text(it, Some(ITUNES), "duration")),
             url: eurl.to_string(),
             size: enc.attribute("length").and_then(|l| l.parse().ok()).unwrap_or(0),
@@ -240,15 +397,19 @@ async fn store(st: &AppState, url: &str, f: &Feed, new_show: bool) -> Result<usi
         .await?;
     let mut new = 0;
     for e in &f.episodes {
+        // no date that can be read, in a show you follow already: it has just come out, as far as anyone can tell
+        let dated = e.published > 0;
+        let at = if dated || new_show { e.published } else { now() };
         let r = sqlx::query(
             "INSERT INTO episode (id, podcast_id, guid, title, description, published_at, duration, url, size, content_type, image)
              VALUES (?,?,?,?,?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, duration = excluded.duration,
                url = excluded.url, content_type = excluded.content_type, image = excluded.image,
+               published_at = CASE WHEN ? THEN excluded.published_at ELSE episode.published_at END,
                size = CASE WHEN excluded.size > 0 THEN excluded.size ELSE episode.size END",
         )
-        .bind(&e.id).bind(&f.id).bind(&e.guid).bind(&e.title).bind(&e.description).bind(e.published).bind(e.duration)
-        .bind(&e.url).bind(e.size).bind(&e.content_type).bind(&e.image)
+        .bind(&e.id).bind(&f.id).bind(&e.guid).bind(&e.title).bind(&e.description).bind(at).bind(e.duration)
+        .bind(&e.url).bind(e.size).bind(&e.content_type).bind(&e.image).bind(dated)
         .execute(&mut *tx).await?;
         if r.rows_affected() > 0 && new_show {
             new += 1;
@@ -373,7 +534,15 @@ async fn download(st: &AppState, e: &EpRow) -> Result<()> {
     }
     saved?;
     let size = tokio::fs::metadata(&dst).await.map(|m| m.len() as i64).unwrap_or(0);
-    sqlx::query("UPDATE episode SET file = ?, size = ? WHERE id = ?").bind(&rel).bind(size).bind(&e.id).execute(&st.db).await?;
+    let known = sqlx::query("UPDATE episode SET file = ?, size = ? WHERE id = ?").bind(&rel).bind(size).bind(&e.id).execute(&st.db).await?;
+    if known.rows_affected() == 0 {
+        // its show was removed meanwhile, with everything saved of it
+        let _ = tokio::fs::remove_file(&dst).await;
+        if let Some(d) = dst.parent() {
+            let _ = tokio::fs::remove_dir(d).await; // only if it's empty now
+        }
+        return Ok(());
+    }
     info!(show = %e.show_title, episode = %e.title, "podcast episode downloaded");
     Ok(())
 }
@@ -419,39 +588,57 @@ pub async fn worker(st: Arc<AppState>) {
     }
 }
 
+/// Episodes finished more than `podcast_clean_days` ago by everyone who started them (and since someone last asked to
+/// save it: heard before that, it was asked for all the same).
+async fn played_out(st: &AppState) -> Result<HashSet<String>> {
+    let days = st.cfg.podcast_clean_days;
+    if days <= 0 {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT pr.episode_id FROM podcast_progress pr JOIN episode e ON e.id = pr.episode_id
+         GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ? AND MAX(pr.at) > e.pinned_at",
+    )
+    .bind(now() - days * 86_400)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
 async fn upkeep(st: &AppState) -> Result<()> {
     let keep = st.cfg.podcast_keep;
     let shows: Vec<String> = sqlx::query_scalar("SELECT id FROM podcast").fetch_all(&st.db).await?;
     for show in shows {
+        let (played, at) = (played_out(st).await?, now());
         let eps: Vec<EpRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!("{EP_SELECT} WHERE e.podcast_id = ? ORDER BY e.published_at DESC")))
             .bind("")
             .bind(&show)
             .fetch_all(&st.db)
             .await?;
         for (i, e) in eps.iter().enumerate() {
+            if played.contains(&e.id) {
+                // one of the newest too: fetched again, it would only go again (unless it was asked for just now)
+                if e.pinned || e.file.is_some() {
+                    let r = sqlx::query("UPDATE episode SET pinned = 0 WHERE id = ? AND pinned_at < ?").bind(&e.id).bind(at).execute(&st.db).await?;
+                    if r.rows_affected() > 0 {
+                        remove_file(st, &e.id).await;
+                    }
+                }
+                continue;
+            }
             let want = e.pinned || (i as i64) < keep;
             if want && e.file.is_none() {
+                // (the downloads before it can take long: the show may be gone by now)
+                let known: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode WHERE id = ?").bind(&e.id).fetch_one(&st.db).await?;
+                if known == 0 {
+                    break;
+                }
                 if let Err(err) = download(st, e).await {
                     warn!(episode = %e.title, "couldn't download: {err:#}");
                 }
             } else if !want && e.file.is_some() {
                 remove_file(st, &e.id).await; // an older automatic download: make room
             }
-        }
-    }
-    // episodes saved on the server, finished more than N days ago by everyone who started them
-    let days = st.cfg.podcast_clean_days;
-    if days > 0 {
-        let old: Vec<String> = sqlx::query_scalar(
-            "SELECT pr.episode_id FROM podcast_progress pr JOIN episode e ON e.id = pr.episode_id WHERE e.file IS NOT NULL
-             GROUP BY pr.episode_id HAVING MIN(pr.done) = 1 AND MAX(pr.at) < ?",
-        )
-        .bind(now() - days * 86_400)
-        .fetch_all(&st.db)
-        .await?;
-        for id in old {
-            sqlx::query("UPDATE episode SET pinned = 0 WHERE id = ?").bind(&id).execute(&st.db).await?;
-            remove_file(st, &id).await;
         }
     }
     Ok(())
@@ -572,19 +759,17 @@ pub async fn subscribe(st: &AppState, url: &str) -> Result<(String, bool)> {
 
 /// Remove a show, its downloaded episodes and everyone's progress in it.
 pub async fn unsubscribe(st: &AppState, id: &str) -> Result<()> {
-    let files: Vec<String> = sqlx::query_scalar(
-        "SELECT file FROM episode e WHERE podcast_id = ?1 AND file IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM episode o WHERE o.file = e.file AND o.podcast_id != ?1)",
-    )
-    .bind(id)
-    .fetch_all(&st.db)
-    .await?;
-    for f in files {
-        let _ = tokio::fs::remove_file(folder(st).join(f)).await; // (not one another show's episode has too)
-    }
     let title: Option<String> = sqlx::query_scalar("SELECT title FROM podcast WHERE id = ?").bind(id).fetch_optional(&st.db).await?;
     sqlx::query("DELETE FROM podcast_progress WHERE episode_id IN (SELECT id FROM episode WHERE podcast_id = ?)").bind(id).execute(&st.db).await?;
+    // (the files as the episodes go: one just being saved is either among them, or finds its episode gone and goes too)
+    let files: Vec<Option<String>> =
+        sqlx::query_scalar("DELETE FROM episode WHERE podcast_id = ? RETURNING file").bind(id).fetch_all(&st.db).await?;
     sqlx::query("DELETE FROM podcast WHERE id = ?").bind(id).execute(&st.db).await?;
+    for f in files.into_iter().flatten() {
+        if !shared(st, &f, id).await {
+            let _ = tokio::fs::remove_file(folder(st).join(f)).await; // (not one another show's episode has too)
+        }
+    }
     if let Some(t) = title {
         let _ = tokio::fs::remove_dir(folder(st).join(safe(&t))).await; // only if it's empty now
     }
@@ -628,7 +813,8 @@ pub async fn refresh_all(c: &Ctx) -> Result<Reply, ApiError> {
 
 pub async fn download_episode(c: &Ctx) -> Result<Reply, ApiError> {
     need_admin(c)?;
-    sqlx::query("UPDATE episode SET pinned = 1 WHERE id = ?").bind(c.p.req("id")?).execute(&c.st.db).await?; // kept until you delete it
+    // kept until you delete it, or finish it from now on
+    sqlx::query("UPDATE episode SET pinned = 1, pinned_at = ? WHERE id = ?").bind(now()).bind(c.p.req("id")?).execute(&c.st.db).await?;
     c.st.podcast_wake.notify_one();
     empty()
 }
@@ -642,6 +828,22 @@ pub async fn delete_episode(c: &Ctx) -> Result<Reply, ApiError> {
 }
 
 async fn set_progress(c: &Ctx, id: &str, pos: Option<i64>, done: Option<bool>) -> Result<(), ApiError> {
+    // only opened: less than the apps offer to go on from
+    let opened = done.is_none() && pos.is_some_and(|p| p <= 15_000);
+    if let (Some(p), None, false) = (pos, done, opened) {
+        // a place in an episode you finished: you're hearing it again, so it goes on from there and isn't a played one.
+        // (Not its end, and not one marked played while it plays: apps go on sending its place, every 15 s or so.)
+        sqlx::query(
+            "UPDATE podcast_progress SET done = 0 WHERE user_id = ?1 AND episode_id = ?2 AND done = 1 AND at < ?3
+               AND NOT EXISTS (SELECT 1 FROM episode WHERE id = ?2 AND duration > 0 AND ?4 >= duration * 950)",
+        )
+        .bind(&c.user.id)
+        .bind(id)
+        .bind(now() - 60)
+        .bind(p)
+        .execute(&c.st.db)
+        .await?;
+    }
     sqlx::query("INSERT OR IGNORE INTO podcast_progress (user_id, episode_id, at) VALUES (?, ?, ?)")
         .bind(&c.user.id)
         .bind(id)
@@ -660,10 +862,12 @@ async fn set_progress(c: &Ctx, id: &str, pos: Option<i64>, done: Option<bool>) -
         sqlx::query("UPDATE podcast_progress SET done = ?, position_ms = CASE WHEN ? THEN 0 ELSE position_ms END WHERE user_id = ? AND episode_id = ?")
             .bind(d).bind(d).bind(&c.user.id).bind(id).execute(&c.st.db).await?;
     }
-    sqlx::query("UPDATE podcast_progress SET at = ? WHERE user_id = ? AND episode_id = ?")
+    // (opening a played one isn't hearing it: the next place still comes long after)
+    sqlx::query("UPDATE podcast_progress SET at = ? WHERE user_id = ? AND episode_id = ? AND (done = 0 OR NOT ?)")
         .bind(now())
         .bind(&c.user.id)
         .bind(id)
+        .bind(opened)
         .execute(&c.st.db)
         .await?;
     Ok(())
