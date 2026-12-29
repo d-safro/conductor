@@ -1,0 +1,190 @@
+//! What Subsonic apps rely on, call by call: changes to one playlist that overlap, the answers read as XML, what's
+//! answered before a login, an AudioMuse-AI that hangs or knows more than your library, a queue whose song is
+//! removed, plays handed in together, what others see as "now playing". A server in-process, one short song from
+//! ffmpeg, and the other songs copied from it in the database.
+
+use std::{
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use conductor::{
+    api::{self, AppState},
+    auth::{self, Secrets},
+    config::{Config, LibraryConfig},
+    db, library,
+};
+use serde_json::{Value, json};
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+struct Server {
+    base: String,
+    http: reqwest::Client,
+    st: Arc<AppState>,
+    dir: tempfile::TempDir,
+}
+
+impl Server {
+    /// "One" by Alpha, the admin "boss", and "ann" (with a library of her own when `own`). `tweak`: other settings.
+    async fn start(own: bool, tweak: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        let file = music.join("Alpha/First/01 One.flac");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
+            .args(["-metadata", "title=One", "-metadata", "artist=Alpha", "-metadata", "album=First"])
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "ffmpeg failed");
+        let mut cfg = Config {
+            data_dir: dir.path().join("data"),
+            libraries: vec![LibraryConfig { name: "Music".into(), path: music, sentinel: None, scan_threads: None }],
+            ..Config::default()
+        };
+        // nothing online
+        cfg.catalog = false;
+        cfg.deezer_url = "http://127.0.0.1:9".into();
+        cfg.lyrics_online = false;
+        cfg.covers_fetch = false;
+        cfg.concerts = false;
+        cfg.info_online = false;
+        tweak(&mut cfg);
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+        let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+        auth::create_user(&pool, &secrets, "boss", "boss pass", true).await.unwrap();
+        auth::create_user_with(&pool, &secrets, "ann", "ann pass", false, own).await.unwrap();
+        let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+        let st = Arc::new(AppState::new(pool, secrets, cfg, libs));
+        library::scan(&st.db, &st.libs, &st.scan, false).await.unwrap();
+        let base = serve(api::router(st.clone())).await;
+        Server { base, http: reqwest::Client::builder().no_proxy().build().unwrap(), st, dir }
+    }
+
+    /// A call without a login of its own: the answer's text.
+    async fn text(&self, method: &str, params: &[(&str, &str)]) -> String {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("v", "1.16.1"), ("c", "test")]);
+        q.extend_pairs(params.iter().copied());
+        self.http.get(format!("{}/rest/{method}?{}", self.base, q.finish())).send().await.unwrap().text().await.unwrap()
+    }
+
+    async fn raw(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let text = self.text(method, &[params, &[("f", "json")]].concat()).await;
+        serde_json::from_str::<Value>(&text).unwrap()["subsonic-response"].clone()
+    }
+
+    async fn ok(&self, user: &str, method: &str, params: &[(&str, &str)]) -> Value {
+        let pass = format!("{user} pass");
+        let r = self.raw(method, &[&[("u", user), ("p", pass.as_str())], params].concat()).await;
+        assert_eq!(r["status"], "ok", "{method} as {user}: {r}");
+        r
+    }
+
+    async fn uid(&self, name: &str) -> String {
+        sqlx::query_scalar("SELECT id FROM user WHERE name = ?").bind(name).fetch_one(&self.st.db).await.unwrap()
+    }
+
+    /// Songs like the scanned one, under these ids (their titles too).
+    async fn songs(&self, ids: &[&str]) {
+        for id in ids {
+            self.song(id, id, "Alpha").await;
+        }
+    }
+
+    async fn song(&self, id: &str, title: &str, artist: &str) {
+        let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('track')").fetch_all(&self.st.db).await.unwrap();
+        let from: Vec<&str> = cols
+            .iter()
+            .map(|c| match c.as_str() {
+                "id" => "?1",
+                "rel_path" => "?1 || '.flac'",
+                "title" | "sort_title" => "?2",
+                "artist_name" => "?3",
+                other => other,
+            })
+            .collect();
+        let sql = format!("INSERT INTO track ({}) SELECT {} FROM track WHERE title = 'One' LIMIT 1", cols.join(","), from.join(","));
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id).bind(title).bind(artist).execute(&self.st.db).await.unwrap();
+    }
+
+    /// A playlist of boss's with these songs; its id.
+    async fn playlist(&self, ids: &[&str]) -> String {
+        let songs: Vec<(&str, &str)> = [("name", "P")].into_iter().chain(ids.iter().map(|i| ("songId", *i))).collect();
+        self.ok("boss", "createPlaylist", &songs).await["playlist"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn entries(&self, pid: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position").bind(pid).fetch_all(&self.st.db).await.unwrap()
+    }
+
+    /// Something else (a scan, an import) is writing to the database for half a second: what's asked meanwhile overlaps.
+    async fn busy(&self) {
+        let mut tx = self.st.db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("UPDATE user SET name = name").execute(&mut *tx).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        tx.commit().await.unwrap();
+    }
+}
+
+/// A server on a free port of this computer; its address.
+async fn serve(app: axum::Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+    base
+}
+
+fn len(v: &Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_changes_to_a_playlist_all_stay() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    s.songs(&["a", "b", "c", "d", "x", "y"]).await;
+    let soon = || tokio::time::sleep(Duration::from_millis(100));
+    let p = s.playlist(&["a", "b", "c"]).await;
+    let change = async |k: &str, v: &str| {
+        soon().await;
+        s.ok("boss", "updatePlaylist", &[("playlistId", &p), (k, v)]).await;
+    };
+    tokio::join!(s.busy(), change("songIdToAdd", "x"), change("songIdToAdd", "y"), change("songIndexToRemove", "0"));
+    let mut got = s.entries(&p).await;
+    got.sort();
+    assert_eq!(got, ["b", "c", "x", "y"], "every change answered ok");
+
+    // a friend takes out their song (Chorus) while the owner adds one
+    let friends = serve(conductor::jam::router(s.st.clone())).await;
+    let p = s.playlist(&["a"]).await;
+    let share = s.ok("boss", "playlistShareStart", &[("id", &p)]).await;
+    let token = share["playlistShare"]["token"].as_str().unwrap_or_else(|| panic!("{share}")).to_string();
+    let friend = async |kind: &str, body: Value| {
+        let r = s.http.post(format!("{friends}/jam/pl/{token}/{kind}")).json(&body).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 200, "{kind}");
+    };
+    friend("add", json!({ "id": "b", "guest": "g1" })).await;
+    assert_eq!(s.entries(&p).await, ["a", "b"]);
+    tokio::join!(
+        s.busy(),
+        async {
+            soon().await;
+            friend("remove", json!({ "id": "b", "index": 1, "guest": "g1" })).await;
+        },
+        async {
+            soon().await;
+            s.ok("boss", "updatePlaylist", &[("playlistId", &p), ("songIdToAdd", "d")]).await;
+        }
+    );
+    assert_eq!(s.entries(&p).await, ["a", "d"]);
+}

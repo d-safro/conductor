@@ -282,6 +282,14 @@ pub async fn playlist(c: &Ctx) -> Result<Reply, ApiError> {
 
 async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError> {
     let mut tx = c.st.db.begin().await?;
+    write_entries(&mut tx, pid, ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The playlist's songs are these from now on. To change the ones it has, they're read in the same transaction, begun
+/// with `BEGIN IMMEDIATE`: a change made between the reading and the writing would be lost.
+pub(crate) async fn write_entries(tx: &mut sqlx::SqliteConnection, pid: &str, ids: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
     for (i, id) in ids.iter().enumerate() {
         sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
@@ -292,7 +300,6 @@ async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError>
             .await?;
     }
     sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -349,10 +356,11 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let add: Vec<&str> = c.p.all("songIdToAdd");
     if !remove.is_empty() || !add.is_empty() {
         not_smart(&p)?;
+        let mut tx = c.st.db.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids: Vec<String> =
             sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
                 .bind(&p.id)
-                .fetch_all(&c.st.db)
+                .fetch_all(&mut *tx)
                 .await?;
         // the places are those getPlaylist shows: songs that are missing (or gone) aren't counted, and stay
         let shown: std::collections::HashSet<String> = sqlx::query_scalar(
@@ -360,7 +368,7 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
              AND id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)",
         )
         .bind(&p.id)
-        .fetch_all(&c.st.db)
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .collect();
@@ -377,7 +385,8 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
             place += 1;
         }
         keep.extend(add.iter().map(|s| s.to_string()));
-        set_entries(c, &p.id, &keep).await?;
+        write_entries(&mut tx, &p.id, &keep).await?;
+        tx.commit().await?;
         // songs added to a playlist are in its owner's library
         let added: Vec<String> = add.into_iter().map(String::from).collect();
         crate::shelf::add_and_tell(&c.st, &p.owner_id, &added).await?;

@@ -24,6 +24,7 @@ pub mod smart;
 pub mod sonic;
 mod translate;
 mod userdata;
+pub(crate) use userdata::write_entries;
 mod users;
 
 use std::{collections::HashMap, sync::Arc};
