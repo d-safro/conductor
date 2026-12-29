@@ -327,3 +327,48 @@ async fn deleted_songs_and_old_versions_stay_out_of_the_library() {
     assert!(s.ok("getSong", &[("id", &id)]).await["song"]["starred"].is_string());
     assert_eq!(files().await.len(), 3);
 }
+
+#[tokio::test]
+async fn every_artist_of_a_song_is_shown_and_found() {
+    use lofty::{config::WriteOptions, file::TaggedFileExt as _, prelude::*, tag::ItemValue, tag::TagItem};
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|m| {
+        tone(&m.join("alone.flac"), &["title=Alone", "artist=Annabel", "album=D"], &[]);
+        for f in ["duet.flac", "duet.mp3"] {
+            tone(&m.join(f), &["title=Duet", "artist=Annabel", "album=D"], &[]);
+            let mut tf = lofty::read_from_path(m.join(f)).unwrap();
+            let t = tf.primary_tag_mut().unwrap();
+            t.push(TagItem::new(ItemKey::TrackArtist, ItemValue::Text("Robertson".into())));
+            t.save_to_path(m.join(f), WriteOptions::default()).unwrap();
+        }
+    })
+    .await;
+    let found = |q: &'static str| async {
+        let r = s.ok("search3", &[("query", q)]).await["searchResult3"]["song"].clone();
+        let mut l: Vec<String> = r.as_array().into_iter().flatten().map(|x| x["path"].as_str().unwrap().to_string()).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(found("robertson").await, ["duet.flac", "duet.mp3"]);
+    let duet = s.songs().await.into_iter().find(|x| x["path"] == "duet.flac").unwrap();
+    let alone = s.songs().await.into_iter().find(|x| x["path"] == "alone.flac").unwrap();
+    assert_eq!((duet["artist"].as_str(), duet["displayArtist"].as_str()), (Some("Annabel • Robertson"), Some("Annabel • Robertson")));
+    let names: Vec<_> = duet["artists"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Annabel", "Robertson"]);
+    let id = duet["artists"][1]["id"].as_str().unwrap();
+    assert_eq!(s.ok("getArtist", &[("id", id)]).await["artist"]["name"], "Robertson");
+    assert_eq!(alone["artists"], serde_json::json!([{ "id": alone["artistId"], "name": "Annabel" }]));
+    // it's still a song of the first one, on the one album it was on
+    assert_eq!((&duet["artistId"], &duet["albumId"]), (&alone["artistId"], &alone["albumId"]));
+
+    // one scanned by an earlier version is read again by an ordinary scan, and found then
+    sqlx::query("UPDATE track SET artists = NULL, reread = 2").execute(&s.st.db).await.unwrap();
+    let id = duet["id"].as_str().unwrap();
+    assert_eq!(s.ok("getSong", &[("id", id)]).await["song"]["artist"], "Annabel");
+    let rep = s.scan(false).await;
+    assert_eq!((rep.updated, rep.added), (3, 0), "{rep:?}");
+    assert_eq!(s.ok("getSong", &[("id", id)]).await["song"]["artist"], "Annabel • Robertson");
+    assert_eq!(s.scan(false).await.updated, 0);
+}

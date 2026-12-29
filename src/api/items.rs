@@ -60,6 +60,8 @@ pub struct TrackRow {
     pub sort_title: String,
     pub artist_id: String,
     pub artist_name: String,
+    /// its artists when there are several (JSON: see migration 0052)
+    pub artists: Option<String>,
     pub album_id: String,
     pub album_name: String,
     pub disc: Option<i64>,
@@ -151,13 +153,19 @@ fn put(v: &mut Value, k: &str, x: impl Into<Value>) {
 }
 
 pub fn song_json(t: &TrackRow) -> Value {
+    let several: Vec<Value> = t.artists.as_deref().and_then(|a| serde_json::from_str(a).ok()).unwrap_or_default();
+    let (artist, artists) = if several.is_empty() {
+        (t.artist_name.clone(), vec![json!({ "id": t.artist_id, "name": t.artist_name })])
+    } else {
+        (several.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(crate::library::ARTIST_JOINER), several)
+    };
     let mut v = json!({
         "id": t.id,
         "parent": t.album_id,
         "isDir": false,
         "title": t.title,
         "album": t.album_name,
-        "artist": t.artist_name,
+        "artist": artist,
         "coverArt": t.album_id,
         "size": t.size,
         "contentType": t.content_type,
@@ -177,8 +185,8 @@ pub fn song_json(t: &TrackRow) -> Value {
         "userRating": t.rating.unwrap_or(0),
         "sortName": t.sort_title,
         "musicBrainzId": t.mbid.clone().unwrap_or_default(),
-        "artists": [{ "id": t.artist_id, "name": t.artist_name }],
-        "displayArtist": t.artist_name,
+        "artists": artists,
+        "displayArtist": artist,
         "albumArtists": [{ "id": t.album_artist_id, "name": t.album_artist_name }],
         "displayAlbumArtist": t.album_artist_name,
         "genres": t.genre.iter().flat_map(|g| crate::library::split_genres(g)).map(|g| json!({ "name": g })).collect::<Vec<_>>(),

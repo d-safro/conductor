@@ -151,6 +151,7 @@ pub fn put_over(m: &mut Meta, p: &Patch) {
     }
     if let Some(Some(a)) = text("artist") {
         m.artist = a;
+        m.artists.clear();
     }
     if let Some(a) = text("album") {
         m.album = a.unwrap_or_else(|| clean::UNKNOWN_ALBUM.into());

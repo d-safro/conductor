@@ -613,8 +613,8 @@ pub async fn lyrics(c: &Ctx) -> Result<Reply, ApiError> {
     let title = c.p.get("title").unwrap_or("");
     let found = items::tracks_any(
         c,
-        "t.title = ? COLLATE NOCASE AND (? = '' OR t.artist_name = ? COLLATE NOCASE)",
-        &[title, artist, artist],
+        &format!("t.title = ? COLLATE NOCASE AND (? = '' OR t.artist_name = ? COLLATE NOCASE OR {} = ? COLLATE NOCASE)", library::artists_sql("t")),
+        &[title, artist, artist, artist],
         "ORDER BY t.has_lyrics DESC LIMIT 1",
     )
     .await?;

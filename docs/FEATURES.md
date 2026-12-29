@@ -6,7 +6,8 @@ The detailed list. The [README](../README.md) has the short version.
   wrong ending is read as what it is), reads tags
   (title, artists, album artist, track/disc, year, genres — every genre tag, split at `;` `/` `,` as Navidrome
   does — MusicBrainz ids; Cyrillic ID3 text that an old tagger wrote as Windows-1251, or as UTF-8, but marked
-  Latin-1 is read as it was meant), and gives each song, album and artist an
+  Latin-1 is read as it was meant; of several artists each tagged by itself all are shown and found, and the song is
+  listed with the first's), and gives each song, album and artist an
   id that stays the same across scans, also when its file is renamed, moved to another folder or replaced by another
   kind of file: a scan that finds one song gone and exactly one like it new takes them for the same song, so its
   hearts, plays and playlists stay. The same goes for music copied to another folder once the settings point there;

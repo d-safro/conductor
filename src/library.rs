@@ -198,6 +198,8 @@ struct FileStat {
 pub struct Meta {
     pub title: String,
     pub artist: String,
+    /// all of them, when the file names several artists each by itself (`artist` is the first)
+    pub artists: Vec<String>,
     pub album: String,
     pub album_artist: String,
     /// What albums are grouped by, as Navidrome groups them (PID albumartistid,album): every album artist tag
@@ -414,7 +416,15 @@ fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
         if let Some(t) = get(ItemKey::TrackTitle) {
             m.title = t;
         }
-        m.artist = get(ItemKey::TrackArtist).unwrap_or_default();
+        for a in tag.get_strings(&ItemKey::TrackArtist).map(|s| fix(s.trim())) {
+            if !a.is_empty() && !m.artists.contains(&a) {
+                m.artists.push(a);
+            }
+        }
+        m.artist = m.artists.first().cloned().unwrap_or_default();
+        if m.artists.len() < 2 {
+            m.artists.clear();
+        }
         m.album = get(ItemKey::AlbumTitle).unwrap_or_default();
         m.album_artist = get(ItemKey::AlbumArtist).unwrap_or_default();
         m.album_raw = fix(tag.get_string(&ItemKey::AlbumTitle).unwrap_or_default());
@@ -468,6 +478,14 @@ fn try_read_meta(path: &Path) -> std::io::Result<Meta> {
 
 /// How Navidrome joins several artists into one name.
 pub const ARTIST_JOINER: &str = " • ";
+
+/// SQL for a song's artist as it's shown: all of them joined, when its file names several.
+pub fn artists_sql(t: &str) -> String {
+    format!(
+        "CASE WHEN {t}.artists IS NULL THEN {t}.artist_name
+              ELSE (SELECT group_concat(json_extract(value, '$.name'), '{ARTIST_JOINER}') FROM json_each({t}.artists)) END"
+    )
+}
 
 /// Navidrome's str.Clear: typographic quotes and dashes as plain ones, so "Ritchie Blackmore’s Rainbow" and
 /// "Ritchie Blackmore's Rainbow" are one album.
@@ -647,6 +665,9 @@ fn read_all_with(files: Vec<FileStat>, threads: usize, read: fn(&Path) -> std::i
     files.into_iter().zip(out).filter_map(|(f, m)| Some((f, m?))).collect()
 }
 
+/// Songs whose tags are read again for something new in what's read, at each scan (`track.reread` = 2).
+const REREAD_SCAN: usize = 2000;
+
 /// Songs written to the database per transaction while scanning.
 const SCAN_BATCH: usize = 500;
 
@@ -714,14 +735,14 @@ pub async fn hold_scans(status: &ScanStatus) -> Option<ScanHold<'_>> {
     None
 }
 
-type Known = (i64, i64, Option<i64>, bool);
+type Known = (i64, i64, Option<i64>, i64);
 
 /// A connected library, as its folder and the database have it.
 struct Walked<'a> {
     lib_id: i64,
     lib: &'a LibraryConfig,
     files: Vec<FileStat>,
-    /// its songs by their place: (size, time, missing since, to be read again)
+    /// its songs by their place: (size, time, missing since, to be read again: `track.reread`)
     known: HashMap<String, Known>,
     /// how many of them were there before this scan
     present_before: usize,
@@ -755,7 +776,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         let root = lib.path.clone();
         let Found { files, unread, trash } = tokio::task::spawn_blocking(move || walk(&root)).await?;
         rep.trash_folders.extend(trash);
-        let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, bool)>(
+        let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, i64)>(
             "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
         .bind(lib_id)
@@ -777,6 +798,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone, really });
     }
     let left_out = left_out(db, libs).await?;
+    let mut some_again = REREAD_SCAN;
 
     // the places songs were followed from
     let mut followed: HashSet<(i64, String)> = HashSet::new();
@@ -792,7 +814,13 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
 
         let changed: Vec<FileStat> = files
             .iter()
-            .filter(|f| full || known.get(&f.rel).is_none_or(|k| k.0 != f.size || k.1 != f.mtime || k.2.is_some() || k.3))
+            .filter(|f| {
+                full || known.get(&f.rel).is_none_or(|k| {
+                    let again = k.3 == 1 || k.3 == 2 && some_again > 0;
+                    some_again -= (again && k.3 == 2) as usize;
+                    again || k.0 != f.size || k.1 != f.mtime || k.2.is_some()
+                })
+            })
             .cloned()
             .collect();
         rep.unchanged += files.len() - changed.len();
@@ -991,11 +1019,13 @@ async fn find_moved(
 async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &FileStat, m: &Meta, now: i64) -> Result<()> {
     let suffix = Path::new(&f.rel).extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
     let id = ids.track(lib_id, &f.rel);
+    let all: Vec<_> = m.artists.iter().map(|a| serde_json::json!({ "id": ids.artist(a), "name": a })).collect();
+    let all = (!all.is_empty()).then(|| serde_json::Value::from(all).to_string());
     sqlx::query(
         "INSERT INTO track (id, library_id, rel_path, size, mtime, suffix, content_type, bitrate, sample_rate, bit_depth, channels,
             duration_ms, title, sort_title, artist_id, artist_name, album_id, album_name, disc, number, year, genre, mbid,
-            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, missing_since)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
+            has_picture, has_lyrics, created_at, isrc, rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak, album_artist, artists, missing_since)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)
          ON CONFLICT(id) DO UPDATE SET size=excluded.size, mtime=excluded.mtime, suffix=excluded.suffix,
             content_type=excluded.content_type, bitrate=excluded.bitrate, sample_rate=excluded.sample_rate,
             bit_depth=excluded.bit_depth, channels=excluded.channels, duration_ms=excluded.duration_ms, title=excluded.title,
@@ -1004,7 +1034,7 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
             year=excluded.year, genre=excluded.genre, mbid=excluded.mbid, has_picture=excluded.has_picture,
             has_lyrics=excluded.has_lyrics, isrc=excluded.isrc, rg_track_gain=excluded.rg_track_gain,
             rg_track_peak=excluded.rg_track_peak, rg_album_gain=excluded.rg_album_gain,
-            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, missing_since=NULL, reread=0",
+            rg_album_peak=excluded.rg_album_peak, album_artist=excluded.album_artist, artists=excluded.artists, missing_since=NULL, reread=0",
     )
     .bind(&id).bind(lib_id).bind(&f.rel).bind(f.size).bind(f.mtime).bind(&suffix).bind(content_type(&suffix))
     .bind(m.bitrate).bind(m.sample_rate).bind(m.bit_depth).bind(m.channels).bind(m.duration_ms)
@@ -1013,9 +1043,11 @@ async fn store(tx: &mut sqlx::SqliteConnection, ids: &Ids, lib_id: i64, f: &File
     .bind(&m.genre).bind(&m.mbid).bind(m.has_picture).bind(m.has_lyrics).bind(f.mtime.clamp(0, now))
     .bind(&m.isrc).bind(m.rg_track_gain).bind(m.rg_track_peak).bind(m.rg_album_gain).bind(m.rg_album_peak)
     .bind(m.album_group.trim())
+    .bind(all)
     .execute(&mut *tx)
     .await?;
-    for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)] {
+    let others = m.artists.iter().skip(1).map(|a| (a, &None));
+    for (name, mbid) in [(&m.artist, &m.artist_mbid), (&m.album_artist, &m.album_artist_mbid)].into_iter().chain(others) {
         sqlx::query(
             "INSERT INTO artist (id, name, sort_name, mbid) VALUES (?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET mbid = COALESCE(excluded.mbid, artist.mbid)",
