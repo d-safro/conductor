@@ -743,7 +743,10 @@ impl Config {
             None => "reading the settings".into(),
         })?;
         c.config_path = path.clone();
-        // empty: as if unset (Prelude's Docker file clears the image's defaults this way, to use config.toml)
+        // empty: as if unset (Prelude's Docker file clears the image's defaults this way, to use config.toml; a compose
+        // file passes on the lines of .env nobody filled in). Read as set, they replaced what was saved in Podium.
+        let var = |name: &str| var(name).and_then(|v| if v.trim().is_empty() { Err(std::env::VarError::NotPresent) } else { Ok(v) });
+        let var_os = |name: &str| var_os(name).filter(|v| !v.is_empty());
         if let Some(v) = var_os("DATA_DIR").filter(|v| !v.is_empty()) {
             c.data_dir = v.into();
         }
@@ -762,7 +765,8 @@ impl Config {
         if let Ok(v) = var("SCAN_INTERVAL_MIN") {
             c.scan_interval_min = v.parse().context("CONDUCTOR_SCAN_INTERVAL_MIN")?;
         }
-        if let Ok(v) = var("JAM_LISTEN") {
+        // (but for this one: empty is "no Jam listener")
+        if let Ok(v) = self::var("JAM_LISTEN") {
             c.jam_listen = v;
         }
         if let Ok(v) = var("JAM_PUBLIC_URL") {

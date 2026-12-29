@@ -5,7 +5,8 @@ Every setting Conductor reads. They go in `config.toml` (Prelude, `conductor set
 them there. Every setting can also come from the environment as `CONDUCTOR_` + its name in capitals (handy for Docker), which
 wins over the file: `CONDUCTOR_TRIAL_PER_DAY=5`, `CONDUCTOR_SPOTIFY_SYNC=true`, lists comma-separated
 (`CONDUCTOR_DISCOVERY=weekly-jams,daily-jams`). Two have their own names: the music folder is `CONDUCTOR_MUSIC`, and
-`covers_fetch` is `CONDUCTOR_COVERS`. The old `MAESTRO_` names still work.
+`covers_fetch` is `CONDUCTOR_COVERS`. A variable that's there but blank counts as not set (only a blank
+`CONDUCTOR_JAM_LISTEN` says something: no Jam listener). The old `MAESTRO_` names still work.
 
 Paths may use `~`. A setting that isn't there takes the default shown.
 

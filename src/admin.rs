@@ -983,9 +983,10 @@ fn config_file(st: &Shared) -> std::path::PathBuf {
     st.cfg.config_path.clone().unwrap_or_else(|| st.cfg.data_dir.join("config.toml"))
 }
 
-/// Set by the environment (CONDUCTOR_<NAME>, or the old MAESTRO_<NAME>), which wins over the files.
+/// Set by the environment (CONDUCTOR_<NAME>, or the old MAESTRO_<NAME>), which wins over the files. A blank one isn't
+/// set, but for `jam_listen` (no Jam listener), as `Config::load` reads them.
 fn from_env(name: &str) -> bool {
-    ["CONDUCTOR_", "MAESTRO_"].iter().any(|p| std::env::var(format!("{p}{}", name.to_uppercase())).is_ok_and(|v| !v.trim().is_empty()))
+    ["CONDUCTOR_", "MAESTRO_"].iter().any(|p| std::env::var(format!("{p}{}", name.to_uppercase())).is_ok_and(|v| !v.trim().is_empty() || name == "jam_listen"))
 }
 
 async fn settings(State(st): State<Shared>, h: HeaderMap) -> Response {
