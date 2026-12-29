@@ -222,6 +222,7 @@ pub(super) async fn hand_over(tx: &mut sqlx::SqliteConnection, from: &str, to: &
         ("album_song", "local_id"),
         // (one a song, or one a song and user: what the other one has of its own stays)
         ("user_track", "track_id"),
+        ("spotify_heart", "track_id"),
         ("bookmark", "item_id"),
         ("tag_edit", "track_id"),
         ("tag_ignore", "track_id"),

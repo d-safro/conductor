@@ -346,6 +346,45 @@ fn liked(title: &str, artist: &str, isrc: Option<&str>, at: &str) -> Value {
     json!({ "added_at": at, "track": { "id": format!("sp-{title}"), "name": title, "type": "track", "artists": [{ "name": artist }], "duration_ms": 100_000, "external_ids": { "isrc": isrc } } })
 }
 
+/// The heart taken off, as `unstar` does it.
+async fn unheart(s: &State, title: &str) {
+    sqlx::query("UPDATE annotation SET starred_at = NULL WHERE item_kind = 'track' AND item_id = ?").bind(s.track(title).await).execute(&s.st.db).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_song_unhearted_here_stays_so_after_the_next_sync() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (one, wanted) = (liked("One", "Alpha", None, "2015-01-01T00:00:00Z"), liked("Wanted", "Nobody", Some("WANTED"), "2014-01-01T00:00:00Z"));
+    let songs = Arc::new(std::sync::Mutex::new(vec![one.clone(), wanted.clone()]));
+    let s = synced(songs.clone(), &[AB[0], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(s.starred("One").await, db::parse_iso("2015-01-01T00:00:00Z"));
+    s.arrives("dz-t-7", "The file that came").await;
+    assert!(s.starred("The file that came").await.is_some());
+    // one that was here, and one that has just arrived
+    unheart(&s, "One").await;
+    unheart(&s, "The file that came").await;
+    for _ in 0..2 {
+        spotify::sync_once(&s.st).await.unwrap();
+        assert_eq!((s.starred("One").await, s.starred("The file that came").await), (None, None));
+        assert_eq!(s.songs_of("Liked Songs").await, ["One", "The file that came"], "the playlist is Spotify's");
+    }
+    // hearted here again: it gets Spotify's date, as before
+    sqlx::query("UPDATE annotation SET starred_at = 5 WHERE item_kind = 'track' AND item_id = ?").bind(s.track("One").await).execute(&s.st.db).await.unwrap();
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(s.starred("One").await, db::parse_iso("2015-01-01T00:00:00Z"));
+    // taken off on Spotify and liked there anew: that's a new heart
+    unheart(&s, "One").await;
+    *songs.lock().unwrap() = vec![wanted.clone()];
+    spotify::sync_once(&s.st).await.unwrap();
+    *songs.lock().unwrap() = vec![liked("One", "Alpha", None, "2020-01-01T00:00:00Z"), wanted];
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(s.starred("One").await, db::parse_iso("2020-01-01T00:00:00Z"));
+    assert_eq!(s.starred("The file that came").await, None);
+}
+
 #[tokio::test]
 async fn a_song_that_arrives_during_a_sync_stays_in_its_playlist() {
     if !have_ffmpeg() {

@@ -393,7 +393,20 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                 }
                 above = at.or(above);
             }
+            let given: std::collections::HashSet<String> =
+                sqlx::query_scalar("SELECT track_id FROM spotify_heart WHERE user_id = ?").bind(&owner).fetch_all(&mut *tx).await?.into_iter().collect();
+            let hearted: std::collections::HashSet<String> =
+                sqlx::query_scalar("SELECT item_id FROM annotation WHERE user_id = ? AND item_kind = 'track' AND starred_at IS NOT NULL")
+                    .bind(&owner)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
             for (id, at) in ids.iter().zip(&liked_at) {
+                if given.contains(id) && !hearted.contains(id) {
+                    continue; // hearted by a sync before, and taken off here since: it stays off
+                }
+                sqlx::query("INSERT OR IGNORE INTO spotify_heart (user_id, track_id) VALUES (?, ?)").bind(&owner).bind(id).execute(&mut *tx).await?;
                 sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                     .bind(&owner)
                     .bind(id)
@@ -404,6 +417,14 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                 sqlx::query("UPDATE annotation SET starred_at = COALESCE(?, starred_at, ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
                     .bind(*at)
                     .bind(now())
+                    .bind(&owner)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // no longer liked on Spotify: liked there again, it's a new heart (not one whose file is only away now)
+            for id in given.iter().filter(|id| !ids.contains(id)) {
+                sqlx::query("DELETE FROM spotify_heart WHERE user_id = ?1 AND track_id = ?2 AND EXISTS (SELECT 1 FROM track WHERE id = ?2 AND missing_since IS NULL)")
                     .bind(&owner)
                     .bind(id)
                     .execute(&mut *tx)

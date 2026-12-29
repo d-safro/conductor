@@ -809,6 +809,9 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
                 .await?;
             sqlx::query("UPDATE annotation SET starred_at = COALESCE(starred_at, ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
                 .bind(liked_at.unwrap_or_else(now)).bind(&user).bind(local).execute(&st.db).await?;
+            // (a heart from Spotify's Liked Songs: taken off here, the next sync doesn't put it back)
+            sqlx::query("INSERT OR IGNORE INTO spotify_heart (user_id, track_id) SELECT ?, ? FROM playlist WHERE id = ? AND comment = ?")
+                .bind(&user).bind(local).bind(&pid).bind(crate::spotify::MARK).execute(&st.db).await?;
         }
         if !pid.is_empty() {
             // at the end, in one statement: the playlist may be written at the same time (a discovery list being
