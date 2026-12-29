@@ -450,18 +450,21 @@ pub async fn match_album(st: &AppState, artist: &str, name: &str, titles: &[Stri
             text::is_various(by) || same_artist(artist, by)
         }));
     }
-    let want = alk(name);
+    let want = text::norm(&clean);
     let want_main = main.as_deref().map(alk);
     let mine = edition_tier(name);
     let mut scored: Vec<(f64, bool, Value)> = vec![];
     for a in cands {
-        let title = alk(s(&a, "title"));
+        // (without what's in the brackets: the same album may have other ones there; its songs decide)
+        let title = text::norm(&text::clean_album(s(&a, "title")));
         let whole = ratio(&want, &title);
         let by_main = want_main.as_deref().map(|m| ratio(m, &title)).unwrap_or(0.0);
         // (by its main title: below an album named in full, and only with most of your songs on it)
         let (sim, short) = if whole >= 0.85 { (whole, false) } else if by_main >= 0.85 { (by_main - 0.5, true) } else { continue };
         let mut sc = sim * 2.0 + if s(&a, "title").trim().eq_ignore_ascii_case(name.trim()) { 1.0 } else { 0.0 };
         sc += if s(&a, "record_type") == "album" { 0.5 } else { 0.0 };
+        // (not "1989 (Taylor's Version)" for your "1989 (Deluxe)": it has the same songs, recorded again)
+        sc += if alk(s(&a, "title")) == alk(name) { 1.0 } else { 0.0 };
         // the plain album first, then a remaster of it (the same songs), and only then a deluxe edition (unless
         // yours is one): Deezer often has only "(Remastered)" and "(Super Deluxe)", and lists the deluxe one first
         match edition_tier(s(&a, "title")) {
@@ -522,6 +525,9 @@ pub async fn missing_albums(st: &AppState, artist_name: &str, have_names: &[Stri
 
 pub async fn missing_albums_of(st: &AppState, did: &str, have_names: &[String]) -> Vec<Value> {
     let have: HashSet<String> = have_names.iter().map(|x| alk(x)).collect();
+    // your copy under a slightly different name (the soundtrack's "(Original Score)", say) is still it when there's only
+    // one it could be
+    let short = |name: &str| text::norm(&text::clean_album(name));
     let mut groups: Vec<(String, Vec<Value>)> = vec![];
     for a in st.catalog.dz.list(&format!("artist/{did}/albums"), &[("limit", "200")]).await {
         if ["album", "ep"].contains(&s(&a, "record_type")) && !JUNK.is_match(s(&a, "title")) {
@@ -535,8 +541,11 @@ pub async fn missing_albums_of(st: &AppState, did: &str, have_names: &[String]) 
     let fans = |g: &Vec<Value>| g.iter().map(|a| n(a, "fans")).sum::<i64>();
     let top = groups.iter().map(|(_, g)| fans(g)).max().unwrap_or(0);
     let mut out: Vec<Value> = vec![];
-    for (k, g) in &groups {
-        if have.contains(k) || (fans(g) as f64) < top as f64 * 0.015 {
+    let shorts: Vec<String> = groups.iter().map(|(_, g)| short(s(&g[0], "title"))).collect();
+    let mine: Vec<String> = have_names.iter().map(|x| short(x)).collect();
+    for ((k, g), of) in groups.iter().zip(&shorts) {
+        let the_one = !of.is_empty() && [&mine, &shorts].iter().all(|l| l.iter().filter(|x| *x == of).count() == 1);
+        if the_one || have.contains(k) || (fans(g) as f64) < top as f64 * 0.015 {
             continue; // radio broadcasts, obscure reissues
         }
         // the plain edition, else a remaster, else any

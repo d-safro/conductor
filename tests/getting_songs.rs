@@ -16,7 +16,7 @@ use axum::{extract::Request, http::StatusCode, response::IntoResponse};
 use conductor::{
     api::{self, AppState},
     auth::{self, Secrets},
-    catalog::{acquire, lidarr, requests},
+    catalog::{self, acquire, lidarr, requests},
     config::{Config, LibraryConfig},
     db, library,
 };
@@ -862,4 +862,38 @@ async fn a_heart_taken_off_isnt_put_back() {
     s.run("DROP TRIGGER full").await;
     until("all is done", async || s.db("SELECT COUNT(*) FROM request_want WHERE done = 0").await == "0").await;
     assert_eq!((s.db(hearts).await, s.db("SELECT COUNT(*) FROM playlist_entry").await), ("1".into(), "1".into()));
+}
+
+/// Albums whose names differ only in brackets, or are only signs, counted as one: one of "1989" and "1989 (Taylor's
+/// Version)" was never listed, your "1989" hid both, and a tap on one opened the other.
+#[tokio::test]
+async fn albums_named_alike_are_each_an_album_you_have_or_not() {
+    if !have_ffmpeg() {
+        return;
+    }
+    const ALL: [&str; 9] =
+        ["1989 (Taylor's Version)", "1989 (Deluxe Edition)", "1989", "Weezer (Teal Album)", "Weezer (Black Album)", "÷", "=", "- (Deluxe)", "Frozen (Songs from the Film)"];
+    let album = |i: usize| json!({ "id": i, "title": ALL[i], "record_type": "album", "fans": 100, "nb_tracks": 1, "release_date": format!("20{:02}-01-01", 30 - i), "artist": { "id": 9, "name": "Beta" } });
+    let dz = serve(move |_, p, _| match p {
+        "/artist/9/albums" => (200, json!({ "data": (0..ALL.len()).map(album).collect::<Vec<_>>() })),
+        "/search/album" => (200, json!({ "data": (0..3).map(album).collect::<Vec<_>>() })),
+        _ if p.ends_with("/tracks") => (200, json!({ "data": [{ "id": 1, "title": "Style", "duration": 2, "artist": { "name": "Beta" } }] })),
+        _ => (200, json!({ "data": [] })),
+    })
+    .await;
+    let s = Server::start(|c, _| c.deezer_url = dz.clone()).await;
+    let missing = async |have: &[&str]| -> Vec<String> {
+        let have: Vec<String> = have.iter().map(|x| x.to_string()).collect();
+        catalog::missing_albums_of(&s.st, "9", &have).await.iter().map(|a| a["title"].as_str().unwrap().to_string()).collect()
+    };
+    let but = |out: &[&str]| -> Vec<String> { ALL.iter().filter(|a| !out.contains(a)).map(|a| a.to_string()).collect() };
+    // each once, the deluxe edition with its album
+    assert_eq!(missing(&[]).await, but(&["1989 (Deluxe Edition)"]));
+    // yours: only the one it is, in whatever edition; "Frozen" can only be the one there is
+    assert_eq!(missing(&["1989 [2014 Remaster]", "÷", "Frozen"]).await, but(&["1989", "1989 (Deluxe Edition)", "÷", "Frozen (Songs from the Film)"]));
+    assert_eq!(missing(&["Weezer (Teal Album)"]).await, but(&["1989 (Deluxe Edition)", "Weezer (Teal Album)"]));
+    // the album yours is, and what's known of one isn't the other's
+    for (mine, id) in [("1989 (2014)", "2"), ("1989 (Taylor's Version) [Bonus]", "0"), ("1989", "2")] {
+        assert_eq!(catalog::match_album(&s.st, "Beta", mine, &["Style".into()]).await.as_deref(), Some(id), "{mine}");
+    }
 }
