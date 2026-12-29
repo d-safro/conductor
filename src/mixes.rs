@@ -6,7 +6,8 @@
 //! - **Release Radar** (Fridays from 04:00): new releases (last 14 days) from the artists you follow in Encore and
 //!   your top artists. Ones you have are added; ones you don't are fetched on trial.
 //! - **Daily Mix 1–6** (daily from 04:00): your library only. Each starts from one of your top artists and adds
-//!   songs that sound like them (AudioMuse; the same genre without it): about 70% songs you play, 30% new to you.
+//!   songs that sound like them (AudioMuse; the same genre without it): about 70% songs you play, 30% new to you,
+//!   picked anew every day.
 //! - **Daylist** (through the day): what you play at this time of day (and on this weekday), named after it.
 //!
 //!   getMixes → {"mixes": {"kind": [{kind, name, enabled, updated}], "mix": [{kind, slot, playlistId, name,
@@ -587,7 +588,12 @@ async fn make_radar(st: &AppState, uid: &str, lib: &Lib) -> Option<usize> {
     Some(picked.len())
 }
 
-async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
+/// Your Daily Mixes for this day: other songs every day, the same ones when made twice in a day.
+pub async fn daily(st: &AppState, uid: &str, day: NaiveDate) -> usize {
+    make_daily(st, uid, &Lib::load(st, uid).await, day).await
+}
+
+async fn make_daily(st: &AppState, uid: &str, lib: &Lib, day: NaiveDate) -> usize {
     let songs = lib.top_songs(90, 1000);
     let played: HashSet<usize> = songs.iter().copied().collect();
     let mut by_artist: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -600,13 +606,17 @@ async fn make_daily(st: &AppState, uid: &str, lib: &Lib) -> usize {
             break;
         }
         let Some(mine) = by_artist.get(artist.as_str()).filter(|_| !used.contains(&artist)) else { continue };
+        // three of your ten most played by the artist to start from, and what's near them: a day's own pick and order
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed_of(&format!("{uid} {day} {artist}")));
+        let mut mine: Vec<usize> = mine.iter().take(10).copied().collect();
+        mine.shuffle(&mut rng);
         let seeds: Vec<usize> = mine.iter().take(3).copied().collect();
         let mut near = vec![];
         for sd in &seeds {
             near.extend(lib.sounds_like(st, *sd, 50).await);
         }
-        let mut familiar: Vec<usize> = seeds.clone();
-        familiar.extend(mine.iter().skip(3).take(7));
+        near.shuffle(&mut rng);
+        let mut familiar: Vec<usize> = mine;
         familiar.extend(near.iter().filter(|i| played.contains(i) || lib.songs[**i].plays > 0));
         let new: Vec<usize> = near.iter().copied().filter(|i| !played.contains(i) && lib.songs[*i].plays == 0).collect();
         let f: Vec<(&str, &str)> = familiar.iter().map(|i| lib.pair(*i)).collect();
@@ -717,7 +727,8 @@ async fn make(st: &AppState, uid: &str, kind: &str) {
     let n = match kind {
         "discover" => make_discover(st, uid, &lib).await,
         "radar" => make_radar(st, uid, &lib).await,
-        "daily" => Some(make_daily(st, uid, &lib).await),
+        // (a day starts at 4)
+        "daily" => Some(make_daily(st, uid, &lib, (Local::now() - chrono::Duration::hours(4)).date_naive()).await),
         _ => Some(make_daylist(st, uid, &lib).await),
     };
     if let Some(n) = n {

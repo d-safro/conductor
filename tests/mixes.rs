@@ -406,6 +406,24 @@ async fn listener(tune: impl FnOnce(&mut Config)) -> S {
     s
 }
 
+#[tokio::test]
+async fn daily_mixes_are_new_every_day() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = listener(|_| {}).await;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let mut days = vec![];
+    for d in [0, 0, 1, 2] {
+        mixes::daily(&s.st, &s.me, day + chrono::Duration::days(d)).await;
+        days.push(s.mix("daily-1").await);
+    }
+    assert!(days[0].len() >= 15, "{:?}", days[0]);
+    assert_eq!(days[0], days[1], "the same all day");
+    assert!(days[0] != days[2] && days[2] != days[3] && days[0] != days[3], "{days:?}");
+    assert!(days.iter().all(|d| d[0].starts_with("Song 1")), "each starts with a song of the artist it's about");
+}
+
 // ── ListenBrainz ──
 
 /// ListenBrainz's Weekly Exploration, a new list each `week`: these songs by these artists.

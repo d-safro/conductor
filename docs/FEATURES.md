@@ -177,7 +177,7 @@ The detailed list. The [README](../README.md) has the short version.
   their own. Links last 30 days, and take up to 500 songs from friends, however long the playlist is.
 - **Repertoire**, your mixes (`getMixes`, `setMix`, `refreshMix`; per user, as real playlists): Discover Weekly (Mondays: 30
   songs you don't have, fetched on trial for a week), Release Radar (Fridays: new releases from followed and top
-  artists), Daily Mix 1–6 (your library around your top artists, ~30% new to you), Daylist (what you play at this
+  artists), Daily Mix 1–6 (your library around your top artists, ~30% new to you, picked anew every day), Daylist (what you play at this
   time of day). Discover and Radar need the catalog (Deezer + slskd).
 - **Marquee**, concerts near you (`getConcerts`, `refreshConcerts`): weekly, upcoming shows of the artists you play and follow
   near the town set in Encore; Ticketmaster with the key set there, else MusicBrainz events (`concerts`).
