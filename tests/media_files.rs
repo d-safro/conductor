@@ -253,3 +253,30 @@ async fn an_empty_cover_in_the_cache_isnt_sent() {
     assert_eq!(image::load_from_memory(&std::fs::read(&kept).unwrap()).unwrap().width(), 200);
     assert_eq!(std::fs::read_dir(kept.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[tokio::test]
+async fn a_cover_file_that_isnt_a_picture_doesnt_hide_the_songs_own() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let make = |m: &Path| {
+        let blue = m.join("blue.png");
+        picture(&blue, [0, 0, 255]);
+        let inside = ["-i", blue.to_str().unwrap(), "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"];
+        for (dir, bad) in [("empty", ""), ("page", "<html>not found</html>")] {
+            noise(&m.join(format!("{dir}/{dir}.mp3")), 1, &inside);
+            std::fs::write(m.join(dir).join("cover.jpg"), bad).unwrap();
+        }
+        noise(&m.join("none/none.mp3"), 1, &[]);
+        std::fs::write(m.join("none/cover.jpg"), "").unwrap();
+    };
+    let s = Server::start(make, |_| {}).await;
+    for title in ["empty", "page"] {
+        let (song, _) = s.song(title).await;
+        assert_eq!(colour(&s.get("getCoverArt", &[("id", &song), ("size", "200")], &[]).await), "blue", "{title}");
+        assert_eq!(colour(&s.get("getCoverArt", &[("id", &song)], &[]).await), "blue", "{title}, as it is");
+    }
+    // no picture at all: the stand-in, not an error
+    let (song, _) = s.song("none").await;
+    assert_eq!(colour(&s.get("getCoverArt", &[("id", &song), ("size", "200")], &[]).await), "other");
+}

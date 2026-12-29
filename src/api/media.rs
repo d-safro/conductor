@@ -521,7 +521,7 @@ async fn cover_source(st: &AppState, id: &str) -> Result<Option<(Source, i64)>, 
     Ok(None)
 }
 
-/// A song's picture: an image file in its folder, else one inside the file.
+/// A song's picture: an image file in its folder, else (also when that isn't a picture) one inside the file.
 async fn song_image(st: &AppState, lib: i64, rel: &str, size: Option<u32>) -> Result<Option<Vec<u8>>, ApiError> {
     let file = library::track_path(&st.libs, lib, rel).ok_or_else(|| ApiError::not_found("File"))?;
     if !file.is_file() {
@@ -531,8 +531,23 @@ async fn song_image(st: &AppState, lib: i64, rel: &str, size: Option<u32>) -> Re
         };
     }
     tokio::task::spawn_blocking(move || {
-        let from_folder = file.parent().and_then(folder_image).and_then(|p| std::fs::read(p).ok());
-        Ok(from_folder.or_else(|| embedded_image(&file)).and_then(|b| sized(b, size)))
+        // a GIF or BMP can't be read here, but an app that asks for the picture as it is may show it
+        let other = |b: &[u8]| (size.is_none() && image::guess_format(b).is_ok_and(|f| !f.reading_enabled())).then(|| b.to_vec());
+        let mut last = None;
+        if let Some(p) = file.parent().and_then(folder_image) {
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            let b = match std::fs::read(p) {
+                Err(e) if !matches!(e.kind(), NotFound | PermissionDenied) => return Err(anyhow::Error::from(e).into()),
+                r => r.unwrap_or_default(),
+            };
+            last = other(&b);
+            if let Some(b) = sized(b, size) {
+                return Ok(Some(b));
+            }
+        }
+        let Some(b) = embedded_image(&file) else { return Ok(last) };
+        last = last.or_else(|| other(&b));
+        Ok(sized(b, size).or(last))
     })
     .await
     .map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
