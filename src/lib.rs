@@ -34,6 +34,7 @@ pub mod spotify;
 pub mod tags;
 pub mod vpn;
 pub mod wiki;
+pub mod xml;
 
 #[cfg(test)]
 mod robustness;

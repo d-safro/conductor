@@ -252,7 +252,7 @@ fn zone(z: &str) -> i64 {
             let digits = rest[1..].find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len() - 1);
             rest[1..1 + digits].split_at(digits.min(if digits == 3 { 1 } else { 2 }))
         });
-        let secs = h.parse::<i64>().unwrap_or(0) * 3600 + m.get(..2).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
+        let secs = h.parse::<i64>().unwrap_or(0).min(99) * 3600 + m.get(..2).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0) * 60;
         return if secs > 14 * 3600 { 0 } else if sign == '-' { -secs } else { secs };
     }
     let hours = match name.as_str() {
@@ -280,11 +280,14 @@ fn zone(z: &str) -> i64 {
 pub fn parse_feed(url: &str, xml: &str) -> Result<Feed> {
     let xml = xml.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
     let fixed;
-    let doc = match roxmltree::Document::parse(xml) {
+    let refused = |e: String| anyhow!(e).context("That address isn't a podcast feed");
+    let doc = match crate::xml::parse(xml, false) {
         Ok(d) => d,
+        // (putting it right can make it several times as big: not one that's far bigger than any real one)
+        Err(e) if xml.len() > MAX_MENDED => return Err(refused(e)),
         Err(_) => {
             fixed = mended(xml);
-            roxmltree::Document::parse(&fixed).context("That address isn't a podcast feed")?
+            crate::xml::parse(&fixed, false).map_err(refused)?
         }
     };
     let ch = doc.descendants().find(|n| n.has_tag_name("channel")).ok_or_else(|| anyhow!("That address isn't a podcast feed"))?;
@@ -343,6 +346,7 @@ fn get(st: &AppState, url: &str) -> Result<reqwest::RequestBuilder> {
 /// The most a feed is read (the biggest real ones are a few MB) and a cover. Feeds come from anyone and are read
 /// again every 2 hours: without a limit, a broken or hostile one was taken into memory whole, however big.
 const MAX_FEED: usize = 64 << 20;
+const MAX_MENDED: usize = 16 << 20;
 const MAX_COVER: usize = 16 << 20;
 /// The most an episode saved on the server may be (the longest video episodes are a few GB).
 const MAX_EPISODE: u64 = 8 << 30;

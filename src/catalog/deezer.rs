@@ -69,8 +69,8 @@ impl Deezer {
             match self.http.get(&url).send().await {
                 Ok(r) if r.status().is_success() => match r.json::<Value>().await {
                     Ok(v) if v.get("error").is_some() => {
-                        if v["error"]["code"] == 4 {
-                            tokio::time::sleep(Duration::from_millis(1500)).await; // too many requests: wait a moment
+                        if v["error"]["code"] == 4 || v["error"]["code"] == 700 {
+                            tokio::time::sleep(Duration::from_millis(1500)).await; // too many requests, or it's busy: wait a moment
                             continue;
                         }
                         data = Some(Value::Object(Default::default())); // Deezer's own answer: it has nothing

@@ -320,6 +320,7 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     for (name, songs) in &lists {
         let pid = playlist(st, &owner, name).await?;
         let mut slots: Vec<(Slot, Option<i64>)> = vec![]; // each with when Spotify says it was liked
+        let failed = st.catalog.dz.failures();
         for s in songs {
             match find_local(st, s).await {
                 Some(t) => slots.push((Slot::Here(t), s.liked_at)),
@@ -331,6 +332,8 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                     // here already, but its own tags call it another version (whoever shared it tagged it): it's
                     // the one that came for this song, and stays in the list
                     if let Some(t) = arrived(&st.db, &key).await {
+                        // (found by itself from now on, without Deezer)
+                        sqlx::query("INSERT OR REPLACE INTO spotify_map (spotify_id, track_id) VALUES (?, ?)").bind(&s.id).bind(&t).execute(&st.db).await?;
                         slots.push((Slot::Here(t), s.liked_at));
                     } else if catalog::ask_synced(st, &key, &owner, name == LIKED, Some(&pid), None).await? {
                         slots.push((Slot::Coming(key), s.liked_at));
@@ -422,8 +425,10 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                     .execute(&mut *tx)
                     .await?;
             }
-            // no longer liked on Spotify: liked there again, it's a new heart (not one whose file is only away now)
-            for id in given.iter().filter(|id| !ids.contains(id)) {
+            // no longer liked on Spotify: liked there again, it's a new heart (not one whose file is only away now, nor
+            // when Deezer didn't answer: one it's known by may only not have been found)
+            let sure = st.catalog.dz.failures() == failed;
+            for id in given.iter().filter(|id| sure && !ids.contains(id)) {
                 sqlx::query("DELETE FROM spotify_heart WHERE user_id = ?1 AND track_id = ?2 AND EXISTS (SELECT 1 FROM track WHERE id = ?2 AND missing_since IS NULL)")
                     .bind(&owner)
                     .bind(id)

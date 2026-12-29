@@ -814,7 +814,17 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
                     .bind(now()).bind(&user).bind(&al).execute(&mut *tx).await?;
             }
         }
-        if star {
+        // Spotify sync asks again for a song whose file is away: hearted by it before, its heart is what you made of it
+        let given: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM spotify_heart h JOIN playlist p ON p.id = ? AND p.comment = ? WHERE h.user_id = ? AND h.track_id = ?",
+        )
+        .bind(&pid)
+        .bind(crate::spotify::MARK)
+        .bind(&user)
+        .bind(local)
+        .fetch_one(&st.db)
+        .await?;
+        if star && given == 0 {
             sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                 .bind(&user)
                 .bind(local)
