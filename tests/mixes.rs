@@ -647,4 +647,45 @@ async fn concerts_that_couldnt_be_looked_up_stay_and_are_looked_up_again_soon() 
 
 // ── Covers ──
 
+#[tokio::test]
+async fn a_cover_is_looked_for_again_soon_when_a_service_was_away() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let (has, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+    let (h, n) = (has.clone(), asked.clone());
+    let up = serve(move |path, _| {
+        n.fetch_add(1, SeqCst);
+        let hit = json!({ "title": "Third", "artist": { "name": "Gamma" }, "cover_xl": "http://127.0.0.1:9/x.jpg" });
+        Some(if path == "/search/album" && h.load(SeqCst) { json!({ "data": [hit] }) } else { json!({ "data": [], "results": [] }) })
+    })
+    .await;
+    let s = start(&[song("Albums/Gamma/Third/01.flac", "G", "Gamma", "Third")], |_| {}).await;
+    let with = |itunes: &str, deezer: &str| Config { itunes_url: itunes.into(), deezer_url: deezer.into(), ..s.cfg.clone() };
+    let missed = async || s.number("SELECT COUNT(*) FROM catalog_cache WHERE kind = 'cover-miss'").await;
+    // iTunes away: Deezer is still asked
+    let st = open(&with(NOWHERE, &up)).await;
+    assert!(online::find_cover(&st, "Gamma", "Third").await.is_some());
+    // nobody answers: nothing is remembered
+    let st = open(&with(NOWHERE, NOWHERE)).await;
+    online::covers_once(&st).await.unwrap();
+    assert_eq!(missed().await, 0);
+    // Deezer has none and iTunes is away: again a day later, not at every round
+    has.store(false, SeqCst);
+    let st = open(&with(NOWHERE, &up)).await;
+    online::covers_once(&st).await.unwrap();
+    let round = async |hours: i64| {
+        sqlx::query("UPDATE catalog_cache SET at = at - ? * 3600").bind(hours).execute(&s.st.db).await.unwrap();
+        let before = asked.load(SeqCst);
+        let st = open(&with(&up, &up)).await;
+        online::covers_once(&st).await.unwrap();
+        asked.load(SeqCst) - before
+    };
+    assert_eq!(round(6).await, 0);
+    assert_eq!(round(19).await, 2, "both asked");
+    // both said they have none: for two weeks
+    assert_eq!(round(13 * 24).await, 0);
+    assert_eq!(round(25).await, 2);
+}
+
 // ── Romanized lyrics ──
