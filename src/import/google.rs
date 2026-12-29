@@ -3,11 +3,12 @@
 //! - playlists/<name>-videos.csv: each playlist's video ids in order ("Liked music" → liked songs).
 //! - history/watch-history.json: what you played, only the entries marked "YouTube Music" (not other YouTube).
 //!
-//! Takeout's folder names are in your language, so files are recognised by their columns. Playlist files only have
-//! video ids: the titles come from the library file and the history. The HTML history can't be read: choose JSON
+//! Takeout's folder and file names are in your language, so files are recognised by their columns, and the history by its
+//! entries; so are the words around their titles ("Watched …", "… angesehen"). Playlist files only have video ids: the
+//! titles come from the library file and the history. The HTML history can't be read: choose JSON
 //! for "history" in Takeout.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -39,6 +40,70 @@ fn artist_of(name: &str) -> String {
     name.trim().trim_end_matches(" - Topic").trim().to_string()
 }
 
+/// Is this in the file? (Without reading all of another service's big JSON.)
+fn has(b: &[u8], what: &[u8]) -> bool {
+    b.windows(what.len()).any(|w| w == what)
+}
+
+/// "Watched …" as other languages have it: what comes before and after the title. For a history too short to tell by
+/// itself (`watched_words`).
+const WATCHED: &[(&str, &str)] = &[
+    ("Has visto ", ""),
+    ("Hai guardato ", ""),
+    ("Vous avez regardé ", ""),
+    ("", " angesehen"),
+    ("Você assistiu a ", ""),
+    ("Assistiu a ", ""),
+    ("Viu ", ""),
+    ("", " bekeken"),
+    ("Obejrzano: ", ""),
+    ("Obejrzano ", ""),
+    ("Tittade på ", ""),
+    ("Просмотрено видео ", ""),
+    ("", " izlendi"),
+    ("", " を視聴しました"),
+];
+
+/// What this history has around its titles: whatever nearly all of them begin and end with, in any language. With few
+/// entries that could be part of the titles (one artist, one album), so then only words that are known.
+fn watched_words(rows: &[Watched]) -> (String, String) {
+    let titles: Vec<&str> = rows.iter().filter(|w| video_id(&w.title_url).is_some()).map(|w| w.title.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
+    let most = |f: &dyn Fn(&str) -> bool, percent: usize| titles.iter().filter(|t| f(t)).count() * 100 >= titles.len() * percent;
+    if titles.is_empty() || most(&|t| t.starts_with("Watched "), 50) {
+        return ("Watched ".into(), String::new());
+    }
+    if titles.len() >= 30 {
+        let turned: Vec<String> = titles.iter().map(|t| t.chars().rev().collect()).collect();
+        let before = shared_start(&titles);
+        let after = shared_start(&turned.iter().map(String::as_str).collect::<Vec<_>>());
+        if !before.is_empty() || !after.is_empty() {
+            return (before, after.chars().rev().collect());
+        }
+    }
+    let known = WATCHED.iter().find(|(b, a)| most(&|t| t.starts_with(b) && t.ends_with(a), 80));
+    known.map(|(b, a)| (b.to_string(), a.to_string())).unwrap_or_default()
+}
+
+/// What at least 9 of 10 of these begin with, as whole words (or up to a sign or a letter of a script without spaces).
+fn shared_start(titles: &[&str]) -> String {
+    let mut start = String::new();
+    loop {
+        let mut next: HashMap<char, usize> = HashMap::new();
+        for t in titles {
+            if let Some(c) = t.strip_prefix(start.as_str()).and_then(|r| r.chars().next()) {
+                *next.entry(c).or_default() += 1;
+            }
+        }
+        match next.into_iter().max_by_key(|(_, n)| *n) {
+            Some((c, n)) if n * 10 >= titles.len() * 9 => start.push(c),
+            _ => break,
+        }
+    }
+    let spaced = |c: char| c.is_alphanumeric() && (c as u32) < 0x1100; // not Chinese, Japanese or Korean
+    start.truncate(start.trim_end_matches(spaced).len());
+    start
+}
+
 pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
     let mut mine = false;
     let mut known: HashMap<String, Song> = HashMap::new();
@@ -64,12 +129,25 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
     }
     // what you played on YouTube Music
     let mut history = vec![];
-    for (path, b) in files.named(|n| n.to_lowercase().starts_with("watch-history") || n.to_lowercase().starts_with("watch history")) {
+    for (path, b) in files.named(|_| true) {
+        let name = super::base(path).to_lowercase();
+        let named = name.starts_with("watch-history") || name.starts_with("watch history");
+        if !named && !(name.ends_with(".json") && has(b, b"\"YouTube Music\"") && has(b, b"\"titleUrl\"")) {
+            continue;
+        }
         if path.to_lowercase().ends_with(".html") {
             out.notes.push("The YouTube history is in HTML: export it again choosing JSON for \"history\" in Takeout.".into());
             continue;
         }
-        let Ok(rows) = serde_json::from_slice::<Vec<Watched>>(text(b).as_bytes()) else { continue };
+        let Ok(mut rows) = serde_json::from_slice::<Vec<Watched>>(text(b).as_bytes()) else { continue };
+        if !named {
+            // under another name, only what is surely a play: not the searches
+            rows.retain(|w| w.title_url.contains("/watch?") && video_id(&w.title_url).is_some());
+            if !rows.iter().any(|w| w.header == "YouTube Music") {
+                continue;
+            }
+        }
+        let (before, after) = watched_words(&rows);
         out.sources.insert("YouTube Music history (Takeout)".into());
         mine = true;
         for w in rows.into_iter().filter(|w| w.header == "YouTube Music") {
@@ -78,7 +156,8 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
             let song = match id.as_ref().and_then(|i| known.get(i)) {
                 Some(s) => s.clone(),
                 None => {
-                    let title = w.title.strip_prefix("Watched ").unwrap_or(&w.title);
+                    let title = w.title.strip_prefix(before.as_str()).or(w.title.strip_prefix("Watched ")).unwrap_or(&w.title);
+                    let title = title.strip_suffix(after.as_str()).unwrap_or(title);
                     let mut s = Song::named(title, &w.subtitles.first().map(|x| artist_of(&x.name)).unwrap_or_default(), "");
                     s.youtube = id.clone();
                     s
@@ -129,6 +208,8 @@ pub fn parse(files: &Files, out: &mut Parsed) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use crate::import::{Files, parse_files};
 
     #[test]
@@ -162,5 +243,39 @@ mod tests {
         assert_eq!(t, ["Psycho Killer", "Once in a Lifetime"], "titles from history and library, in order");
         assert_eq!(p.liked.len(), 2, "library songs and Liked music");
         assert!(p.notes.iter().any(|n| n.starts_with("1 playlist songs")));
+    }
+
+    /// The history of a Google account in another language: its titles have other words around them, and the file may
+    /// have another name.
+    #[test]
+    fn a_history_in_another_language() {
+        let row = |n: usize, title: String| {
+            json!({ "header": if n % 3 == 2 { "YouTube" } else { "YouTube Music" }, "title": title, "titleUrl": format!("https://music.youtube.com/watch?v=BBBBBBBB{n:03}"),
+                "subtitles": [{ "name": "Talking Heads - Topic" }], "time": format!("2024-02-01T10:{:02}:00.000Z", n % 60) })
+        };
+        let read = |file: &str, rows: Vec<Value>| -> Vec<String> {
+            let p = parse_files(&Files { files: vec![(format!("Takeout/YouTube/{file}"), json!(rows).to_string().into_bytes())] }).unwrap();
+            p.plays.into_iter().map(|x| x.song.title).collect()
+        };
+        // one song only: by the words that are known
+        for (file, title) in [
+            ("history/watch-history.json", "Watched Psycho Killer"),
+            ("historial/watch-history.json", "Has visto Psycho Killer"),
+            ("cronologia/cronologia visualizzazioni.json", "Hai guardato Psycho Killer"),
+            ("Verlauf/Wiedergabeverlauf.json", "Psycho Killer angesehen"),
+        ] {
+            assert_eq!(read(file, vec![row(0, title.into())]), ["Psycho Killer"], "{file}: {title}");
+        }
+        // a whole history: any language, also with a few entries of another shape
+        let songs: Vec<String> = (0..60).map(|n| format!("{} song {n} {}", ["The", "A", "My", "Our"][n % 4], ["blue", "red", "tiny"][n % 7 % 3])).collect();
+        let mine: Vec<&String> = songs.iter().enumerate().filter(|(n, _)| n % 3 != 2).map(|(_, s)| s).collect();
+        for (before, after) in [("Megnézte: ", ""), ("Olet katsonut videon ", ""), ("„", "“ angesehen"), ("", "을(를) 시청했습니다"), ("看过 ", ""), ("", "")] {
+            let mut rows: Vec<Value> = songs.iter().enumerate().map(|(n, s)| row(n, format!("{before}{s}{after}"))).collect();
+            rows.push(row(62, "https://www.youtube.com/watch?v=BBBBBBBB062".into()));
+            assert_eq!(read("x/y.json", rows).iter().collect::<Vec<_>>(), mine, "{before}…{after}");
+        }
+        // what was searched for isn't a play
+        let search = json!([{ "header": "YouTube Music", "title": "Searched for abba", "titleUrl": "https://music.youtube.com/search?q=abba", "time": "2024-02-01T10:00:00Z" }]);
+        assert!(parse_files(&Files { files: vec![("Takeout/YouTube/search-history.json".into(), search.to_string().into_bytes())] }).is_err());
     }
 }
