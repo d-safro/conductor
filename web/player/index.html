@@ -518,7 +518,13 @@ function prev() {
   I = I > 0 ? I - 1 : Q.length - 1;
   load(true);
 }
-const toggle = () => { if (!Q[I]) return; au.paused ? au.play().catch(() => {}) : au.pause() };
+function resume() {
+  if (!Q[I]) return;
+  want = true;
+  if (au.error) source(place || au.currentTime || 0, mp3); // (a player in error stays so until the song is loaded again)
+  else au.play().catch(() => {});
+}
+const toggle = () => { if (Q[I]) au.paused ? resume() : au.pause() };
 const dur = () => isFinite(au.duration) && au.duration > 0 ? au.duration : (Q[I] && Q[I].duration) || 0;
 function save() { store.set(QKEY, { q: Q, i: I, t: place || au.currentTime || 0, shuffle, repeat, orig: orig && orig.map(s => Q.indexOf(s)) }) }
 
@@ -626,7 +632,7 @@ $('repeat').onclick = () => { setRepeat((repeat + 1) % 3); refreshQueueView() };
 
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession, set = (a, f) => { try { ms.setActionHandler(a, f) } catch {} };
-  set('play', () => au.play());
+  set('play', resume);
   set('pause', () => au.pause());
   set('previoustrack', prev);
   set('nexttrack', () => next(false));
