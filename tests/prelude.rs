@@ -500,6 +500,24 @@ async fn no_to_what_is_on_turns_it_off() {
     assert!(cfg().proxy.is_none());
 }
 
+/// `docker compose up -d` starts Caddy again only when its entry changed: with only the Caddyfile changed it went on
+/// serving the old domain.
+#[tokio::test]
+async fn a_changed_domain_reaches_the_running_caddy() {
+    let base = services().await;
+    let p = place(&base);
+    let yml = || read(&p.root.join("data/services/caddy.yml")).lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+    yes(&p.config, &["--yes", "domain", "--domain", "old.invalid"]).await;
+    let old = yml();
+    yes(&p.config, &["--yes", "domain"]).await;
+    assert_eq!(yml(), old, "nothing changed: it runs on");
+    yes(&p.config, &["--yes", "domain", "--domain", "new.invalid"]).await;
+    assert_ne!(yml(), old, "a new domain");
+    let new = yml();
+    yes(&p.config, &["--yes", "domain", "--jam-domain", "jam.new.invalid"]).await;
+    assert_ne!(yml(), new, "a name for Jam");
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()
