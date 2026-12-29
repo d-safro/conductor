@@ -210,8 +210,10 @@ async fn a_song_is_read_as_what_it_is_whatever_its_ending_says() {
         std::fs::write(m.join("k.mp3"), "not a song").unwrap();
     })
     .await;
-    // (WMA counts 1.999 s)
-    let mut want: Vec<String> = kinds.iter().map(|k| format!("{}: Tïtle / Artist / Album, {}", k.0, if k.0 == "h.wma" { 1 } else { 2 })).collect();
+    // (WMA counts 1.999 s, or 2 with another build of ffmpeg)
+    let wma = s.songs().await.iter().find(|x| x["path"] == "h.wma").unwrap()["duration"].as_i64().unwrap();
+    assert!((1..=2).contains(&wma), "{wma}");
+    let mut want: Vec<String> = kinds.iter().map(|k| format!("{}: Tïtle / Artist / Album, {}", k.0, if k.0 == "h.wma" { wma } else { 2 })).collect();
     want.push("j.dsf: Tïtle / Artist / Album, 2".into());
     want.push("k.mp3: k / [Unknown Artist] / [Unknown Album], 0".into());
     assert_eq!(s.list().await, want);
