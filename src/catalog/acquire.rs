@@ -759,13 +759,14 @@ pub(crate) async fn move_into(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Heart it / add it to playlists for whoever asked, now that it's in the library.
+/// Heart it / add it to playlists for whoever asked, now that it's in the library, and count the plays it had before.
 pub async fn apply_wants(st: &AppState, key: &str, local: &str) -> Result<()> {
     apply_wants_of(st, key, local, None).await
 }
 
 /// `apply_wants` for one of those who asked (`only`: their id), or for all of them.
 pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<&str>) -> Result<()> {
+    crate::scrobble::song_arrived(st, key, local, only).await?;
     let wants: Vec<(String, bool, bool, String)> = sqlx::query_as(
         "SELECT user_id, star, album, playlist_id FROM request_want WHERE key = ?1 AND done = 0 AND (?2 IS NULL OR user_id = ?2)",
     )
@@ -855,7 +856,8 @@ async fn adopt(st: &AppState) -> Result<()> {
     let late: Vec<(String, String)> = sqlx::query_as(
         "SELECT r.key, r.local_id FROM request r JOIN track t ON t.id = r.local_id
          WHERE r.status = 'done' AND t.missing_since IS NULL
-           AND EXISTS (SELECT 1 FROM request_want w JOIN user u ON u.id = w.user_id WHERE w.key = r.key AND w.done = 0)",
+           AND (EXISTS (SELECT 1 FROM request_want w JOIN user u ON u.id = w.user_id WHERE w.key = r.key AND w.done = 0)
+             OR EXISTS (SELECT 1 FROM play_waiting p WHERE p.key = r.key))",
     )
     .fetch_all(&st.db)
     .await?;

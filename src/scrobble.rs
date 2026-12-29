@@ -379,6 +379,81 @@ pub async fn scrobble(st: &AppState, user_id: &str, track_id: &str, at: i64, pla
     }
 }
 
+/// A play of a song (`key`, a Deezer id) that's on its way but not in the library yet: counted once it's here.
+pub async fn wait_for_song(st: &AppState, user_id: &str, key: &str, at: i64, client: &str) -> Result<()> {
+    // (songs that never came)
+    sqlx::query("DELETE FROM play_waiting WHERE played_at < ?").bind(now() - 30 * 86_400).execute(&st.db).await?;
+    sqlx::query(
+        "INSERT INTO play_waiting (user_id, key, played_at, client) SELECT ?1, ?2, ?3, ?4
+         WHERE NOT EXISTS (SELECT 1 FROM play_waiting WHERE user_id = ?1 AND key = ?2 AND played_at BETWEEN ?3 - 30 AND ?3 + 30)",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(at)
+    .bind(client)
+    .execute(&st.db)
+    .await?;
+    Ok(())
+}
+
+/// The song `key` is in the library as `track_id`: the plays that waited for it (`only`: one user's) count, as they
+/// would have then, and go to the services with the next ones sent again.
+pub async fn song_arrived(st: &AppState, key: &str, track_id: &str, only: Option<&str>) -> Result<()> {
+    let plays: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT user_id, played_at, client FROM play_waiting WHERE key = ?1 AND (?2 IS NULL OR user_id = ?2) ORDER BY played_at",
+    )
+    .bind(key)
+    .bind(only)
+    .fetch_all(&st.db)
+    .await?;
+    for (user, at, client) in plays {
+        let mut tx = st.db.begin().await?;
+        sqlx::query("DELETE FROM play_waiting WHERE user_id = ? AND key = ? AND played_at = ?")
+            .bind(&user)
+            .bind(key)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        let counted = sqlx::query(
+            "INSERT INTO play (user_id, track_id, played_at, client) SELECT ?1, id, ?3, ?4 FROM track WHERE id = ?2
+               AND NOT EXISTS (SELECT 1 FROM play WHERE user_id = ?1 AND track_id = ?2 AND played_at > ?3 - 30 AND played_at <= ?3 + 30)",
+        )
+        .bind(&user)
+        .bind(track_id)
+        .bind(at)
+        .bind(&client)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if counted > 0 {
+            sqlx::query(
+                "INSERT INTO annotation (user_id, item_kind, item_id, play_count, last_played)
+                 SELECT ?1, k.kind, k.id, 1, ?3 FROM (SELECT 'track' AS kind, id FROM track WHERE id = ?2
+                   UNION ALL SELECT 'album', album_id FROM track WHERE id = ?2
+                   UNION ALL SELECT 'artist', artist_id FROM track WHERE id = ?2) k WHERE true
+                 ON CONFLICT DO UPDATE SET play_count = play_count + 1, last_played = MAX(COALESCE(last_played, 0), ?3)",
+            )
+            .bind(&user)
+            .bind(track_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        if counted == 0 {
+            continue;
+        }
+        let Some(t) = track(st, track_id).await else { continue };
+        if lb_token(st, Some(&user)).await.is_some() {
+            keep(st, Some(&user), LISTENBRAINZ, &lb_body(&t, at, false)).await;
+        }
+        if lastfm_available(st) && account(st, &user, LASTFM).await.is_some_and(|a| !a.broken) {
+            keep(st, Some(&user), LASTFM, &lastfm_payload(&t, at, false)).await;
+        }
+    }
+    Ok(())
+}
+
 /// Send the plays that are waiting, oldest first. A user and service still unreachable is left for next time
 /// (and their later plays with it); plays for an account that's gone are dropped.
 pub async fn resend(st: &AppState) {

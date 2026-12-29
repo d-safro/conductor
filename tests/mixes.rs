@@ -546,6 +546,45 @@ async fn a_listenbrainz_list_gets_the_songs_deezer_couldnt_say_at_first() {
 
 // ── The play of a song that's on its way ──
 
+#[tokio::test]
+async fn the_play_of_a_song_still_on_its_way_counts_once_its_here() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let heard = Arc::new(Mutex::new(vec![]));
+    let h = heard.clone();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |b: axum::Json<Value>| {
+        h.lock().unwrap().push(b.0);
+        async { axum::Json(json!({ "status": "ok" })) }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let dz = serve(deezer(Arc::new(AtomicBool::new(true)), Arc::new(AtomicI64::new(1)))).await;
+    let s = start(&[song("Alpha/One/1.flac", "One", "Alpha", "One")], |c| {
+        (c.deezer_url, c.listenbrainz_url, c.listenbrainz_token) = (dz, lb, Some("t".into()))
+    })
+    .await;
+    let at = now() - 300;
+    let ms = (at * 1000).to_string();
+    s.ok("scrobble", &[("id", "dz-t-901"), ("submission", "false")]).await;
+    s.ok("scrobble", &[("id", "dz-t-901"), ("submission", "true"), ("time", &ms)]).await;
+    s.ok("scrobble", &[("id", "dz-t-901"), ("submission", "true"), ("time", &ms)]).await; // (apps say it twice)
+    assert_eq!(s.number("SELECT COUNT(*) FROM play").await, 0);
+    s.arrives("dz-t-901", "Trial/Alpha/Fresh.flac", "Fresh", "Alpha", "New Single", 0).await;
+    let plays: Vec<(String, i64)> =
+        sqlx::query_as("SELECT t.title, p.played_at FROM play p JOIN track t ON t.id = p.track_id").fetch_all(&s.st.db).await.unwrap();
+    assert_eq!(plays, [("Fresh".to_string(), at)]);
+    assert_eq!(s.number("SELECT play_count FROM annotation WHERE item_kind = 'track'").await, 1);
+    conductor::scrobble::resend(&s.st).await; // (every 15 minutes)
+    let sent = heard.lock().unwrap()[0].clone();
+    assert_eq!((&sent["listen_type"], sent["payload"][0]["listened_at"].as_i64()), (&json!("single"), Some(at)));
+    // once
+    let id = s.text("SELECT local_id FROM request").await;
+    catalog::acquire::apply_wants(&s.st, "dz-t-901", &id).await.unwrap();
+    assert_eq!(s.number("SELECT COUNT(*) FROM play").await, 1);
+}
+
 // ── Concerts ──
 
 // ── Covers ──
