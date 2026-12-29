@@ -203,7 +203,11 @@ async function loadStatus() {
     ['Missing files', s.missing], ['Waiting to download', (r.retry || 0) + (r.queued || 0)], ['To pick by hand', r.notfound || 0], ['On trial (Audition)', s.onTrial], ['Lidarr albums open', s.lidarr]];
   $('tiles').innerHTML = tiles.map(([k, v]) => `<div class="tile"><b>${esc(v)}</b><span>${esc(k)}</span></div>`).join('');
   $('libs').innerHTML = '<tr><th>Name</th><th>Folder</th><th>State</th></tr>' + s.libraries.map((l) =>
-    `<tr><td>${esc(l.name)}</td><td><code>${esc(l.path)}</code></td><td>${l.connected ? '<span class="pill ok">connected</span>' : '<span class="pill bad">not connected</span>'}</td></tr>`).join('');
+    `<tr><td>${esc(l.name)}</td><td><code>${esc(l.path)}</code></td><td>${l.connected ? '<span class="pill ok">connected</span>' : '<span class="pill bad">not connected</span>'}</td></tr>`
+    // most of a folder's songs gone at once: a drive that's half there, or a big clear-out, which only you know
+    + (l.connected && l.seemGone ? `<tr><td colspan="3"><b>${l.seemGone.songs} of the ${l.seemGone.of} songs in ${esc(l.name)} seem to be gone.</b>
+      They stay in the library in case a drive isn't fully connected. If you deleted them, say so; if not, connect the drive and scan again.
+      <button class="act" data-gone="${esc(l.id)}" data-songs="${l.seemGone.songs}">I deleted them</button></td></tr>` : '')).join('');
   $('scanNote').textContent = s.scanning ? 'Scanning…' : `Last scan: ${when(s.lastScan)}`;
   // sound levelling: songs without ReplayGain tags measured so far
   const lv = s.levelling || {};
@@ -653,6 +657,14 @@ $('loginForm').addEventListener('submit', async (e) => {
   catch (x) { $('loginErr').textContent = x.message; }
 });
 $('logout').addEventListener('click', async () => { await api('logout', { method: 'POST' }).catch(() => {}); show(false); });
+$('libs').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-gone]');
+  if (!b || !confirm(`Take these ${b.dataset.songs} songs out of the library? Their hearts and playlists come back if the files do.`)) return;
+  b.disabled = true;
+  try { await api(`libraries/${b.dataset.gone}/gone`, { method: 'POST', body: JSON.stringify({ songs: Number(b.dataset.songs) }) }); $('scanNote').textContent = 'Scanning…'; }
+  catch (x) { alert(x.message); }
+  setTimeout(loadStatus, 3000);
+});
 $('scan').addEventListener('click', async () => { await api('scan', { method: 'POST' }); $('scanNote').textContent = 'Scanning…'; setTimeout(loadStatus, 3000); });
 async function showKeys(name) {
   const keys = await api(`users/${encodeURIComponent(name)}/apikeys`);

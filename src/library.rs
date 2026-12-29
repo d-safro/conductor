@@ -2,13 +2,14 @@
 //!
 //! A library counts as connected only when its folder exists and either holds its sentinel file (if one is set)
 //! or holds anything at all. While it isn't connected nothing is scanned and nothing is marked missing. A scan
-//! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive).
+//! that would suddenly lose more than half of the library's songs also leaves them alone (a half-mounted drive),
+//! until an admin says that those songs are really gone.
 
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::UNIX_EPOCH,
@@ -62,8 +63,30 @@ pub struct ScanStatus {
     /// a scan waits for the one that's running (or a tag edit) to be over, and whether it's a full one
     next: AtomicBool,
     next_full: AtomicBool,
+    /// songs left alone because most of a library seemed gone at once: library → (its missing songs' places, how many
+    /// there were), as the last scan found them
+    held: Mutex<HashMap<i64, (HashSet<String>, usize)>>,
+    /// those of them an admin said are really gone, for the next scan
+    really_gone: Mutex<HashMap<i64, HashSet<String>>>,
     /// woken when a scan starts, gets on (every 50 songs) or ends: the event streams' scan events
     pub changed: tokio::sync::Notify,
+}
+
+impl ScanStatus {
+    /// How many songs of a library are left alone though they seem gone, and of how many.
+    pub fn held(&self, library_id: i64) -> Option<(usize, usize)> {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.get(&library_id).map(|(gone, of)| (gone.len(), *of))
+    }
+
+    /// An admin says that the songs of a library that are left alone are really gone (`songs`: how many they were
+    /// told). The next scan lets those go, and only if no other is gone by then. False when there's nothing like it.
+    pub fn say_gone(&self, library_id: i64, songs: usize) -> bool {
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((gone, _)) = held.get(&library_id).filter(|h| h.0.len() == songs) else { return false };
+        self.really_gone.lock().unwrap_or_else(|e| e.into_inner()).insert(library_id, gone.clone());
+        true
+    }
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -513,9 +536,27 @@ impl Ids {
     }
 }
 
-fn walk(root: &Path) -> Vec<FileStat> {
+/// A path in a music folder as the library writes it: its parts with "/" between them.
+fn rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// The songs' files in a music folder, and the folders in it the drive gave an error for.
+fn walk(root: &Path) -> (Vec<FileStat>, Vec<String>) {
     let mut out = vec![];
-    for e in walkdir::WalkDir::new(root).follow_links(true).into_iter().filter_map(|e| e.ok()) {
+    let mut unread = vec![];
+    for e in walkdir::WalkDir::new(root).follow_links(true) {
+        let e = match e {
+            Ok(e) => e,
+            Err(e) => {
+                // (a link that leads nowhere, or round in a circle, isn't the drive's fault)
+                if e.io_error().is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound) {
+                    warn!("a folder couldn't be read: {e}");
+                    unread.push(e.path().map(|p| rel_path(root, p)).unwrap_or_default());
+                }
+                continue;
+            }
+        };
         if !e.file_type().is_file() {
             continue;
         }
@@ -529,17 +570,14 @@ fn walk(root: &Path) -> Vec<FileStat> {
         }
         let Ok(md) = e.metadata() else { continue };
         let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let rel = e
-            .path()
-            .strip_prefix(root)
-            .unwrap_or(e.path())
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        out.push(FileStat { rel, abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
+        out.push(FileStat { rel: rel_path(root, e.path()), abs: e.path().to_path_buf(), size: md.len() as i64, mtime });
     }
-    out
+    (out, unread)
+}
+
+/// Whether a file is somewhere in a folder (both as the library writes them; "" is the music folder itself).
+fn is_in(rel: &str, folder: &str) -> bool {
+    folder.is_empty() || rel.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))
 }
 
 /// Read tags on a few threads. Spinning drives do best with 1-2, SSDs with more (`scan_threads`). Those that couldn't
@@ -660,12 +698,14 @@ struct Walked<'a> {
     present_before: usize,
     /// the places of those that aren't any more
     gone: HashSet<String>,
+    /// an admin said that all of those are really gone
+    really: bool,
 }
 
 impl Walked<'_> {
     /// Most of the library seems to have vanished at once (a drive half there).
     fn half_there(&self, gone: usize) -> bool {
-        self.present_before >= 20 && gone * 2 > self.present_before
+        self.present_before >= 20 && gone * 2 > self.present_before && !self.really
     }
 }
 
@@ -675,6 +715,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
     let mut ids = Ids::load(db).await?;
     // every folder is looked through first: a song gone from one may be in another
     let mut walked = vec![];
+    let mut said = std::mem::take(&mut *status.really_gone.lock().unwrap_or_else(|e| e.into_inner()));
     for (lib_id, lib) in libs {
         let online = is_online(lib);
         sqlx::query("UPDATE library SET online = ? WHERE id = ?").bind(online).bind(lib_id).execute(db).await?;
@@ -683,7 +724,7 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
             continue;
         }
         let root = lib.path.clone();
-        let files = tokio::task::spawn_blocking(move || walk(&root)).await?;
+        let (files, unread) = tokio::task::spawn_blocking(move || walk(&root)).await?;
         let known: HashMap<String, Known> = sqlx::query_as::<_, (String, i64, i64, Option<i64>, bool)>(
             "SELECT rel_path, size, mtime, missing_since, reread FROM track WHERE library_id = ?",
         )
@@ -695,15 +736,22 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         .collect();
         let present_before = known.values().filter(|v| v.2.is_none()).count();
         let seen: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        let gone = known.iter().filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str())).map(|(r, _)| r.clone()).collect();
-        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone });
+        // (what's in a folder that couldn't be read isn't known to be gone)
+        let gone: HashSet<String> = known
+            .iter()
+            .filter(|(r, v)| v.2.is_none() && !seen.contains(r.as_str()) && !unread.iter().any(|d| is_in(r, d)))
+            .map(|(r, _)| r.clone())
+            .collect();
+        // (only the songs that were gone when it was said: a drive that drops now takes others with it)
+        let really = said.remove(lib_id).is_some_and(|s| gone.is_subset(&s));
+        walked.push(Walked { lib_id: *lib_id, lib, files, known, present_before, gone, really });
     }
     let left_out = left_out(db, libs).await?;
 
     // the places songs were followed from
     let mut followed: HashSet<(i64, String)> = HashSet::new();
     for at in 0..walked.len() {
-        let Walked { lib_id, lib, files, known, present_before, gone } = &walked[at];
+        let Walked { lib_id, lib, files, known, present_before, gone, .. } = &walked[at];
         if !is_online(lib) {
             // (it went away while the others were read)
             offline(&mut rep, lib);
@@ -769,9 +817,12 @@ async fn scan_inner(db: &Db, libs: &[(i64, LibraryConfig)], status: &Arc<ScanSta
         // Files that are gone. Not when most of the library seems to have vanished at once (a drive half there).
         let gone: Vec<&String> = gone.iter().filter(|r| !followed.contains(&(*lib_id, r.to_string()))).collect();
         if walked[at].half_there(gone.len()) {
-            warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (drive half-connected?)");
+            warn!(library = %lib.name, gone = gone.len(), of = present_before, "most songs seem gone at once: leaving them alone (a drive half-connected? if they were deleted, say so in Podium, under Music folders)");
             rep.skipped_missing_guard = true;
+            let held = (gone.into_iter().cloned().collect(), *present_before);
+            status.held.lock().unwrap_or_else(|e| e.into_inner()).insert(*lib_id, held);
         } else {
+            status.held.lock().unwrap_or_else(|e| e.into_inner()).remove(lib_id);
             for r in gone {
                 sqlx::query("UPDATE track SET missing_since = ? WHERE library_id = ? AND rel_path = ?")
                     .bind(now)

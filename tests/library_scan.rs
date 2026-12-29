@@ -237,3 +237,57 @@ async fn a_scan_asked_for_while_one_runs_comes_after_it() {
     }
     assert_eq!(s.songs().await.len(), 2, "the scan that was asked for ran");
 }
+
+#[tokio::test]
+async fn most_of_the_songs_deleted_go_once_an_admin_says_so() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(|m| {
+        tone(&m.join("x/0.flac"), &["title=Same", "artist=Alpha", "album=First"], &[]);
+        for i in 1..30 {
+            std::fs::copy(m.join("x/0.flac"), m.join(format!("x/{i}.flac"))).unwrap();
+        }
+    })
+    .await;
+    let http = reqwest::Client::builder().cookie_store(true).build().unwrap();
+    let post = |path: String, body: Value| {
+        let r = http.post(format!("{}/admin/api/{path}", s.base)).header("X-Conductor", "1").json(&body);
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    let seem_gone = || async {
+        let st: Value = http.get(format!("{}/admin/api/status", s.base)).send().await.unwrap().json().await.unwrap();
+        st["libraries"][0]["seemGone"].clone()
+    };
+    let lib = s.st.libs[0].0;
+    let gone = |i: usize| std::fs::rename(s.music.join(format!("x/{i}.flac")), s.music.with_file_name(format!("{i}.flac"))).unwrap();
+    assert_eq!(post("login".into(), serde_json::json!({ "username": USER, "password": PASS })).await, 200);
+    assert_eq!((seem_gone().await, post(format!("libraries/{lib}/gone"), serde_json::json!({ "songs": 0 })).await), (Value::Null, 409));
+
+    // sixteen of thirty: left alone, scan after scan, and Podium says so
+    (0..16).for_each(gone);
+    for full in [false, true] {
+        let rep = s.scan(full).await;
+        assert_eq!((rep.missing, rep.skipped_missing_guard), (0, true), "{rep:?}");
+    }
+    assert_eq!(seem_gone().await, serde_json::json!({ "songs": 16, "of": 30 }));
+
+    // it's said of those sixteen: when more are gone by the time of the scan (the drive drops), none goes
+    assert_eq!(post(format!("libraries/{lib}/gone"), serde_json::json!({ "songs": 30 })).await, 409, "another number than the one shown");
+    assert!(s.st.scan.say_gone(lib, 16));
+    (16..18).for_each(gone);
+    let rep = s.scan(false).await;
+    assert_eq!((rep.missing, rep.skipped_missing_guard), (0, true), "{rep:?}");
+    assert_eq!(seem_gone().await["songs"], 18);
+    // (nor is it remembered for later)
+    assert!(s.scan(false).await.skipped_missing_guard);
+
+    assert_eq!(post(format!("libraries/{lib}/gone"), serde_json::json!({ "songs": 18 })).await, 200);
+    for _ in 0..100 {
+        if s.songs().await.len() == 12 && seem_gone().await.is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!((s.songs().await.len(), seem_gone().await), (12, Value::Null));
+}

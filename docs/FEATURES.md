@@ -15,7 +15,8 @@ The detailed list. The [README](../README.md) has the short version.
   takes milliseconds.
 - **Drive guard**: a music folder that's gone, empty, or missing its sentinel file counts as *not connected*.
   Then nothing is scanned or marked missing, browsing keeps working from the database, and streams answer at once
-  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone.
+  with "the music drive isn't connected". A scan that would suddenly lose more than half the songs leaves them alone,
+  until an admin says in Podium (Status, Music folders) that they were deleted. Songs in a folder that can't be read stay.
   A file the drive gives an error for keeps what's known of it, and is read at the next scan.
   The server rescans as soon as the folder is back.
 - **Subsonic API** (`/rest/<method>`, JSON and XML, GET and form POST): `ping`, `getLicense`,
