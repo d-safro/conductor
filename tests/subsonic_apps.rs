@@ -255,6 +255,46 @@ async fn smart_rules_match_in_any_case_in_any_alphabet() {
 }
 
 #[tokio::test]
+async fn artist_and_album_info_as_xml_apps_read_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |c| {
+        c.info_online = true;
+        c.info_lang = "en".into();
+        for u in [&mut c.musicbrainz_url, &mut c.wikidata_url, &mut c.wikipedia_url, &mut c.coverart_url] {
+            *u = "http://127.0.0.1:9".into();
+        }
+    })
+    .await;
+    // what was looked up before
+    for (kind, key, v) in [
+        ("wiki_artist", "en|alpha", json!({ "text": "Rock & roll.", "url": "http://w/a", "image": "http://pics/a.jpg", "mbid": "mb1" })),
+        ("wiki_album", "en|alpha|first", json!({ "text": "An album.", "url": "http://w/b", "mbid": "rg1", "images": { "small": "http://pics/s.jpg" } })),
+    ] {
+        sqlx::query("INSERT INTO catalog_cache (kind, key, value, at) VALUES (?, ?, ?, ?)")
+            .bind(kind)
+            .bind(key)
+            .bind(v.to_string())
+            .bind(db::now())
+            .execute(&s.st.db)
+            .await
+            .unwrap();
+    }
+    let (artist, album): (String, String) = sqlx::query_as("SELECT artist_id, album_id FROM track").fetch_one(&s.st.db).await.unwrap();
+    for (method, id, want) in [
+        ("getArtistInfo2", &artist, vec!["<biography>Rock &amp;", "<musicBrainzId>mb1</musicBrainzId>", "<largeImageUrl>http://pics/a.jpg</largeImageUrl>"]),
+        ("getArtistInfo", &artist, vec!["<artistInfo>", "<biography>Rock &amp;"]),
+        ("getAlbumInfo2", &album, vec!["<notes>An album.", "<smallImageUrl>http://pics/s.jpg</smallImageUrl>"]),
+    ] {
+        let xml = s.text(method, &[("u", "boss"), ("p", "boss pass"), ("id", id)]).await;
+        for w in want {
+            assert!(xml.contains(w), "{method}: no {w} in {xml}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn sounds_like_fills_up_from_your_own_library() {
     if !have_ffmpeg() {
         return;

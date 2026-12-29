@@ -698,8 +698,11 @@ fn render(fmt: Fmt, r: Result<Reply, ApiError>) -> Response {
     }
 }
 
-/// Subsonic XML from the JSON shape: scalars become attributes, objects and arrays child elements,
-/// and a "value" field becomes the element's text.
+/// The answers whose plain values are child elements in Subsonic's XML too (`<biography>`, `<notes>`…).
+const XML_ELEMENTS: &[&str] = &["artistInfo", "artistInfo2", "albumInfo"];
+
+/// Subsonic XML from the JSON shape: scalars become attributes (but in `XML_ELEMENTS`), objects and arrays child
+/// elements, and a "value" field becomes the element's text.
 fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: bool) {
     out.push('<');
     out.push_str(name);
@@ -707,6 +710,7 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
         out.push_str(r#" xmlns="http://subsonic.org/restapi""#);
     }
     let mut text = None;
+    let mut elements = String::new();
     for (k, v) in obj {
         match v {
             Value::String(_) | Value::Number(_) | Value::Bool(_) => {
@@ -716,6 +720,8 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
                 };
                 if k == "value" {
                     text = Some(s);
+                } else if XML_ELEMENTS.contains(&name) {
+                    elements.push_str(&format!("<{k}>{}</{k}>", xml_escape(&s)));
                 } else {
                     out.push_str(&format!(" {k}=\"{}\"", xml_escape(&s)));
                 }
@@ -727,6 +733,7 @@ fn xml_element(out: &mut String, name: &str, obj: &Map<String, Value>, root: boo
     if let Some(t) = text {
         out.push_str(&xml_escape(&t));
     }
+    out.push_str(&elements);
     for (k, v) in obj {
         match v {
             Value::Object(o) => xml_element(out, k, o, false),
