@@ -789,31 +789,44 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
         if let Some(owner) = owner.filter(|o| *o != user) {
             crate::shelf::add_and_tell(st, &owner, &[local.to_string()]).await?;
         }
+        // all of it or nothing: one part that can't be written is written later with the rest, and a heart that was
+        // there meanwhile, and taken off, would be back. (No row: it's not wanted any more, or another call did it)
+        let mut tx = st.db.begin().await?;
+        let now_done = sqlx::query("UPDATE request_want SET done = 1 WHERE key = ? AND user_id = ? AND playlist_id = ? AND done = 0")
+            .bind(key)
+            .bind(&user)
+            .bind(&pid)
+            .execute(&mut *tx)
+            .await?;
+        if now_done.rows_affected() == 0 {
+            continue;
+        }
         if album {
             // you hearted its album: the heart goes on the album the song landed on, not on the song
-            let al: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(local).fetch_optional(&st.db).await?;
+            let al: Option<String> = sqlx::query_scalar("SELECT album_id FROM track WHERE id = ?").bind(local).fetch_optional(&mut *tx).await?;
             if let Some(al) = al.filter(|a| !a.is_empty()) {
                 sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'album', ?)")
                     .bind(&user)
                     .bind(&al)
-                    .execute(&st.db)
+                    .execute(&mut *tx)
                     .await?;
                 sqlx::query("UPDATE annotation SET starred_at = COALESCE(starred_at, ?) WHERE user_id = ? AND item_kind = 'album' AND item_id = ?")
-                    .bind(now()).bind(&user).bind(&al).execute(&st.db).await?;
+                    .bind(now()).bind(&user).bind(&al).execute(&mut *tx).await?;
             }
         }
         if star {
             sqlx::query("INSERT OR IGNORE INTO annotation (user_id, item_kind, item_id) VALUES (?, 'track', ?)")
                 .bind(&user)
                 .bind(local)
-                .execute(&st.db)
+                .execute(&mut *tx)
                 .await?;
             sqlx::query("UPDATE annotation SET starred_at = COALESCE(starred_at, ?) WHERE user_id = ? AND item_kind = 'track' AND item_id = ?")
-                .bind(liked_at.unwrap_or_else(now)).bind(&user).bind(local).execute(&st.db).await?;
+                .bind(liked_at.unwrap_or_else(now)).bind(&user).bind(local).execute(&mut *tx).await?;
             // (a heart from Spotify's Liked Songs: taken off here, the next sync doesn't put it back)
             sqlx::query("INSERT OR IGNORE INTO spotify_heart (user_id, track_id) SELECT ?, ? FROM playlist WHERE id = ? AND comment = ?")
-                .bind(&user).bind(local).bind(&pid).bind(crate::spotify::MARK).execute(&st.db).await?;
+                .bind(&user).bind(local).bind(&pid).bind(crate::spotify::MARK).execute(&mut *tx).await?;
         }
+        let mut joined = false;
         if !pid.is_empty() {
             // at the end, in one statement: the playlist may be written at the same time (a discovery list being
             // filled, an app's change), and a place worked out first could be taken by then
@@ -825,28 +838,26 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
             )
             .bind(&pid)
             .bind(local)
-            .execute(&st.db)
+            .execute(&mut *tx)
             .await?;
-            if added.rows_affected() > 0 {
-                // a playlist read from a link: to its place there, not the end
-                if let Err(e) = crate::import::apply::place_arrived(st, &pid, key, local).await {
-                    tracing::warn!(playlist = %pid, "an arrived song wasn't put in its place: {e:#}");
-                }
-                sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&st.db).await?;
-                // the playlist's owner hears (a friend's song in a shared playlist is still the owner's playlist)
-                let owner: Option<String> =
-                    sqlx::query_scalar("SELECT owner_id FROM playlist WHERE id = ?").bind(&pid).fetch_optional(&st.db).await?;
-                if let Some(owner) = owner {
-                    st.live.playlist_changed(&owner, &pid, false);
-                }
+            joined = added.rows_affected() > 0;
+            if joined {
+                sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(&pid).execute(&mut *tx).await?;
             }
         }
-        sqlx::query("UPDATE request_want SET done = 1 WHERE key = ? AND user_id = ? AND playlist_id = ?")
-            .bind(key)
-            .bind(&user)
-            .bind(&pid)
-            .execute(&st.db)
-            .await?;
+        tx.commit().await?;
+        if joined {
+            // a playlist read from a link: to its place there, not the end
+            if let Err(e) = crate::import::apply::place_arrived(st, &pid, key, local).await {
+                tracing::warn!(playlist = %pid, "an arrived song wasn't put in its place: {e:#}");
+            }
+            // the playlist's owner hears (a friend's song in a shared playlist is still the owner's playlist)
+            let owner: Option<String> =
+                sqlx::query_scalar("SELECT owner_id FROM playlist WHERE id = ?").bind(&pid).fetch_optional(&st.db).await?;
+            if let Some(owner) = owner {
+                st.live.playlist_changed(&owner, &pid, false);
+            }
+        }
     }
     Ok(())
 }

@@ -832,3 +832,34 @@ async fn a_heart_that_couldnt_be_written_is_written_later() {
     until("it's in the playlist", async || s.db("SELECT COUNT(*) FROM playlist_entry").await == "1").await;
     until("all is done", async || s.db("SELECT COUNT(*) FROM request_want WHERE done = 0").await == "0").await;
 }
+
+#[tokio::test]
+async fn a_heart_taken_off_isnt_put_back() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    let me = s.db("SELECT id FROM user").await;
+    let pid = s.ok("createPlaylist", &[("name", "Mine")]).await["playlist"]["id"].as_str().unwrap().to_string();
+    tone(&s.music.join("Songs/Beta/Beta - Song90.flac"));
+    s.ask(90, 1).await;
+    s.run(&format!("UPDATE request SET status = 'done', rel = 'Songs/Beta/Beta - Song90.flac', arrived_at = {}", db::now())).await;
+    s.run(&format!("INSERT INTO request_want (key, user_id, star, playlist_id) VALUES ('dz-t-90', '{me}', 1, '{pid}')")).await;
+    // its heart can be written, and what comes after it can't
+    s.run("CREATE TRIGGER full BEFORE INSERT ON playlist_entry BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END").await;
+    s.work();
+    until("it's in the library", async || s.db("SELECT local_id FROM request").await != "NULL").await;
+    secs(1).await;
+    let hearts = "SELECT COUNT(*) FROM annotation WHERE starred_at IS NOT NULL";
+    if s.db(hearts).await == "1" {
+        let song = s.db("SELECT local_id FROM request").await;
+        s.ok("unstar", &[("id", &song)]).await;
+        secs(2).await;
+        assert_eq!(s.db(hearts).await, "0", "the heart is back though it was taken off");
+    }
+    // written later, it's all there at once
+    s.run("DROP TRIGGER full").await;
+    until("all is done", async || s.db("SELECT COUNT(*) FROM request_want WHERE done = 0").await == "0").await;
+    assert_eq!((s.db(hearts).await, s.db("SELECT COUNT(*) FROM playlist_entry").await), ("1".into(), "1".into()));
+}
