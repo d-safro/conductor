@@ -44,6 +44,7 @@ pub fn is_audio(ext: &str) -> bool {
     AUDIO.contains(&ext)
 }
 
+#[derive(Clone)]
 pub struct Slskd {
     base: String,
     key: String,
@@ -331,6 +332,9 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .bind(&r.key)
         .execute(&st.db)
         .await?;
+    if wanted(st, &r.key).await?.is_none() {
+        return Ok((false, "no longer asked for".into())); // (cancelled while it was searched)
+    }
     let mut tried = tried;
     for (_, user, f) in cands.iter().take(5) {
         if crate::vpn::paused(st) {
@@ -343,7 +347,7 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
             continue;
         }
         let file = f["filename"].as_str().unwrap_or("").to_string();
-        sqlx::query(
+        let kept = sqlx::query(
             "UPDATE request SET status = 'queued', slsk_user = ?, slsk_file = ?, since = ?, tried_json = ?, same_album = ?, source = 'soulseek'
              WHERE key = ?",
         )
@@ -355,6 +359,10 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .bind(&r.key)
         .execute(&st.db)
         .await?;
+        if kept.rows_affected() == 0 {
+            stop(st, [(user.clone(), file)]);
+            return Ok((false, "no longer asked for".into()));
+        }
         return Ok((true, format!("{user}: {}", file.replace('\\', "/").rsplit('/').next().unwrap_or(""))));
     }
     let found = r.found || !cands.is_empty() || !tried.is_empty(); // it exists; the people sharing it just didn't send it yet
@@ -368,6 +376,63 @@ async fn find_and_queue(st: &AppState, sl: &Slskd, r: &Req) -> Result<(bool, Str
         .execute(&st.db)
         .await?;
     Ok((false, if cands.is_empty() { "not found".into() } else { "found, but nobody reachable right now (will retry)".into() }))
+}
+
+/// The song, if it's still asked for and not on its way: a round takes minutes, and it can be cancelled, unhearted,
+/// set aside or given a file by hand meanwhile (or hearted, and is then filed in Songs/ and not on trial).
+async fn wanted(st: &AppState, key: &str) -> Result<Option<Req>> {
+    Ok(sqlx::query_as("SELECT * FROM request WHERE key = ? AND local_id IS NULL AND status IN ('retry', 'notfound')")
+        .bind(key)
+        .fetch_optional(&st.db)
+        .await?)
+}
+
+/// The Soulseek download (the person, their file) that brings this song and no other, if one is under way.
+pub(crate) async fn on_its_way(db: impl sqlx::SqliteExecutor<'_>, key: &str) -> Option<(String, String)> {
+    sqlx::query_as(
+        "SELECT slsk_user, slsk_file FROM request r WHERE key = ? AND status = 'queued' AND slsk_user IS NOT NULL AND slsk_file IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM request o WHERE o.key != r.key
+                AND ((o.status = 'queued' AND o.slsk_user = r.slsk_user AND o.slsk_file = r.slsk_file)
+                  OR (o.status = 'upgrading' AND o.up_user = r.slsk_user AND o.up_file = r.slsk_file)))",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Stop these Soulseek downloads: nobody waits for them any more. (In the background: slskd may take a moment.)
+pub(crate) fn stop(st: &AppState, downloads: impl IntoIterator<Item = (String, String)>) {
+    let downloads: Vec<_> = downloads.into_iter().collect();
+    let Some(sl) = super::requests::slskd(st).filter(|_| !downloads.is_empty() && !st.cfg.read_only) else { return };
+    tokio::spawn(async move {
+        let transfers = sl.get("/transfers/downloads").await.unwrap_or(Value::Null);
+        for u in transfers.as_array().into_iter().flatten() {
+            let user = u["username"].as_str().unwrap_or("");
+            for f in u["directories"].as_array().into_iter().flatten().flat_map(|d| d["files"].as_array().into_iter().flatten()) {
+                let ours = downloads.iter().any(|(who, file)| who == user && f["filename"] == file.as_str());
+                if ours && !f["state"].as_str().unwrap_or("").contains("Succeeded") {
+                    off_the_list(&sl, user, f).await;
+                }
+            }
+        }
+    });
+}
+
+/// Take a download that's over, or not wanted any more, off slskd's list (which keeps each until it's told), stopping
+/// it if it's still under way. slskd only stops such a one, and lets go of it once it has stopped: it's told again a
+/// moment later.
+pub(crate) async fn off_the_list(sl: &Slskd, user: &str, f: &Value) {
+    let path = format!("/transfers/downloads/{}/{}?remove=true", urlencode(user), urlencode(f["id"].as_str().unwrap_or("")));
+    let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
+    if !f["state"].as_str().unwrap_or("").contains("Completed") {
+        let sl = sl.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = sl.call(reqwest::Method::DELETE, &path, None).await;
+        });
+    }
 }
 
 pub(crate) fn urlencode(s: &str) -> String {
@@ -521,8 +586,15 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
                         }
                         continue;
                     };
+                    // (as it is now: it may have been cancelled, or hearted, since this look began)
+                    let now_asked: Option<Req> = sqlx::query_as("SELECT * FROM request WHERE key = ? AND slsk_file = ? AND local_id IS NULL")
+                        .bind(&r.key)
+                        .bind(file)
+                        .fetch_optional(&st.db)
+                        .await?;
+                    let Some(r) = now_asked else { continue };
                     tag_into_album(st, &r.key, &src).await;
-                    match file_it(st, r, &src).await {
+                    match file_it(st, &r, &src).await {
                         Ok(rel) => {
                             sqlx::query("UPDATE request SET status = 'done', rel = ?, arrived_at = ? WHERE key = ?")
                                 .bind(&rel)
@@ -548,9 +620,7 @@ async fn check_transfers(st: &AppState, sl: &Slskd) -> Result<usize> {
                         .bind(&r.key)
                         .execute(&st.db)
                         .await?;
-                    if !state.contains("Completed") {
-                        let _ = sl.call(reqwest::Method::DELETE, &remove, None).await;
-                    }
+                    off_the_list(sl, user, f).await;
                 }
             }
         }
@@ -779,8 +849,19 @@ pub async fn apply_wants_of(st: &AppState, key: &str, local: &str, only: Option<
 
 /// Filed songs: scan, find them in the library, apply what was asked. One whose file is gone, or that a scan
 /// still doesn't see an hour after it was filed, is given up on (shown as not found; asking again looks again),
-/// so it doesn't make a scan every round.
+/// so it doesn't make a scan every round. What couldn't be applied (the disk full, the database busy) is tried again
+/// every round.
 async fn adopt(st: &AppState) -> Result<()> {
+    let late: Vec<(String, String)> = sqlx::query_as(
+        "SELECT r.key, r.local_id FROM request r JOIN track t ON t.id = r.local_id
+         WHERE r.status = 'done' AND t.missing_since IS NULL
+           AND EXISTS (SELECT 1 FROM request_want w JOIN user u ON u.id = w.user_id WHERE w.key = r.key AND w.done = 0)",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for (key, id) in late {
+        wants_or_later(st, &key, &id).await;
+    }
     let done: Vec<(String, String, Option<i64>)> =
         sqlx::query_as("SELECT key, rel, arrived_at FROM request WHERE status = 'done' AND local_id IS NULL AND rel IS NOT NULL")
             .fetch_all(&st.db)
@@ -814,16 +895,24 @@ async fn adopt(st: &AppState) -> Result<()> {
                 .fetch_optional(&st.db)
                 .await?;
         if let Some(id) = local {
-            sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(&key).execute(&st.db).await?;
-            // fetched only for accounts with their own library: it's theirs, not the shared library's
+            // fetched only for accounts with their own library: it's theirs, not the shared library's (said first: once
+            // `local_id` is there, nothing looks at this again)
             crate::shelf::arrived(st, &key, &id).await?;
-            apply_wants(st, &key, &id).await?;
+            sqlx::query("UPDATE request SET local_id = ? WHERE key = ?").bind(&id).bind(&key).execute(&st.db).await?;
+            wants_or_later(st, &key, &id).await;
         } else if now() - at.unwrap_or(0) > 3600 {
             give_up(st, &key, "the scan doesn't see its file").await?;
         }
     }
     st.catalog.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// `apply_wants`; what fails now is done in a later round (`adopt`), and doesn't keep the other songs waiting.
+async fn wants_or_later(st: &AppState, key: &str, local: &str) {
+    if let Err(e) = apply_wants(st, key, local).await {
+        warn!(key, "what was asked for an arrived song (a heart, a playlist) isn't written yet, tried again soon: {e:#}");
+    }
 }
 
 async fn give_up(st: &AppState, key: &str, why: &str) -> Result<()> {
@@ -928,6 +1017,32 @@ async fn fresh_downloads(st: &AppState) -> bool {
         .is_ok_and(|n| n > 0)
 }
 
+/// The songs a round looks for: those whose turn it is now (`Req::due_at`) at Soulseek (`soul`: it can be asked) or
+/// at one of `direct`, fifty for each. One that waits for another try takes nobody's place, and one nobody has
+/// looked for yet comes before one looked for again; among those, and in the round, the last one asked for comes
+/// first (that's what someone is waiting for), and the ones Soulseek gave up on after the rest.
+async fn due(st: &AppState, soul: bool, direct: &[Source]) -> Result<Vec<Req>> {
+    let sql = format!(
+        "SELECT * FROM request WHERE key IN (
+             SELECT key FROM request WHERE ?1 AND status = 'retry'
+                AND ?4 - last_search >= CASE WHEN searches = 0 THEN 0 ELSE MIN(1800 * MAX(searches - 1, 1), 14400) END
+              ORDER BY last_search > 0, asked_at DESC LIMIT 50)
+           OR key IN (
+             SELECT key FROM request WHERE (status = 'retry' OR (status = 'notfound' AND local_id IS NULL))
+                AND ((?2 AND youtube_tries < {DIRECT_TRIES} AND ?4 - youtube_at >= MIN(1800 * youtube_tries, 14400))
+                  OR (?3 AND tidal_tries < {DIRECT_TRIES} AND ?4 - tidal_at >= MIN(1800 * tidal_tries, 14400)))
+              ORDER BY NOT ((?2 AND youtube_tries = 0) OR (?3 AND tidal_tries = 0)), status = 'notfound', asked_at DESC LIMIT 50)
+         ORDER BY status = 'notfound', asked_at DESC"
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(soul)
+        .bind(direct.contains(&Source::YouTube))
+        .bind(direct.contains(&Source::Tidal))
+        .bind(now())
+        .fetch_all(&st.db)
+        .await?)
+}
+
 async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()> {
     if let Err(e) = super::trial::tick(st).await {
         warn!("songs on trial: {e:#}");
@@ -950,23 +1065,8 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
     }
     let began = now();
     let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
-    // songs asked for most recently first (that's what someone is waiting for)
-    let mut waiting: Vec<Req> =
-        sqlx::query_as("SELECT * FROM request WHERE status = 'retry' ORDER BY asked_at DESC LIMIT 50").fetch_all(&st.db).await?;
-    if !direct.is_empty() {
-        // and the ones Soulseek gave up on, that YouTube Music or TIDAL haven't answered about yet
-        let more: Vec<Req> = sqlx::query_as(
-            "SELECT * FROM request WHERE status = 'notfound' AND local_id IS NULL AND ((?1 AND youtube_tries < ?3) OR (?2 AND tidal_tries < ?3))
-             ORDER BY asked_at DESC LIMIT 50",
-        )
-        .bind(direct.contains(&Source::YouTube))
-        .bind(direct.contains(&Source::Tidal))
-        .bind(DIRECT_TRIES)
-        .fetch_all(&st.db)
-        .await?;
-        waiting.extend(more);
-    }
     let mut soul_left = if soulseek.is_some() && !no_folder(st) { (IN_FLIGHT - in_flight).max(0) } else { 0 };
+    let waiting = due(st, soul_left > 0, &direct).await?;
     let mut direct_left = DIRECT_A_ROUND;
     let mut idle = in_flight == 0;
     let mut seen: HashSet<String> = waiting.iter().map(|r| r.key.clone()).collect();
@@ -1024,6 +1124,8 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
     let mut failed = None;
     let mut here = false;
     for s in order {
+        // (as it is now: this may have waited for its turn, or for the place before)
+        let Some(r) = &wanted(st, &r.key).await? else { return Ok(()) };
         if *s == Source::Soulseek {
             let Some(sl) = soulseek else { continue };
             match find_and_queue(st, sl, r).await {
@@ -1041,7 +1143,10 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
         } else if ask.contains(s) && sources::held(st).is_none() {
             // (asked again: the VPN can go down during a round)
             let got = match sources::fetch(st, *s, r).await {
-                Ok(Some(got)) => arrived(st, r, *s, got).await.map(Some),
+                Ok(Some(got)) => match arrived(st, r, *s, got).await {
+                    Ok(None) => return Ok(()),
+                    filed => filed,
+                },
                 other => other.map(|_| None),
             };
             let tries = match got {
@@ -1093,8 +1198,14 @@ async fn get(st: &AppState, soulseek: Option<&Slskd>, ask: &[Source], order: &[S
     }
 }
 
-/// A song YouTube Music or TIDAL gave: filed like any download. Returns where.
-async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result<String> {
+/// A song YouTube Music or TIDAL gave: filed like any download. Returns where. None: it isn't, nobody asks for it any
+/// more.
+async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result<Option<String>> {
+    let Some(r) = &wanted(st, &r.key).await? else {
+        info!(song = %r.title, "{}: no longer asked for", s.name());
+        let _ = tokio::fs::remove_dir_all(&got.work).await;
+        return Ok(None);
+    };
     tag_into_album(st, &r.key, &got.file).await;
     let filed = file_it(st, r, &got.file).await;
     let _ = tokio::fs::remove_dir_all(&got.work).await;
@@ -1113,7 +1224,7 @@ async fn arrived(st: &AppState, r: &Req, s: Source, got: sources::Got) -> Result
     .execute(&st.db)
     .await?;
     st.acquire_wake.notify_one(); // the next round adopts it (scan, hearts, playlists) without waiting
-    Ok(rel)
+    Ok(Some(rel))
 }
 
 // ───────────── upgrades ─────────────
@@ -1234,9 +1345,7 @@ async fn upgrade_transfer(st: &AppState, sl: &Slskd, u: &Upgrade, f: &Value) -> 
         || (now() - u.up_since.unwrap_or(0) > 6 * 3600 && state.contains("Queued"))
     {
         upgrade_over(st, &u.req.key, "the download didn't come").await?;
-        if !state.contains("Completed") {
-            let _ = sl.call(reqwest::Method::DELETE, &remove, None).await;
-        }
+        off_the_list(sl, &user, f).await;
     }
     Ok(())
 }
