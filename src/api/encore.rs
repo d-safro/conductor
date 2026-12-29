@@ -726,6 +726,12 @@ pub async fn jam_start(c: &Ctx) -> Result<Reply, ApiError> {
             // about the Jam this device has, not a new start: it isn't taken back from the device it went on on
             jam_on(&mut g, c, t).ok_or_else(jam_gone)?;
         }
+        // an app that doesn't say which device it is asks just this also when it's opened again with an Ensemble it once
+        // had: it doesn't take one from a device that has it on
+        let on = |j: &live::Jam| !["", SOME_DEVICE].contains(&j.host_device.as_str()) && now_ms() - j.seen_ms < live::JAM_ONLINE_SECS * 1000;
+        if device == SOME_DEVICE && g.jams.values().any(|j| j.owner_id == c.user.id && on(j)) {
+            return Err(ApiError::new(0, "Your Ensemble is on on another of your devices. End it there first, or update Encore here."));
+        }
         let existing = g.jams.values().find(|j| j.owner_id == c.user.id).map(|j| j.token.clone()); // one Jam per account
         let token = existing.unwrap_or_else(|| format!("{}{}", db::random_id(), &db::random_id()[..8]));
         let j = g.jams.entry(token.clone()).or_insert_with(|| live::Jam {
@@ -802,7 +808,7 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         let at = play.get("at").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(now);
         play.insert("at".into(), at.min(now + 250).into());
     }
-    let turned = {
+    let save = {
         let mut g = c.st.live.lock();
         let Some(j) = jam_on(&mut g, c, token) else { return Err(jam_gone()) };
         j.seen_ms = now;
@@ -826,15 +832,15 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         }
         // said again with every state, so a server that restarted (and kept the Jam, not this) knows
         let listen = state.get("listen").and_then(Value::as_bool).unwrap_or(j.listen);
-        let turned = listen != j.listen;
+        let save = listen != j.listen || now - j.saved_ms >= crate::jam::SAVE_EVERY_MS;
         j.listen = listen;
         j.state = state;
         j.allow_streams();
         j.rev += 1;
-        turned
+        save
     };
     c.st.live.bump(); // the guests' live streams send it on at once
-    if turned {
+    if save {
         crate::jam::save(&c.st).await;
     }
     ok(json!({ "jam": { "now": now } }))

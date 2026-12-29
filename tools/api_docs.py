@@ -42,7 +42,8 @@ EXTENSIONS = {
                      "`id`: the device (as in deviceHello), said with every call about the Jam except jamTime. An "
                      "account has one Jam: started on another of its devices, it goes on there with the same link, "
                      "and the device it was on gets error 70. `token`: about the Jam this device has; it never takes "
-                     "one over (error 70 if it's over here)."),
+                     "one over (error 70 if it's over here). Without `id`, it's refused while a device that said its own has "
+                     "it on."),
                     ("jamTime", "The server's clock (`now`, ms), for the playhead. Asked a few times; the answer "
                      "that came back fastest is the one to keep (half its round trip is the most it's wrong by)."),
                     ("jamState", "The host's queue and position, sent for the guests. For listening along it "

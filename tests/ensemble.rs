@@ -273,6 +273,22 @@ async fn friends_may_still_listen_after_the_server_restarts() {
 }
 
 #[tokio::test]
+async fn an_ensemble_on_since_yesterday_is_still_there_after_a_restart() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let tok = s.ensemble().await;
+    let hours = 13 * 3600 * 1000;
+    sqlx::query("UPDATE jam SET seen_at = seen_at - ?").bind(hours).execute(&s.st.db).await.unwrap();
+    s.st.live.lock().jams.get_mut(&tok).unwrap().saved_ms -= hours;
+    s.says(&tok, json!({"listen": true, "queue": []})).await; // its host is there all the time
+    s.st.live.lock().jams.clear();
+    conductor::jam::load(&s.st).await;
+    assert_eq!(s.guest(&format!("{tok}/state?g=g1")).await.0, 200, "the server forgot an Ensemble that was going on");
+}
+
+#[tokio::test]
 async fn an_ensemble_started_on_another_device_goes_on_there_only() {
     if !have_ffmpeg() {
         return;
@@ -314,7 +330,14 @@ async fn an_ensemble_started_on_another_device_goes_on_there_only() {
     assert_eq!(poll(PHONE).await["error"]["code"], 70);
     assert_eq!(start(&[("id", DESKTOP), ("token", &tok)]).await["jam"]["token"], tok.as_str());
 
-    // an app from before they said which device they are takes it over like any other, and can be taken over from
+    // an app from before they said which device they are asks the same when it's only opened again as when it starts
+    // one: it doesn't take one that's going on elsewhere
+    let r = start(&[]).await;
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("another of your devices")), "{r}");
+    assert_eq!(poll("").await["error"]["code"], 70);
+    assert_eq!(songs(&poll(DESKTOP).await), Some(0), "opening an old app ended the desktop's Ensemble");
+    // one whose app is gone it takes over like any other, and it can be taken over from
+    s.st.live.lock().jams.values_mut().for_each(|j| j.seen_ms -= 61_000);
     assert_eq!(start(&[]).await["jam"]["token"], tok.as_str());
     assert_eq!((songs(&poll(DESKTOP).await), songs(&poll("").await)), (None, Some(0)));
     assert_eq!(start(&[("id", DESKTOP)]).await["jam"]["token"], tok.as_str());
