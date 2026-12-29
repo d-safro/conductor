@@ -230,3 +230,26 @@ async fn a_replaced_cover_is_shown_after_a_scan() {
     s.scan().await;
     assert_eq!(colours(&s).await, ["other"; 3]);
 }
+
+/// With the data disk full, a cover's copy was kept as an empty file, and that was sent from then on.
+#[tokio::test]
+async fn an_empty_cover_in_the_cache_isnt_sent() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let make = |m: &Path| {
+        noise(&m.join("a/Song.flac"), 1, &[]);
+        picture(&m.join("a/cover.jpg"), [255, 0, 0]);
+    };
+    let s = Server::start(make, |_| {}).await;
+    let (song, _) = s.song("Song").await;
+    let ask = [("id", song.as_str()), ("size", "200")];
+    assert_eq!(colour(&s.get("getCoverArt", &ask, &[]).await), "red");
+    let kept = s.st.cfg.cache_dir().join("covers").join(format!("{song}_200.jpg"));
+    let time = std::fs::metadata(&kept).unwrap().modified().unwrap();
+    std::fs::File::create(&kept).unwrap().set_modified(time).unwrap();
+    assert_eq!(colour(&s.get("getCoverArt", &ask, &[]).await), "red");
+    // whole again, and nothing half written beside it
+    assert_eq!(image::load_from_memory(&std::fs::read(&kept).unwrap()).unwrap().width(), 200);
+    assert_eq!(std::fs::read_dir(kept.parent().unwrap()).unwrap().count(), 1);
+}

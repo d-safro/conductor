@@ -410,6 +410,7 @@ pub async fn cover_for(st: &AppState, id: &str, size: Option<u32>) -> Result<Opt
     let mut kept = None;
     if let Some(p) = &cache
         && let Ok(b) = tokio::fs::read(p).await
+        && !b.is_empty()
     {
         if tokio::fs::metadata(p).await.and_then(|m| m.modified()).is_ok_and(|t| t == made) {
             return Ok(Some(b));
@@ -444,13 +445,23 @@ fn made_at(stamp: i64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(315_532_800 + stamp.rem_euclid(800_000_000) as u64 * 2)
 }
 
-/// A cover put in the cache.
+/// A cover put in the cache, whole or not at all. (With the disk full, an empty file was kept and sent from then on.)
 fn keep_cover(to: &Path, b: &[u8], made: std::time::SystemTime) -> std::io::Result<()> {
+    use std::io::Write as _;
     if let Some(d) = to.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(to, b)?;
-    std::fs::File::options().append(true).open(to)?.set_modified(made)
+    let part = to.with_extension(format!("{}.part", crate::db::random_id()));
+    let write = || {
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(b)?;
+        f.set_modified(made)?;
+        drop(f);
+        std::fs::rename(&part, to)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
 }
 
 /// A picture at most `size` pixels on a side, as a JPEG; as it is without a size. None when it isn't a picture (or one
