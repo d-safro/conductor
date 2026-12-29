@@ -1193,6 +1193,24 @@ mod docs_tests {
         assert!(missing.is_empty(), "add these to docs/CONFIG.md: {missing:?}");
     }
 
+    /// Podium shows the reference's defaults: `listen` there said 0.0.0.0, and "Default" cut every other device off.
+    #[test]
+    fn the_reference_has_the_real_defaults() {
+        use super::Config;
+        let real = format!("{:?}", Config::default());
+        let mut wrong = vec![];
+        for row in include_str!("../docs/CONFIG.md").lines().filter_map(|l| l.strip_prefix("| `")) {
+            let cells: Vec<&str> = row.splitn(3, " | ").collect();
+            // ("(not set)" and "see below" aren't values)
+            let Some(Ok(t)) = cells.get(1).map(|d| toml::from_str::<toml::Table>(&format!("{} = {d}", cells[0].trim_end_matches('`')))) else { continue };
+            match toml::Value::Table(t).try_into::<Config>() {
+                Ok(c) if format!("{c:?}") == real => {}
+                _ => wrong.push(cells[..2].join(" = ")),
+            }
+        }
+        assert!(wrong.is_empty(), "not the defaults: {wrong:?}");
+    }
+
     #[test]
     fn every_environment_name_read_here_is_listed() {
         let s = include_str!("config.rs");

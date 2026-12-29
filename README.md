@@ -135,6 +135,8 @@ By hand instead: `cp config.example.toml config.toml`, set your music folder, th
 `CONDUCTOR_PASSWORD='…' conductor --config config.toml user add me --admin` and `conductor --config config.toml`.
 
 Or with the environment only: `CONDUCTOR_MUSIC=/path/to/music CONDUCTOR_ADMIN_USER=me CONDUCTOR_ADMIN_PASSWORD=… conductor`.
+Without `listen` it answers on this computer only: for your phone and other devices, set `listen = "0.0.0.0:4533"` (or
+`CONDUCTOR_LISTEN=0.0.0.0:4533`).
 
 Other commands: `scan [--full]`, `user passwd NAME`, `apikey NAME [LABEL]` (prints a new API key),
 `backup [FILE]`, `restore FILE [--force]`, `setup link` (the one-time link for making the first admin) and `health`

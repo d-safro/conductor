@@ -6,6 +6,7 @@
 # Default: ~/.local/share/conductor (Linux), %ProgramData%\conductor (Windows).
 # data_dir = "/var/lib/conductor"
 
+# this computer only (also when it isn't set); "0.0.0.0:4533": every device on your network, your phone too
 listen = "127.0.0.1:4533"
 # Reverse proxies believed about who they ask for (X-Forwarded-For), besides one on this computer. In Docker, the
 # bridge's gateway, where a proxy on the same computer arrives from (publish the port on 127.0.0.1 only then).

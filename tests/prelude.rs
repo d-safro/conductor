@@ -412,6 +412,22 @@ async fn the_music_step_again_keeps_the_folders_names() {
     assert_eq!(libs()[0], ("Main".to_string(), new, Some(4)));
 }
 
+/// Without `listen` Conductor answers on this computer only: setup says so, and never opens it to the network by itself.
+#[tokio::test]
+async fn no_address_set_is_this_computer_only() {
+    let base = services().await;
+    let p = place(&base);
+    let set = || conductor::config::Config::load(Some(p.config.clone())).unwrap().listen.to_string();
+    let out = yes(&p.config, &["--yes", "music", "--music", p.music.to_str().unwrap()]).await;
+    assert!(out.contains("Address: 127.0.0.1:4533 (this computer only"), "{out}");
+    let out = yes(&p.config, &["--yes", "server"]).await;
+    assert_eq!(set(), "127.0.0.1:4533", "running setup again changes nothing: {out}");
+    // a new server is offered to the devices at home, as always
+    let new = p.root.join("new/config.toml");
+    let out = yes(&new, &["--yes", "server"]).await;
+    assert!(out.contains("Address: 0.0.0.0:4533\n") && read(&new).contains("listen = \"0.0.0.0:4533\""), "{out}");
+}
+
 fn port_of(u: &Option<String>) -> u16 {
     let after = u.as_deref().unwrap().rsplit(':').next().unwrap();
     after.split('/').next().unwrap().parse().unwrap()

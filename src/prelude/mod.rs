@@ -180,6 +180,8 @@ pub struct Wizard<'a> {
     pub ui: &'a mut dyn Ui,
     pub f: Flags,
     pub d: Draft,
+    /// a new server: there were no settings before this run
+    fresh: bool,
     /// the downloader container to make: asked for in the downloads step, written in the VPN step (inside a VPN)
     /// or at the end (on its own)
     make: Option<Downloader>,
@@ -274,7 +276,7 @@ pub async fn run_with(config_path: Option<PathBuf>, args: &[&str], ui: &mut dyn 
     {
         d.set("data_dir", dir.to_string_lossy().to_string());
     }
-    let mut w = Wizard { ui, f, d, make: None, ports: HashSet::new(), drives, downloads_near: None };
+    let mut w = Wizard { ui, f, d, fresh, make: None, ports: HashSet::new(), drives, downloads_near: None };
     w.ui.say("Prelude: setting up Conductor.");
     if !fresh {
         w.ui.say(&format!("Your settings: {} (the current values are the defaults; Enter keeps them).", w.d.path.display()));
@@ -522,7 +524,12 @@ impl Wizard<'_> {
         if !explicit_config {
             self.settle(PathBuf::from(&data).join("config.toml"))?;
         }
-        let listen = self.ask_or("listen", "Address and port for the apps", self.d.str("listen"), "0.0.0.0:4533");
+        // a new server is for the devices at home; one that's there stays as open as it is until you say otherwise
+        let now = self.d.str("listen").or_else(|| (!self.fresh).then(|| self.listen()));
+        if now.as_deref().is_some_and(local_only) {
+            self.ui.say("  It answers on this computer only now: 0.0.0.0 in place of 127.0.0.1 lets the devices on your network reach it.");
+        }
+        let listen = self.ask_or("listen", "Address and port for the apps", now, "0.0.0.0:4533");
         match listen.parse::<std::net::SocketAddr>() {
             Ok(a) => {
                 if std::net::TcpListener::bind(a).is_err() {
@@ -552,6 +559,7 @@ impl Wizard<'_> {
         let was = std::mem::replace(&mut self.d.path, p.clone());
         if p != was && p.is_file() {
             // settings there from before: what isn't answered here stays as it is in them
+            self.fresh = false;
             let there = Draft::load(&p)?;
             for (k, v) in there.cfg {
                 self.d.cfg.entry(k).or_insert(v);
@@ -1051,9 +1059,16 @@ impl Wizard<'_> {
         self.d.str("data_dir").map(PathBuf::from).unwrap_or_else(config::default_data_dir)
     }
 
+    /// The address Conductor listens on with these settings: the environment's (the Docker image's), the one set, or
+    /// the default, this computer only.
+    fn listen(&self) -> String {
+        let env = config::var("LISTEN").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        env.or_else(|| self.d.str("listen")).unwrap_or_else(|| Config::default().listen.to_string())
+    }
+
     /// Conductor's address as the services' containers reach it, and whether they can (it must listen beyond 127.0.0.1).
     fn conductor_from_docker(&self) -> (String, bool) {
-        let listen = self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into());
+        let listen = self.listen();
         let port = listen.rsplit(':').next().unwrap_or("4533").to_string();
         (format!("http://host.docker.internal:{port}"), !local_only(&listen))
     }
@@ -1375,7 +1390,7 @@ impl Wizard<'_> {
             self.d.set("jam_listen", "127.0.0.1:4535");
             self.ui.say("  (the Jam listener was off; it's on again at 127.0.0.1:4535, and serves only Jam and share pages)");
         }
-        let app = local_addr(&self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into()));
+        let app = local_addr(&self.listen());
         let jam = local_addr(&self.d.str("jam_listen").unwrap_or_else(|| Config::default().jam_listen));
         (app, jam)
     }
@@ -1489,7 +1504,7 @@ impl Wizard<'_> {
         // at the address Conductor listens on; offered first only when Caddy is new (run again, the address you
         // have now is the one you chose)
         let had_caddy = stack::has_part(dir, "caddy");
-        let listen = self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into());
+        let listen = self.listen();
         if !local_only(&listen) {
             let port = listen.rsplit(':').next().unwrap_or("4533").to_string();
             let docker = stack::has_part(dir, "audiomuse");
@@ -1736,10 +1751,11 @@ impl Wizard<'_> {
         let libs: Vec<String> = self.d.cfg.get("libraries").and_then(|l| l.as_array()).into_iter().flatten()
             .filter_map(|l| l.get("path").and_then(|p| p.as_str()).map(String::from)).collect();
         let vpn = self.d.str("vpn").unwrap_or_else(|| "none".into());
+        let listen = self.listen();
         let lines = [
             format!("Settings: {} (secrets apart, in secrets.toml)", self.d.path.display()),
             format!("Music: {}", if libs.is_empty() { "none yet".into() } else { libs.join(", ") }),
-            format!("Address: {}", self.d.str("listen").unwrap_or_else(|| "0.0.0.0:4533".into())),
+            format!("Address: {listen}{}", if local_only(&listen) { " (this computer only; conductor setup server changes it)" } else { "" }),
             format!("Stagehand (downloads): {}", if set(&self.d, "slskd_url") { "on" } else { "off" }),
             format!("VPN for downloads: {vpn}{}", if self.d.bool("downloads_require_vpn") == Some(true) { ", downloads pause while it's down" } else { "" }),
             format!("From outside (Jam, share links): {}", self.d.str("jam_public_url").unwrap_or_else(|| "not set up".into())),
