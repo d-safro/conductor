@@ -71,32 +71,33 @@ pub fn router(st: Shared) -> Router {
 
 /// Jams survive a restart (the app sends its queue again); guests and commands don't.
 pub async fn load(st: &AppState) {
-    let rows: Vec<(String, String, String, i64, bool)> =
-        sqlx::query_as("SELECT token, owner_id, host_name, seen_at, listen FROM jam").fetch_all(&st.db).await.unwrap_or_default();
+    let rows: Vec<(String, String, String, i64, bool, String)> =
+        sqlx::query_as("SELECT token, owner_id, host_name, seen_at, listen, host_device FROM jam").fetch_all(&st.db).await.unwrap_or_default();
     let mut g = st.live.lock();
-    for (token, owner_id, host_name, seen, listen) in rows {
+    for (token, owner_id, host_name, seen, listen, host_device) in rows {
         if now_ms() - seen < LIFETIME_MS {
-            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, seen_ms: seen, listen, seq: live::first_seq(), ..Default::default() });
+            g.jams.insert(token.clone(), crate::live::Jam { token, owner_id, host_name, host_device, seen_ms: seen, listen, seq: live::first_seq(), ..Default::default() });
         }
     }
 }
 
 pub async fn save(st: &AppState) {
-    let rows: Vec<(String, String, String, i64, bool)> = {
+    let rows: Vec<(String, String, String, i64, bool, String)> = {
         let mut g = st.live.lock();
         end_forgotten(&mut g);
-        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms, j.listen)).collect()
+        g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms, j.listen, j.host_device.clone())).collect()
     };
     let Ok(mut tx) = st.db.begin().await else { return };
     let _ = sqlx::query("DELETE FROM jam").execute(&mut *tx).await;
-    for (t, o, h, s, l) in rows {
-        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at, listen) VALUES (?, ?, ?, ?, ?, ?)")
+    for (t, o, h, s, l, d) in rows {
+        let _ = sqlx::query("INSERT INTO jam (token, owner_id, host_name, created_at, seen_at, listen, host_device) VALUES (?, ?, ?, ?, ?, ?, ?)")
             .bind(t)
             .bind(o)
             .bind(h)
             .bind(db::now())
             .bind(s)
             .bind(l)
+            .bind(d)
             .execute(&mut *tx)
             .await;
     }
@@ -161,7 +162,7 @@ pub fn asker(cfg: &crate::config::Config, h: &HeaderMap, peer: SocketAddr) -> cr
 }
 
 /// Something happened in the Jam of `owner` (a guest's command, a new guest): the host's jamPoll and event stream.
-fn jam_changed(st: &AppState, owner: &str) {
+pub(crate) fn jam_changed(st: &AppState, owner: &str) {
     st.live.publish("jam", live::Audience::User(owner.to_string()), json!({}));
 }
 

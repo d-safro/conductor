@@ -271,3 +271,57 @@ async fn friends_may_still_listen_after_the_server_restarts() {
     restart().await;
     assert_eq!(s.guest(&format!("{tok}/state?g=g1")).await.1["listen"], false);
 }
+
+#[tokio::test]
+async fn an_ensemble_started_on_another_device_goes_on_there_only() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let (one, two) = (s.song("One").await, s.song("Two").await);
+    let start = async |more: &[(&str, &str)]| s.call("jamStart", &[&[("listen", "true")], more].concat()).await;
+    let poll = async |id: &str| {
+        let who: &[(&str, &str)] = if id.is_empty() { &[] } else { &[("id", id)] };
+        let tok = s.st.live.lock().jams.keys().next().cloned().unwrap();
+        s.call("jamPoll", &[&[("token", tok.as_str()), ("ack", "0"), ("wait", "0")], who].concat()).await
+    };
+    let songs = |r: &Value| r["jam"]["commands"].as_array().map(|c| c.len());
+    let says = async |tok: &str, id: &str, song: &str| {
+        let state = json!({"now": {"id": song}, "queue": []}).to_string();
+        s.call("jamState", &[("token", tok), ("id", id), ("state", &state)]).await["status"].clone()
+    };
+
+    let tok = start(&[("id", PHONE)]).await["jam"]["token"].as_str().unwrap().to_string();
+    assert_eq!(says(&tok, PHONE, &one).await, "ok");
+    assert_eq!(s.guest_does(&format!("{tok}/add"), json!({"id": two, "by": "Early"})).await.0, 200);
+    assert_eq!(songs(&poll(PHONE).await), Some(1));
+    // the desktop starts one: friends keep their link, and it's the desktop's music from now on
+    assert_eq!(start(&[("id", DESKTOP)]).await["jam"]["token"], tok.as_str());
+    assert_eq!(songs(&poll(DESKTOP).await), Some(0), "songs added to the phone's queue went into the desktop's too");
+    assert_eq!(says(&tok, DESKTOP, &two).await, "ok");
+    assert_eq!(poll(PHONE).await["error"]["code"], 70, "the phone isn't told its Ensemble is over");
+    assert_eq!(says(&tok, PHONE, &one).await, "failed");
+    assert_eq!(s.guest(&format!("{tok}/state")).await.1["state"]["now"]["id"], two.as_str(), "friends are back at the phone's music");
+    s.guest_does(&format!("{tok}/add"), json!({"id": one, "by": "Bob"})).await;
+    assert_eq!((songs(&poll(PHONE).await), songs(&poll(DESKTOP).await)), (None, Some(1)));
+    // the phone asks about its Ensemble again (an app that opens again does), or ends it: the desktop's goes on
+    assert_eq!(start(&[("id", PHONE), ("token", &tok)]).await["error"]["code"], 70);
+    s.ok("jamEnd", &[("token", &tok), ("id", PHONE)]).await;
+    assert_eq!(songs(&poll(DESKTOP).await), Some(1));
+    // a server that restarts still knows whose it is
+    s.st.live.lock().jams.clear();
+    conductor::jam::load(&s.st).await;
+    assert_eq!(poll(PHONE).await["error"]["code"], 70);
+    assert_eq!(start(&[("id", DESKTOP), ("token", &tok)]).await["jam"]["token"], tok.as_str());
+
+    // an app from before they said which device they are takes it over like any other, and can be taken over from
+    assert_eq!(start(&[]).await["jam"]["token"], tok.as_str());
+    assert_eq!((songs(&poll(DESKTOP).await), songs(&poll("").await)), (None, Some(0)));
+    assert_eq!(start(&[("id", DESKTOP)]).await["jam"]["token"], tok.as_str());
+    assert_eq!((songs(&poll("").await), songs(&poll(DESKTOP).await)), (None, Some(0)));
+    // and one that was updated while its Ensemble was on goes on with it
+    s.st.live.lock().jams.values_mut().for_each(|j| j.host_device.clear());
+    assert_eq!(songs(&poll(PHONE).await), Some(0));
+    s.ok("jamEnd", &[("token", &tok), ("id", PHONE)]).await;
+    assert_eq!(s.guest(&tok).await.0, 410);
+}
