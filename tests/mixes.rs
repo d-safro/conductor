@@ -424,6 +424,32 @@ async fn daily_mixes_are_new_every_day() {
     assert!(days.iter().all(|d| d[0].starts_with("Song 1")), "each starts with a song of the artist it's about");
 }
 
+#[tokio::test]
+async fn the_daylist_follows_the_time_of_day_when_you_seldom_listen_then() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs: Vec<_> = (0..12).map(|i| song(&format!("A{i}/{i}.flac"), &format!("S{i}"), &format!("A{i}"), "B")).collect();
+    let s = start(&songs, |_| {}).await;
+    s.only("daylist").await;
+    for i in 0..12 {
+        s.played(&format!("S{i}"), now() - 86_400 - 12 * 3600).await; // the other half of the day
+    }
+    // nothing at this time of day: no Daylist yet
+    mixes::tick(&s.st).await;
+    assert_eq!(s.number("SELECT COUNT(*) FROM playlist").await, 0);
+    // there was one, made at another time
+    s.exec("INSERT INTO playlist (id, owner_id, name, comment, created_at, updated_at) SELECT 'p', id, 'Daylist · rock someday evening', 'What you play on Someday evenings', 0, 0 FROM user").await;
+    s.exec("INSERT INTO mix_playlist (user_id, slot, playlist_id, made_at) SELECT id, 'daylist', 'p', 0 FROM user").await;
+    s.exec("UPDATE mix_state SET last_at = 0").await;
+    mixes::tick(&s.st).await;
+    let (name, note) = (s.text("SELECT name FROM playlist WHERE id = 'p'").await, s.text("SELECT comment FROM playlist").await);
+    let part = mixes::daylist_name(&["Rock".into()], chrono::Local::now());
+    assert_eq!(name, format!("Daylist · {part}"));
+    assert!(!note.contains("Someday"), "{note}");
+    assert_eq!(s.mix("daylist").await.len(), 12);
+}
+
 // ── ListenBrainz ──
 
 /// ListenBrainz's Weekly Exploration, a new list each `week`: these songs by these artists.

@@ -647,14 +647,14 @@ async fn make_daily(st: &AppState, uid: &str, lib: &Lib, day: NaiveDate) -> usiz
     made
 }
 
-async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
-    let now = Local::now();
-    let part = part_of_day(now.hour());
+/// What you played in the last 120 days, at this part of the day or (None) at any: (song, how often), and each song's
+/// place in that. This weekday's plays count twice.
+fn played_at(lib: &Lib, now: DateTime<Local>, part: Option<&str>) -> (Vec<(usize, i64)>, HashMap<usize, usize>) {
     let mut score: Vec<(usize, i64)> = vec![];
     let mut at: HashMap<usize, usize> = HashMap::new();
     for (t, i) in lib.plays_since(120) {
         let Some(d) = Local.timestamp_opt(*t, 0).single() else { continue };
-        if part_of_day(d.hour()) != part {
+        if part.is_some_and(|p| part_of_day(d.hour()) != p) {
             continue;
         }
         let w = if d.weekday() == now.weekday() { 2 } else { 1 };
@@ -666,8 +666,28 @@ async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
             }
         }
     }
-    if score.len() < 10 {
-        return 0; // not enough plays at this time of day yet
+    (score, at)
+}
+
+async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
+    let now = Local::now();
+    let part = part_of_day(now.hour());
+    let (mut score, mut at) = played_at(lib, now, Some(part));
+    let seldom = score.len() < 10;
+    if seldom {
+        // not enough plays at this time of day yet: there's no Daylist. One made at another time of day doesn't stay
+        // under that name, though: it's of what you play at any time
+        let had: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM mix_playlist m JOIN playlist p ON p.id = m.playlist_id WHERE m.user_id = ? AND m.slot = 'daylist'",
+        )
+        .bind(uid)
+        .fetch_one(&st.db)
+        .await
+        .unwrap_or(0);
+        if had == 0 {
+            return 0;
+        }
+        (score, at) = played_at(lib, now, None);
     }
     score.sort_by_key(|x| std::cmp::Reverse(x.1));
     let mine: Vec<usize> = score.iter().take(35).map(|(i, _)| *i).collect();
@@ -691,7 +711,8 @@ async fn make_daylist(st: &AppState, uid: &str, lib: &Lib) -> usize {
     let genres: Vec<String> = genres.into_iter().take(2).map(|(g, _)| g).collect();
     let name = daylist_name(&genres, now);
     let ids: Vec<String> = mix.iter().map(|s| s.to_string()).collect();
-    let note = format!("What you play on {} {part}s, and songs like them. Changes through the day.", now.format("%A"));
+    let when = if seldom { "at other times of the day".to_string() } else { format!("on {} {part}s", now.format("%A")) };
+    let note = format!("What you play {when}, and songs like them. Changes through the day.");
     let _ = set_playlist(st, uid, "daylist", &format!("Daylist · {name}"), &ids, &note).await;
     ids.len()
 }
