@@ -587,6 +587,64 @@ async fn the_play_of_a_song_still_on_its_way_counts_once_its_here() {
 
 // ── Concerts ──
 
+#[tokio::test]
+async fn concerts_that_couldnt_be_looked_up_stay_and_are_looked_up_again_soon() {
+    // 0: all well; 1: Alpha isn't answered about; 2: nobody is
+    let (state, looks) = (Arc::new(AtomicI64::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (m, n) = (state.clone(), looks.clone());
+    let mb = serve(move |path, q| {
+        n.fetch_add(1, SeqCst);
+        let (m, about) = (m.load(SeqCst), q["query"].clone());
+        if m == 2 || (m == 1 && about.contains("Alpha")) {
+            return None;
+        }
+        match path {
+            "/artist" => {
+                let name = about.split('"').nth(1).unwrap();
+                Some(json!({ "artists": [{ "id": name, "name": name, "score": 100 }] }))
+            }
+            _ => Some(json!({ "events": [{ "id": about, "name": about, "life-span": { "begin": "2099-05-01" },
+                "relations": [{ "place": { "name": about } }, { "area": { "name": "Berlin" } }] }] })),
+        }
+    })
+    .await;
+    let s = start(&[], |c| (c.concerts, c.musicbrainz_url) = (true, mb)).await;
+    s.follow(json!([{ "name": "Alpha" }, { "name": "Beta" }])).await;
+    let town = async |city: &str| {
+        sqlx::query("INSERT OR REPLACE INTO sync_kv (user_id, key, value_json, at) VALUES (?, 'showsPrefs', ?, 1)")
+            .bind(&s.me)
+            .bind(json!({ "city": city }).to_string())
+            .execute(&s.st.db)
+            .await
+            .unwrap();
+    };
+    let shows = async || {
+        let r = s.ok("getConcerts", &[]).await;
+        let mut v: Vec<String> = r["concerts"]["show"].as_array().unwrap().iter().map(|x| x["artist"].as_str().unwrap().into()).collect();
+        v.sort();
+        v
+    };
+    let look = || concerts::run(s.st.clone(), s.me.clone());
+    // when the next look is due by itself, in hours from now
+    let next = async || (s.number("SELECT at FROM concerts").await + 7 * 86_400 - now()) as f64 / 3600.0;
+    town("berlin").await;
+    look().await;
+    assert_eq!((shows().await, next().await.round()), (vec!["Alpha".to_string(), "Beta".into()], 168.0));
+    for (m, hours) in [(1, 24.0), (2, 1.0)] {
+        state.store(m, SeqCst);
+        look().await;
+        assert_eq!((shows().await, next().await.round()), (vec!["Alpha".to_string(), "Beta".into()], hours), "{m}");
+    }
+    let before = looks.load(SeqCst);
+    shows().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(looks.load(SeqCst), before, "not again each time the app opens");
+    // another town: the old one's aren't kept
+    town("paris").await;
+    look().await;
+    assert!(shows().await.is_empty());
+}
+
 // ── Covers ──
 
 // ── Romanized lyrics ──

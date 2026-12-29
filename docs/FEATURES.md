@@ -181,6 +181,7 @@ The detailed list. The [README](../README.md) has the short version.
   time of day). Discover and Radar need the catalog (Deezer + slskd).
 - **Marquee**, concerts near you (`getConcerts`, `refreshConcerts`): weekly, upcoming shows of the artists you play and follow
   near the town set in Encore; Ticketmaster with the key set there, else MusicBrainz events (`concerts`).
+  Artists that couldn't be looked up keep their shows, and are looked up again within a day.
 - **Libretto**, lyrics translation (`translateLyrics`, optional): translated or romanized line by line by a local **Ollama**
   (`ollama_url`, `translate_model`); kept once done.
 - **Interlude**, the DJ (`getDjLine` / `djAudio`, optional): before a song, a line or two about it written by the same Ollama

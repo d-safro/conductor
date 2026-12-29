@@ -23,6 +23,7 @@ use crate::{
 };
 
 const TOP: usize = 150;
+const LOOK_EVERY: i64 = 7 * 86_400;
 const UA: &str = "Conductor/0.1 (self-hosted music server; https://github.com/d-safro/conductor)";
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
@@ -226,19 +227,26 @@ pub async fn run(st: Arc<AppState>, uid: String) {
     let (city, key) = prefs(&st, &uid).await;
     let today = Local::now().format("%Y-%m-%d").to_string();
     let http = reqwest::Client::builder().user_agent(UA).timeout(Duration::from_secs(20)).build().expect("http client");
-    let (mut found, mut errors) = (vec![], 0);
-    for a in artists(&st, &uid).await {
+    let (mut found, mut errors, mut failed) = (vec![], 0, HashSet::new());
+    let mut left = artists(&st, &uid).await.into_iter();
+    let mut answered = false;
+    while let Some(a) = left.next() {
         let shows =
             if key.is_empty() { mb_shows(&st, &http, &a, &today).await } else { tm_shows(&st, &http, &key, &a, &today).await };
         match shows {
-            Ok(v) => found.extend(v.into_iter().filter(|s| near(s, &city))),
+            Ok(v) => {
+                answered = true;
+                found.extend(v.into_iter().filter(|s| near(s, &city)));
+            }
             Err(e) => {
                 errors += 1;
                 if errors == 1 || errors == 10 {
                     tracing::warn!(artist = %a, "concerts: {e}");
                 }
+                failed.insert(a);
                 if !key.is_empty() && e.contains("401") {
-                    break; // a wrong key: stop asking
+                    failed.extend(left); // a wrong key: stop asking
+                    break;
                 }
             }
         }
@@ -246,13 +254,19 @@ pub async fn run(st: Arc<AppState>, uid: String) {
             tokio::time::sleep(Duration::from_millis(250)).await; // Ticketmaster: 5 requests a second
         }
     }
-    let row: Option<String> = sqlx::query_scalar("SELECT first_json FROM concerts WHERE user_id = ?")
+    let row: Option<(String, String)> = sqlx::query_as("SELECT first_json, shows_json FROM concerts WHERE user_id = ?")
         .bind(&uid)
         .fetch_optional(&st.db)
         .await
         .ok()
         .flatten();
-    let mut first: HashMap<String, i64> = row.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default();
+    let (first, had) = row.unwrap_or_default();
+    let mut first: HashMap<String, i64> = serde_json::from_str(&first).unwrap_or_default();
+    // the artists who couldn't be looked up keep the shows found before (near the town set now)
+    let had: Vec<Value> = serde_json::from_str(&had).unwrap_or_default();
+    found.extend(had.into_iter().filter(|x| failed.contains(s(x, &["artist"])) && s(x, &["date"]) >= today.as_str() && near(x, &city)));
+    // and are looked up again before the week is over: in a day, or in an hour when nobody could be
+    let again_in = if failed.is_empty() { LOOK_EVERY } else if answered { 86_400 } else { 3600 };
     let shows = merge(found, &mut first, now_ms(), &today);
     let source = if key.is_empty() { "MusicBrainz" } else { "Ticketmaster" };
     tracing::info!(shows = shows.len(), near = %if city.is_empty() { "anywhere" } else { &city }, source, "concerts");
@@ -267,7 +281,7 @@ pub async fn run(st: Arc<AppState>, uid: String) {
     .bind(&city)
     .bind(source)
     .bind(prefs_tag(&city, &key))
-    .bind(now())
+    .bind(now() - LOOK_EVERY + again_in)
     .execute(&st.db)
     .await;
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
@@ -275,7 +289,7 @@ pub async fn run(st: Arc<AppState>, uid: String) {
 
 async fn due(st: &AppState, uid: &str, at: i64, had: &str) -> bool {
     let (city, key) = prefs(st, uid).await;
-    now() - at > 7 * 86400 || had != prefs_tag(&city, &key)
+    now() - at > LOOK_EVERY || had != prefs_tag(&city, &key)
 }
 
 /// Every half hour: users whose apps have asked for concerts, when a week has passed or their town changed.
