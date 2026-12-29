@@ -42,7 +42,7 @@ fn plist_value(n: roxmltree::Node) -> Value {
 }
 
 pub fn plist(xml: &str) -> Option<Value> {
-    let doc = roxmltree::Document::parse_with_options(xml, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?;
+    let doc = crate::xml::parse(xml, true).ok()?;
     let root = doc.root_element();
     let top = if root.tag_name().name() == "plist" { root.children().find(|c| c.is_element())? } else { root };
     Some(plist_value(top))

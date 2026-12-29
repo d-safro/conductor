@@ -238,6 +238,11 @@ fn loosely_written_feeds_are_read() {
     assert_eq!(title("Caf&eacute;&nbsp;&mdash; Q & A &amp; more"), "Café\u{a0}— Q & A & more");
     assert_eq!(title("<![CDATA[Q & A &nbsp;]]>"), "Q & A &nbsp;");
     assert!(parse_feed("http://x/f", "<html><body>Not found & gone</body></html>").is_err());
+    // made to end the server (each tag inside another takes some of its stack), as it is or once it's put right
+    let deep = format!("{}{}", "<a>".repeat(100_000), "</a>".repeat(100_000));
+    for d in [deep.clone(), format!("&nbsp;{deep}")] {
+        assert!(parse_feed("http://x/f", &good.replace("<title>Show", &format!("{d}<title>Show"))).is_err());
+    }
 }
 
 #[test]
@@ -264,6 +269,7 @@ fn episode_dates_are_read_however_they_are_written() {
         ("2026-11-10T09:00:00+01:00", eight),
         ("2026-11-10 08:00:00", eight),
         ("2026-11-10", eight - 8 * 3600),
+        ("Tue, 10 Nov 2026 08:00:00 +9223372036854775807:00", eight),
         ("soon", 0),
         ("99 Nov 2026 08:00:00 +0000", 0),
     ] {
