@@ -928,6 +928,32 @@ async fn fresh_downloads(st: &AppState) -> bool {
         .is_ok_and(|n| n > 0)
 }
 
+/// The songs a round looks for: those whose turn it is now (`Req::due_at`) at Soulseek (`soul`: it can be asked) or
+/// at one of `direct`, fifty for each. One that waits for another try takes nobody's place, and one nobody has
+/// looked for yet comes before one looked for again; among those, and in the round, the last one asked for comes
+/// first (that's what someone is waiting for), and the ones Soulseek gave up on after the rest.
+async fn due(st: &AppState, soul: bool, direct: &[Source]) -> Result<Vec<Req>> {
+    let sql = format!(
+        "SELECT * FROM request WHERE key IN (
+             SELECT key FROM request WHERE ?1 AND status = 'retry'
+                AND ?4 - last_search >= CASE WHEN searches = 0 THEN 0 ELSE MIN(1800 * MAX(searches - 1, 1), 14400) END
+              ORDER BY last_search > 0, asked_at DESC LIMIT 50)
+           OR key IN (
+             SELECT key FROM request WHERE (status = 'retry' OR (status = 'notfound' AND local_id IS NULL))
+                AND ((?2 AND youtube_tries < {DIRECT_TRIES} AND ?4 - youtube_at >= MIN(1800 * youtube_tries, 14400))
+                  OR (?3 AND tidal_tries < {DIRECT_TRIES} AND ?4 - tidal_at >= MIN(1800 * tidal_tries, 14400)))
+              ORDER BY NOT ((?2 AND youtube_tries = 0) OR (?3 AND tidal_tries = 0)), status = 'notfound', asked_at DESC LIMIT 50)
+         ORDER BY status = 'notfound', asked_at DESC"
+    );
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(soul)
+        .bind(direct.contains(&Source::YouTube))
+        .bind(direct.contains(&Source::Tidal))
+        .bind(now())
+        .fetch_all(&st.db)
+        .await?)
+}
+
 async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()> {
     if let Err(e) = super::trial::tick(st).await {
         warn!("songs on trial: {e:#}");
@@ -950,23 +976,8 @@ async fn tick(st: &AppState, sl: Option<&Slskd>, order: &[Source]) -> Result<()>
     }
     let began = now();
     let in_flight: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request WHERE status = 'queued'").fetch_one(&st.db).await?;
-    // songs asked for most recently first (that's what someone is waiting for)
-    let mut waiting: Vec<Req> =
-        sqlx::query_as("SELECT * FROM request WHERE status = 'retry' ORDER BY asked_at DESC LIMIT 50").fetch_all(&st.db).await?;
-    if !direct.is_empty() {
-        // and the ones Soulseek gave up on, that YouTube Music or TIDAL haven't answered about yet
-        let more: Vec<Req> = sqlx::query_as(
-            "SELECT * FROM request WHERE status = 'notfound' AND local_id IS NULL AND ((?1 AND youtube_tries < ?3) OR (?2 AND tidal_tries < ?3))
-             ORDER BY asked_at DESC LIMIT 50",
-        )
-        .bind(direct.contains(&Source::YouTube))
-        .bind(direct.contains(&Source::Tidal))
-        .bind(DIRECT_TRIES)
-        .fetch_all(&st.db)
-        .await?;
-        waiting.extend(more);
-    }
     let mut soul_left = if soulseek.is_some() && !no_folder(st) { (IN_FLIGHT - in_flight).max(0) } else { 0 };
+    let waiting = due(st, soul_left > 0, &direct).await?;
     let mut direct_left = DIRECT_A_ROUND;
     let mut idle = in_flight == 0;
     let mut seen: HashSet<String> = waiting.iter().map(|r| r.key.clone()).collect();

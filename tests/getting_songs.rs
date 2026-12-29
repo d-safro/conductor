@@ -1,0 +1,283 @@
+//! Getting songs you don't have when something goes wrong on the way: Deezer, slskd, Lidarr or qBittorrent answers
+//! late, not at all or something else, or the song is cancelled, asked for twice or played meanwhile. A server
+//! in-process with the download worker, and stand-ins for everything outside (yt-dlp as a shell script, the others
+//! as local servers). (Unix only: the stand-in yt-dlp is a shell script.)
+#![cfg(unix)]
+
+use std::{
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{extract::Request, http::StatusCode, response::IntoResponse};
+use conductor::{
+    api::{self, AppState},
+    auth::{self, Secrets},
+    catalog::{acquire, lidarr, requests},
+    config::{Config, LibraryConfig},
+    db, library,
+};
+use serde_json::{Value, json};
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Two seconds of a tone, with no tags.
+fn tone(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut c = Command::new("ffmpeg");
+    c.args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-map_metadata", "-1"]);
+    assert!(c.arg(path).status().unwrap().success(), "ffmpeg failed for {}", path.display());
+}
+
+fn script(path: &Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A local server: `f` answers (method, path, body as JSON).
+async fn serve(f: impl Fn(&str, &str, Value) -> (u16, Value) + Send + Sync + 'static) -> String {
+    serve_after(Duration::ZERO, f).await
+}
+
+/// `serve`, each answer after `wait`.
+async fn serve_after(wait: Duration, f: impl Fn(&str, &str, Value) -> (u16, Value) + Send + Sync + 'static) -> String {
+    let f = Arc::new(f);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move |req: Request| {
+        let f = f.clone();
+        async move {
+            let (m, p) = (req.method().to_string(), req.uri().path().to_string());
+            let body = axum::body::to_bytes(req.into_body(), 1 << 22).await.unwrap();
+            tokio::time::sleep(wait).await;
+            let (status, v) = f(&m, &p, serde_json::from_slice(&body).unwrap_or(Value::Null));
+            (StatusCode::from_u16(status).unwrap(), axum::Json(v)).into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    base
+}
+
+/// Deezer: track <n> is "Song<n>" by Beta, every album has songs 61 and 62. `down`: it answers with errors.
+async fn deezer(down: Arc<Mutex<bool>>) -> String {
+    let track = |n: i64| {
+        json!({ "id": n, "title": format!("Song{n}"), "duration": 2, "artist": { "id": 9, "name": "Beta" },
+                "album": { "id": 5, "title": "Second" }, "track_position": 1, "disk_number": 1 })
+    };
+    serve_after(Duration::from_millis(100), move |_, p, _| match p.strip_prefix("/track/").and_then(|n| n.parse().ok()) {
+        _ if *down.lock().unwrap() => (500, json!({})),
+        Some(n) => (200, track(n)),
+        None if p.ends_with("/tracks") => (200, json!({ "data": [track(61), track(62)] })),
+        None if p.starts_with("/album/") => (200, json!({ "id": 5, "title": "Second", "artist": { "name": "Beta" } })),
+        None => (200, json!({ "data": [] })),
+    })
+    .await
+}
+
+/// slskd, logged in: what it was asked, and what it says of its downloads.
+#[derive(Default)]
+struct Slskd {
+    /// every search finds the song (else none does)
+    finds: bool,
+    /// how long a search takes
+    takes: Duration,
+    began: Option<Instant>,
+    /// the words of each search
+    searches: Vec<String>,
+    /// (the person, the file) of each download asked for
+    asked: Vec<(String, String)>,
+    /// (person, file's id) of each download taken off its list
+    removed: Vec<String>,
+    /// one person's downloads
+    transfers: Value,
+}
+
+async fn slskd(s: &Arc<Mutex<Slskd>>) -> String {
+    let s = s.clone();
+    serve(move |m, p, b| {
+        let mut s = s.lock().unwrap();
+        let v = match (m, p) {
+            (_, "/api/v0/application") => json!({ "server": { "isLoggedIn": true } }),
+            ("POST", "/api/v0/searches") => {
+                s.searches.push(b["searchText"].as_str().unwrap().to_string());
+                s.began = Some(Instant::now());
+                json!({})
+            }
+            ("GET", p) if p.ends_with("/responses") => {
+                let song = s.searches.last().unwrap().split(' ').next_back().unwrap().to_string();
+                let file = json!({ "filename": format!(r"Music\Beta\Second\{song}.flac"), "size": 1000, "length": 2, "extension": "flac" });
+                if s.finds { json!([{ "username": "peer", "hasFreeUploadSlot": true, "uploadSpeed": 1_000_000, "files": [file] }]) } else { json!([]) }
+            }
+            ("GET", p) if p.starts_with("/api/v0/searches/") => json!({ "isComplete": s.began.is_none_or(|t| t.elapsed() >= s.takes) }),
+            ("GET", "/api/v0/transfers/downloads") if s.transfers.is_null() => json!([]),
+            ("GET", "/api/v0/transfers/downloads") => json!([{ "username": "peer", "directories": [{ "files": s.transfers }] }]),
+            ("POST", p) if p.starts_with("/api/v0/transfers/downloads/") => {
+                s.asked.push((p.rsplit('/').next().unwrap().to_string(), b[0]["filename"].as_str().unwrap().to_string()));
+                json!({})
+            }
+            ("DELETE", p) if p.starts_with("/api/v0/transfers/downloads/") => {
+                s.removed.push(p.trim_start_matches("/api/v0/transfers/downloads/").to_string());
+                json!({})
+            }
+            _ => json!({}),
+        };
+        (200, v)
+    })
+    .await
+}
+
+struct Server {
+    base: String,
+    http: reqwest::Client,
+    st: Arc<AppState>,
+    music: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+impl Server {
+    /// A library with one song and an admin; nothing outside but what `set` turns on (it's given the test's folder).
+    async fn start(set: impl FnOnce(&mut Config, &Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("music");
+        tone(&music.join("Alpha/First/01 One.flac"));
+        let mut cfg = Config {
+            data_dir: dir.path().join("data"),
+            libraries: vec![LibraryConfig { name: "Music".into(), path: music.clone(), sentinel: None, scan_threads: None }],
+            ..Config::default()
+        };
+        cfg.catalog = true;
+        cfg.deezer_url = "http://127.0.0.1:9".into(); // (nothing answers there)
+        cfg.lyrics_online = false;
+        cfg.covers_fetch = false;
+        cfg.concerts = false;
+        cfg.info_online = false;
+        cfg.upgrades = false;
+        cfg.slskd_fast_test = true;
+        set(&mut cfg, dir.path());
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let pool = db::open(&cfg.data_dir.join("conductor.db")).await.unwrap();
+        let secrets = Secrets::load_or_create(&cfg.data_dir.join("secret.key")).unwrap();
+        auth::create_user(&pool, &secrets, "tester", "s3cret pass", true).await.unwrap();
+        let libs = library::ensure_libraries(&pool, &cfg.libraries).await.unwrap();
+        let st = Arc::new(AppState::new(pool, secrets, cfg, libs));
+        library::scan(&st.db, &st.libs, &st.scan, false).await.unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = api::router(st.clone());
+        tokio::spawn(async move { axum::serve(l, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap() });
+        Server { base, http: reqwest::Client::new(), st, music, dir }
+    }
+
+    /// With slskd (its finished downloads in `complete`).
+    async fn with_slskd(s: &Arc<Mutex<Slskd>>, set: impl FnOnce(&mut Config, &Path)) -> Self {
+        let url = slskd(s).await;
+        Self::start(|c, d| {
+            c.slskd_url = Some(url);
+            c.slskd_api_key = Some("k".into());
+            c.slskd_downloads = Some(d.join("complete"));
+            set(c, d);
+        })
+        .await
+    }
+
+    fn work(&self) {
+        tokio::spawn(acquire::worker(self.st.clone()));
+    }
+
+    fn url(&self, method: &str, params: &[(&str, &str)]) -> String {
+        let token = format!("{:x}", md5::compute("s3cret passabc123"));
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.extend_pairs([("u", "tester"), ("t", token.as_str()), ("s", "abc123"), ("v", "1.16.1"), ("c", "test"), ("f", "json")]);
+        q.extend_pairs(params.iter().copied());
+        format!("{}/rest/{method}.view?{}", self.base, q.finish())
+    }
+
+    async fn call(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        self.http.get(self.url(method, params)).send().await.unwrap().json::<Value>().await.unwrap()["subsonic-response"].clone()
+    }
+
+    async fn ok(&self, method: &str, params: &[(&str, &str)]) -> Value {
+        let r = self.call(method, params).await;
+        assert_eq!(r["status"], "ok", "{method}: {r}");
+        r
+    }
+
+    /// One value of the database, as text ("NULL" when there's none).
+    async fn db(&self, sql: &str) -> String {
+        sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(format!("SELECT CAST(({sql}) AS TEXT)")))
+            .fetch_one(&self.st.db)
+            .await
+            .unwrap()
+            .unwrap_or("NULL".into())
+    }
+
+    async fn run(&self, sql: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string())).execute(&self.st.db).await.unwrap();
+    }
+
+    /// Song<n> by Beta, asked for at `asked`.
+    async fn ask(&self, n: i64, asked: i64) {
+        self.run(&format!(
+            "INSERT INTO request (key, title, artists_json, album, duration_ms, asked_at) VALUES ('dz-t-{n}', 'Song{n}', '[\"Beta\"]', 'Second', 2000, {asked})"
+        ))
+        .await;
+    }
+
+    /// Song<n>, on its way from "peer".
+    async fn queued(&self, n: i64) {
+        self.ask(n, db::now()).await;
+        self.run(&format!(r"UPDATE request SET status = 'queued', slsk_user = 'peer', slsk_file = 'Music\Beta\Second\Song{n}.flac', since = {}", db::now()))
+            .await;
+    }
+
+    /// The files Conductor filed.
+    fn filed(&self) -> Vec<String> {
+        let mut v: Vec<String> = ["Songs", "Trial"]
+            .iter()
+            .flat_map(|d| walkdir::WalkDir::new(self.music.join(d)).into_iter().flatten())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().strip_prefix(&self.music).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+async fn until(what: &str, mut f: impl AsyncFnMut() -> bool) {
+    let t = Instant::now();
+    while !f().await {
+        assert!(t.elapsed() < Duration::from_secs(30), "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn secs(n: u64) {
+    tokio::time::sleep(Duration::from_secs(n)).await;
+}
+
+// ───────────── the order songs are looked for in ─────────────
+
+#[tokio::test]
+async fn songs_that_wait_for_another_try_dont_hold_up_the_rest() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let sl: Arc<Mutex<Slskd>> = Arc::default();
+    let s = Server::with_slskd(&sl, |_, _| {}).await;
+    // fifty that weren't found a moment ago, and an older one nobody has looked for yet
+    let t = db::now();
+    for n in 1..=50 {
+        s.ask(n, t - n).await;
+    }
+    s.run(&format!("UPDATE request SET searches = 1, last_search = {t}")).await;
+    s.ask(51, t - 51).await;
+    s.work();
+    until("the 51st is looked for", async || sl.lock().unwrap().searches.iter().any(|q| q.contains("Song51"))).await;
+    assert!(sl.lock().unwrap().searches.iter().all(|q| q.contains("Song51")), "the others wait their time");
+}
