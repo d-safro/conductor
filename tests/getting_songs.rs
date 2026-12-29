@@ -707,3 +707,70 @@ fn someone_elses_file_of_the_same_name_isnt_played() {
     assert_eq!(part("u1", "04 - Loose.flac"), Some(top));
     assert_eq!(part("u1", r"Music\Mine\05 - Reprise.flac"), Some(mine));
 }
+
+// ───────────── torrents ─────────────
+
+/// What qBittorrent has: since when the torrent is there, how often it was told to remove it.
+#[derive(Default)]
+struct Qbit {
+    added: Option<Instant>,
+    removals: usize,
+    gone: bool,
+}
+
+/// Prowlarr and qBittorrent in one. `after`: a torrent shows up this long after it was added. `refuses`: the first
+/// removal fails. Every torrent has song 7's file, and nobody gives any of it.
+async fn torrents(q: Arc<Mutex<Qbit>>, after: Duration, refuses: bool) -> String {
+    serve(move |_, p, _| {
+        let mut q = q.lock().unwrap();
+        let v = match p {
+            "/api/v1/indexer" => json!([{ "id": 1, "privacy": "public" }]),
+            "/api/v1/search" => json!([{ "guid": "g", "title": "Beta - Second (1999) [FLAC]", "indexerId": 1, "seeders": 12, "size": 300_000_000,
+                                         "protocol": "torrent", "magnetUrl": "magnet:?xt=urn:btih:bbbb" }]),
+            "/api/v2/torrents/add" => {
+                q.added.get_or_insert(Instant::now());
+                json!("Ok.")
+            }
+            "/api/v2/torrents/info" if !q.gone && q.added.is_some_and(|t| t.elapsed() >= after) => json!([{ "hash": "bbbb", "tags": "conductor" }, { "hash": "cccc", "tags": "mine" }]),
+            "/api/v2/torrents/info" => json!([{ "hash": "cccc", "tags": "mine" }]),
+            "/api/v2/torrents/files" => json!([{ "index": 0, "name": "T/01 - Song7.flac", "size": 1_000_000, "piece_range": [0, 30] }]),
+            "/api/v2/torrents/properties" => json!({ "piece_size": 32768, "total_size": 1_000_000, "pieces_num": 31 }),
+            "/api/v2/torrents/pieceStates" => json!(vec![0; 31]),
+            "/api/v2/torrents/delete" => {
+                q.removals += 1;
+                if refuses && q.removals == 1 {
+                    return (500, json!({}));
+                }
+                q.gone = true;
+                json!({})
+            }
+            _ => json!({}),
+        };
+        (200, v)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn no_torrent_is_left_in_qbittorrent() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // it shows up in qBittorrent later than it's waited for (2 s here), and one that isn't removed the first time
+    for (after, refuses) in [(Duration::from_secs(3), false), (Duration::ZERO, true)] {
+        let q: Arc<Mutex<Qbit>> = Arc::default();
+        let url = torrents(q.clone(), after, refuses).await;
+        let s = Server::start(|c, d| {
+            c.prowlarr_url = Some(url.clone());
+            c.prowlarr_api_key = Some("k".into());
+            c.qbittorrent_url = Some(url);
+            c.qbittorrent_downloads = Some(d.join("torrents"));
+        })
+        .await;
+        s.ask(7, db::now()).await;
+        tokio::spawn(conductor::catalog::torrent::janitor(s.st.clone()));
+        conductor::catalog::instant::open(&s.st, "dz-t-7");
+        until("it's added to qBittorrent", async || q.lock().unwrap().added.is_some()).await;
+        until("it's removed again", async || q.lock().unwrap().gone).await;
+    }
+}

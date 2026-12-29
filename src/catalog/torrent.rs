@@ -38,6 +38,8 @@ const TRIES: usize = 3;
 const FOUND_SECS: u64 = 600;
 /// A torrent stays in qBittorrent this long after it was last played from.
 const IDLE_SECS: u64 = 300;
+/// A torrent that shows up in qBittorrent this long after it was added is still removed (nobody plays from it).
+const STRAY_SECS: u64 = 600;
 /// A torrent's list of files is waited for this long (a magnet link's comes from the people who have it).
 const META_SECS: u64 = 45;
 /// ...and the song's first part this long.
@@ -99,6 +101,9 @@ pub struct Torrents {
     cookie: Mutex<Option<String>>,
     found: Mutex<HashMap<String, (Instant, Found)>>,
     held: Mutex<HashMap<String, Arc<Held>>>,
+    /// since when there may be a torrent of Conductor's in qBittorrent that isn't in `held`: one was added (and may
+    /// show up later than it's waited for, or nobody waits any more), or one wasn't removed
+    stray: Mutex<Option<Instant>>,
     /// one torrent is added at a time (which one is new in qBittorrent's list is then plain)
     adding: tokio::sync::Mutex<()>,
     slots: Arc<tokio::sync::Semaphore>,
@@ -114,6 +119,7 @@ impl Default for Torrents {
             cookie: Mutex::default(),
             found: Mutex::default(),
             held: Mutex::default(),
+            stray: Mutex::default(),
             adding: tokio::sync::Mutex::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(AT_ONCE)),
             wrong: Mutex::default(),
@@ -340,11 +346,32 @@ async fn tagged(st: &AppState) -> Result<HashSet<String>> {
     Ok(all.as_array().into_iter().flatten().filter(ours).filter_map(|t| t["hash"].as_str().map(String::from)).collect())
 }
 
-async fn remove(st: &AppState, hashes: &[String]) {
-    match qbit(st, "torrents/delete", Sent::Form(&[("hashes", hashes.join("|").as_str()), ("deleteFiles", "true")])).await {
-        Ok((status, _)) if status.is_success() => {}
-        Ok((status, _)) => warn!("qBittorrent didn't remove a torrent played from ({status})"),
-        Err(e) => warn!("a torrent played from stays in qBittorrent: {e:#}"),
+async fn remove(st: &AppState, hashes: &[String]) -> Result<()> {
+    let (status, _) = qbit(st, "torrents/delete", Sent::Form(&[("hashes", hashes.join("|").as_str()), ("deleteFiles", "true")])).await?;
+    if !status.is_success() {
+        bail!("qBittorrent answered {status} (torrents/delete)");
+    }
+    Ok(())
+}
+
+/// Conductor's torrents that nobody knows of (`Torrents::stray`) go from qBittorrent, as soon as they're there and
+/// it lets them go.
+async fn sweep(st: &AppState) {
+    let t = &st.torrents;
+    let Some(since) = *t.stray.lock().unwrap() else { return };
+    let Ok(_one) = t.adding.try_lock() else { return }; // (one being added now isn't in `held` yet)
+    let Ok(all) = tagged(st).await else { return };
+    let strays: Vec<String> = all.into_iter().filter(|h| !t.held.lock().unwrap().contains_key(h)).collect();
+    if !strays.is_empty() {
+        if let Err(e) = remove(st, &strays).await {
+            tracing::debug!("torrents nobody plays from stay in qBittorrent: {e:#}");
+            return;
+        }
+        info!(torrents = strays.len(), "removed from qBittorrent: nobody plays from them");
+    }
+    let mut stray = t.stray.lock().unwrap();
+    if *stray == Some(since) && since.elapsed() > Duration::from_secs(if st.cfg.slskd_fast_test { 10 } else { STRAY_SECS }) {
+        *stray = None;
     }
 }
 
@@ -411,7 +438,9 @@ async fn hold(st: &AppState, rel: &Release) -> Result<Option<Use>> {
         ("contentLayout", "Original"),
         ("addToTopOfQueue", "true"),
     ];
-    let (status, text) = match source(st, &rel.link).await? {
+    let from = source(st, &rel.link).await?;
+    *t.stray.lock().unwrap() = Some(Instant::now()); // (before it's asked: whoever wanted it may be gone when it answers)
+    let (status, text) = match from {
         Source::Url(url) => {
             let mut f = fields.to_vec();
             f.push(("urls", url.as_str()));
@@ -693,10 +722,16 @@ pub async fn janitor(st: Arc<AppState>) {
         match tagged(&st).await {
             Ok(left) if !left.is_empty() => {
                 info!(torrents = left.len(), "removing what an earlier run left in qBittorrent");
-                remove(&st, &left.into_iter().collect::<Vec<_>>()).await;
+                if let Err(e) = remove(&st, &left.into_iter().collect::<Vec<_>>()).await {
+                    warn!("they stay in qBittorrent for now: {e:#}");
+                    *st.torrents.stray.lock().unwrap() = Some(Instant::now());
+                }
             }
             Ok(_) => {}
-            Err(e) => warn!("torrents: {e:#}"),
+            Err(e) => {
+                warn!("torrents: {e:#}");
+                *st.torrents.stray.lock().unwrap() = Some(Instant::now()); // (looked for once it answers)
+            }
         }
         if let Err(e) = prowlarr(&st, "system/status", &[]).await {
             warn!("torrents: {e:#}");
@@ -713,9 +748,13 @@ pub async fn janitor(st: Arc<AppState>) {
             }
             !unused
         });
-        if !gone.is_empty() {
-            remove(&st, &gone).await;
+        if !gone.is_empty()
+            && let Err(e) = remove(&st, &gone).await
+        {
+            warn!("a torrent played from stays in qBittorrent for now: {e:#}");
+            *st.torrents.stray.lock().unwrap() = Some(Instant::now());
         }
+        sweep(&st).await;
     }
 }
 
