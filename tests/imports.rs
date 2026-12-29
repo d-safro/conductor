@@ -309,3 +309,66 @@ async fn a_liked_song_that_was_downloaded_keeps_the_date_it_was_liked() {
     s.arrives("dz-t-7", "The file that came").await;
     assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-02-03T00:00:00Z"));
 }
+
+/// Spotify with these Liked Songs, and Deezer: it knows "Wanted" (by ISRC), and its answer about the song whose ISRC is
+/// SLOW waits until `gate` opens (`asked`: it's being asked).
+async fn synced(liked: Arc<std::sync::Mutex<Vec<Value>>>, songs: &[T], gate: Arc<tokio::sync::Semaphore>, asked: Arc<AtomicBool>) -> State {
+    let base = stand_in(move |path: String, _| {
+        let (liked, gate, asked) = (liked.lock().unwrap().clone(), gate.clone(), asked.clone());
+        async move {
+            let wanted = json!({ "id": 7, "title": "Wanted", "artist": { "name": "Nobody" }, "album": { "title": "Y" }, "duration": 100 });
+            match path.as_str() {
+                "/api/token" => (200, json!({ "access_token": "acc" })),
+                "/me/tracks" => (200, json!({ "items": liked, "next": null })),
+                "/track/isrc:WANTED" | "/track/7" => (200, wanted),
+                "/track/isrc:SLOW" => {
+                    asked.store(true, Ordering::SeqCst);
+                    let _p = gate.acquire().await.unwrap();
+                    (200, json!({}))
+                }
+                _ => (200, json!({ "items": [], "data": [], "next": null })),
+            }
+        }
+    })
+    .await;
+    let s = state(songs, |c| {
+        c.catalog = true;
+        c.deezer_url = base.clone();
+        c.spotify_api_url = base.clone();
+        c.spotify_accounts_url = base;
+    })
+    .await;
+    sqlx::query("INSERT INTO setting (key, value) VALUES ('spotify_token', '{\"client_id\":\"c\",\"refresh_token\":\"r\"}')").execute(&s.st.db).await.unwrap();
+    s
+}
+
+fn liked(title: &str, artist: &str, isrc: Option<&str>, at: &str) -> Value {
+    json!({ "added_at": at, "track": { "id": format!("sp-{title}"), "name": title, "type": "track", "artists": [{ "name": artist }], "duration_ms": 100_000, "external_ids": { "isrc": isrc } } })
+}
+
+#[tokio::test]
+async fn a_song_that_arrives_during_a_sync_stays_in_its_playlist() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = vec![
+        liked("Wanted", "Nobody", Some("WANTED"), "2020-01-03T00:00:00Z"),
+        liked("One", "Alpha", None, "2020-01-02T00:00:00Z"),
+        liked("Not on Deezer", "Who", Some("SLOW"), "2020-01-01T00:00:00Z"),
+    ];
+    let (gate, asked) = (Arc::new(tokio::sync::Semaphore::new(0)), Arc::new(AtomicBool::new(false)));
+    let s = synced(Arc::new(std::sync::Mutex::new(songs)), &[AB[0], ("The file that came", "Nobody", "Y", 100)], gate.clone(), asked.clone()).await;
+    let st = s.st.clone();
+    let sync = tokio::spawn(async move { spotify::sync_once(&st).await.unwrap() });
+    for _ in 0..200 {
+        if asked.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    s.arrives("dz-t-7", "The file that came").await;
+    gate.add_permits(9);
+    sync.await.unwrap();
+    assert_eq!(s.songs_of("Liked Songs").await, ["The file that came", "One"], "in Spotify's order");
+    assert_eq!(s.starred("The file that came").await, db::parse_iso("2020-01-03T00:00:00Z"));
+}
