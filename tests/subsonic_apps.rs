@@ -402,3 +402,26 @@ async fn sounds_like_fills_up_from_your_own_library() {
         assert_eq!(len(&r["sonicMatch"]), want, "{user}, {count} asked for");
     }
 }
+
+#[tokio::test]
+async fn a_saved_queue_keeps_its_place_when_a_song_is_removed() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start(false, |_| {}).await;
+    // (place saved, songs removed, the song the place names afterwards)
+    for (n, (place, remove, want)) in [("3", vec![4], Some(3)), ("3", vec![0], Some(3)), ("4", vec![0, 2], Some(4)), ("3", vec![3], None), ("4", vec![4], None)].into_iter().enumerate() {
+        let ids: Vec<String> = (0..5).map(|i| format!("q{n}-{i}")).collect();
+        s.songs(&ids.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        let mut q: Vec<(&str, &str)> = ids.iter().map(|i| ("id", i.as_str())).collect();
+        q.push(("currentIndex", place));
+        s.ok("ann", "savePlayQueueByIndex", &q).await;
+        let mut gone: Vec<(&str, &str)> = remove.iter().map(|i| ("id", ids[*i].as_str())).collect();
+        gone.push(("confirm", "permanently"));
+        assert_eq!(len(&s.ok("boss", "removeSongs", &gone).await["songsRemoved"]["removed"]), remove.len());
+        let r = s.ok("ann", "getPlayQueueByIndex", &[]).await["playQueueByIndex"].clone();
+        assert_eq!(len(&r["entry"]), 5 - remove.len());
+        let at = r["currentIndex"].as_u64().map(|i| r["entry"][i as usize]["id"].clone());
+        assert_eq!(at, want.map(|i: usize| json!(ids[i])), "at {place}, {remove:?} removed: {r}");
+    }
+}
