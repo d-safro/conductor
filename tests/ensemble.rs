@@ -273,6 +273,22 @@ async fn friends_may_still_listen_after_the_server_restarts() {
 }
 
 #[tokio::test]
+async fn an_ensemble_on_since_yesterday_is_still_there_after_a_restart() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let s = Server::start().await;
+    let tok = s.ensemble().await;
+    let hours = 13 * 3600 * 1000;
+    sqlx::query("UPDATE jam SET seen_at = seen_at - ?").bind(hours).execute(&s.st.db).await.unwrap();
+    s.st.live.lock().jams.get_mut(&tok).unwrap().saved_ms -= hours;
+    s.says(&tok, json!({"listen": true, "queue": []})).await; // its host is there all the time
+    s.st.live.lock().jams.clear();
+    conductor::jam::load(&s.st).await;
+    assert_eq!(s.guest(&format!("{tok}/state?g=g1")).await.0, 200, "the server forgot an Ensemble that was going on");
+}
+
+#[tokio::test]
 async fn an_ensemble_started_on_another_device_goes_on_there_only() {
     if !have_ffmpeg() {
         return;

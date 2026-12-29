@@ -34,6 +34,8 @@ use crate::{
 
 const PAGE: &str = include_str!("../web/jam/index.html");
 const LIFETIME_MS: i64 = 12 * 3600 * 1000;
+/// How often one that goes on is written to the database: after a restart, its host was heard from no longer ago.
+pub(crate) const SAVE_EVERY_MS: i64 = 3600 * 1000;
 /// (its own script by hash: crate::page)
 fn csp() -> &'static str {
     static C: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| crate::page::csp(PAGE, CSP));
@@ -85,6 +87,7 @@ pub async fn save(st: &AppState) {
     let rows: Vec<(String, String, String, i64, bool, String)> = {
         let mut g = st.live.lock();
         end_forgotten(&mut g);
+        g.jams.values_mut().for_each(|j| j.saved_ms = now_ms());
         g.jams.values().map(|j| (j.token.clone(), j.owner_id.clone(), j.host_name.clone(), j.seen_ms, j.listen, j.host_device.clone())).collect()
     };
     let Ok(mut tx) = st.db.begin().await else { return };

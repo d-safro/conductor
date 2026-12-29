@@ -802,7 +802,7 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         let at = play.get("at").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).unwrap_or(now);
         play.insert("at".into(), at.min(now + 250).into());
     }
-    let turned = {
+    let save = {
         let mut g = c.st.live.lock();
         let Some(j) = jam_on(&mut g, c, token) else { return Err(jam_gone()) };
         j.seen_ms = now;
@@ -826,15 +826,15 @@ pub async fn jam_state(c: &Ctx) -> Result<Reply, ApiError> {
         }
         // said again with every state, so a server that restarted (and kept the Jam, not this) knows
         let listen = state.get("listen").and_then(Value::as_bool).unwrap_or(j.listen);
-        let turned = listen != j.listen;
+        let save = listen != j.listen || now - j.saved_ms >= crate::jam::SAVE_EVERY_MS;
         j.listen = listen;
         j.state = state;
         j.allow_streams();
         j.rev += 1;
-        turned
+        save
     };
     c.st.live.bump(); // the guests' live streams send it on at once
-    if turned {
+    if save {
         crate::jam::save(&c.st).await;
     }
     ok(json!({ "jam": { "now": now } }))
