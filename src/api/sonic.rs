@@ -8,6 +8,8 @@
 //! AudioMuse's API (as documented for its Jellyfin plugin): similar_tracks?item_id=&n=&eliminate_duplicates= → a list
 //! of {item_id, title, author, distance}; find_path?start_song_id=&end_song_id=&max_steps= → {path: [...], total_distance}.
 
+use std::sync::atomic::Ordering::Relaxed;
+
 use axum::{
     body::{Body, to_bytes},
     extract::{Path, Request, State},
@@ -17,7 +19,7 @@ use axum::{
 use serde_json::{Value, json};
 
 use super::{ApiError, Ctx, Reply, Shared, items, ok};
-use crate::auth::Credentials;
+use crate::{auth::Credentials, db::now};
 
 /// The recommendation calls an app may use (method, path under AudioMuse's /api/).
 const ALLOWED: &[(&str, &str)] = &[
@@ -94,17 +96,37 @@ fn not_available() -> ApiError {
     }
 }
 
-async fn am_get(c: &Ctx, endpoint: &str, q: &[(&str, String)]) -> Result<Value, ApiError> {
-    let Some(base) = c.st.cfg.audiomuse_url.clone() else { return Err(not_available()) };
-    let mut r = client().get(format!("{}/api/{endpoint}", base.trim_end_matches('/'))).query(q);
-    if let Some(t) = &c.st.cfg.audiomuse_token {
+/// How long AudioMuse gets to answer (a path takes it longer) before Conductor's own analysis does: an app gives up
+/// after 20 to 30 s, and may make two of these calls in that time.
+const WAIT_S: u64 = 8;
+const PATH_WAIT_S: u64 = 20;
+/// AudioMuse didn't answer in time: it isn't asked again for this long, so it holds up one song, not each of them.
+const REST_S: i64 = 120;
+
+/// AudioMuse's answer to one of these lookups (None when it isn't set up, or doesn't answer in time).
+async fn ask(st: &super::AppState, endpoint: &str, q: &[(&str, String)]) -> Option<Value> {
+    let base = st.cfg.audiomuse_url.clone()?;
+    if now() < st.audiomuse_rests_until.load(Relaxed) {
+        return None;
+    }
+    let is_path = endpoint == "find_path";
+    let mut r = client()
+        .get(format!("{}/api/{endpoint}", base.trim_end_matches('/')))
+        .query(q)
+        .timeout(std::time::Duration::from_secs(if is_path { PATH_WAIT_S } else { WAIT_S }));
+    if let Some(t) = &st.cfg.audiomuse_token {
         r = r.bearer_auth(t);
     }
-    let resp = r.send().await.map_err(|_| not_available())?;
-    if !resp.status().is_success() {
-        return Err(not_available());
-    }
-    resp.json().await.map_err(|_| not_available())
+    let answer = async { r.send().await?.error_for_status()?.json().await };
+    answer
+        .await
+        .inspect_err(|e: &reqwest::Error| {
+            if e.is_timeout() && !is_path {
+                tracing::warn!("AudioMuse-AI didn't answer within {WAIT_S} s; not asked again for {REST_S} s");
+                st.audiomuse_rests_until.store(now() + REST_S, Relaxed);
+            }
+        })
+        .ok()
 }
 
 /// Library songs that sound like this one: AudioMuse's, else from Conductor's own analysis (mostly the sound). None
@@ -129,17 +151,7 @@ async fn either(st: &super::AppState, id: &str, n: usize, sound: f32) -> Option<
 
 /// Library songs that sound like this one, by AudioMuse (None when it isn't set up or answering).
 async fn audiomuse_ids(st: &super::AppState, id: &str, n: usize) -> Option<Vec<String>> {
-    let base = st.cfg.audiomuse_url.clone()?;
-    let mut r = client().get(format!("{}/api/similar_tracks", base.trim_end_matches('/'))).query(&[
-        ("item_id", id),
-        ("n", &n.to_string()),
-        ("eliminate_duplicates", "true"),
-    ]);
-    if let Some(t) = &st.cfg.audiomuse_token {
-        r = r.bearer_auth(t);
-    }
-    let resp = r.send().await.ok().filter(|r| r.status().is_success())?;
-    let v: Value = resp.json().await.ok()?;
+    let v = ask(st, "similar_tracks", &[("item_id", id.to_string()), ("n", n.to_string()), ("eliminate_duplicates", "true".into())]).await?;
     Some(songs_in(&v).into_iter().map(|(id, _)| id).collect())
 }
 
@@ -189,17 +201,17 @@ async fn entries(c: &Ctx, found: Vec<(String, Option<f64>)>, skip: &[&str]) -> V
 pub async fn similar(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("id")?.to_string();
     let count = c.p.int("count").unwrap_or(50).clamp(1, 500);
-    if c.st.cfg.audiomuse_url.is_some()
-        && let Ok(v) =
-            am_get(c, "similar_tracks", &[("item_id", id.clone()), ("n", count.to_string()), ("eliminate_duplicates", "true".into())])
-                .await
+    let wider = items::wider(c, count as usize);
+    if let Some(v) =
+        ask(&c.st, "similar_tracks", &[("item_id", id.clone()), ("n", wider.to_string()), ("eliminate_duplicates", "true".into())]).await
     {
-        let list = entries(c, songs_in(&v), &[&id]).await;
+        let mut list = entries(c, songs_in(&v), &[&id]).await;
+        list.truncate(count as usize);
         if !list.is_empty() {
             return ok(json!({ "sonicMatch": list }));
         }
     }
-    let found = crate::audio::sounds_like(&c.st, &id, items::wider(c, count as usize), crate::audio::SOUNDS_LIKE)
+    let found = crate::audio::sounds_like(&c.st, &id, wider, crate::audio::SOUNDS_LIKE)
         .await
         .ok_or_else(not_available)?;
     let mut list = entries(c, found.into_iter().map(|(x, s)| (x, Some(1.0 - s as f64))).collect(), &[&id]).await;
@@ -215,9 +227,8 @@ pub async fn similar(c: &Ctx) -> Result<Reply, ApiError> {
 pub async fn path(c: &Ctx) -> Result<Reply, ApiError> {
     let (a, b) = (c.p.req("startSongId")?.to_string(), c.p.req("endSongId")?.to_string());
     let count = c.p.int("count").unwrap_or(25).clamp(2, 200);
-    if c.st.cfg.audiomuse_url.is_some()
-        && let Ok(v) =
-            am_get(c, "find_path", &[("start_song_id", a.clone()), ("end_song_id", b.clone()), ("max_steps", count.to_string())]).await
+    if let Some(v) =
+        ask(&c.st, "find_path", &[("start_song_id", a.clone()), ("end_song_id", b.clone()), ("max_steps", count.to_string())]).await
     {
         let list = entries(c, songs_in(&v), &[]).await;
         if !list.is_empty() {

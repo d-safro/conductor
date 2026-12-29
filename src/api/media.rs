@@ -566,10 +566,21 @@ pub fn own_lyrics(file: &std::path::Path) -> Option<String> {
 }
 
 async fn lyrics_text(c: &Ctx, t: &items::TrackRow) -> Result<Option<String>, ApiError> {
-    let file = file_of(c, t)?;
-    let own = tokio::task::spawn_blocking(move || own_lyrics(&file)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
-    if own.is_some() {
-        return Ok(own);
+    match file_of(c, t) {
+        Ok(file) => {
+            let own = tokio::task::spawn_blocking(move || own_lyrics(&file)).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
+            if own.is_some() {
+                return Ok(own);
+            }
+        }
+        // the drive isn't connected: that's the answer only when the song has lyrics of its own there
+        Err(e) if e.http == StatusCode::SERVICE_UNAVAILABLE => {
+            let own: bool = sqlx::query_scalar("SELECT has_lyrics FROM track WHERE id = ?").bind(&t.id).fetch_one(&c.st.db).await?;
+            if own {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
     }
     // none of its own: LRCLIB (remembered)
     Ok(crate::online::lyrics(&c.st, &t.id, &t.title, &t.artist_name, &t.album_name, t.duration_ms / 1000).await)

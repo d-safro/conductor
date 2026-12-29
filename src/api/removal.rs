@@ -187,18 +187,24 @@ async fn forget(st: &AppState, ids: &[String]) -> Result<Vec<(String, String)>, 
         }
         sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
     }
-    let queues: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT user_id, track_ids, current FROM play_queue").fetch_all(&mut *tx).await?;
-    for (user, json_ids, current) in queues {
+    let queues: Vec<(String, String, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT user_id, track_ids, current, current_index FROM play_queue").fetch_all(&mut *tx).await?;
+    for (user, json_ids, current, index) in queues {
         let q: Vec<String> = serde_json::from_str(&json_ids).unwrap_or_default();
         if !q.iter().any(|t| gone.contains(t.as_str())) && !current.as_deref().is_some_and(|t| gone.contains(t)) {
             continue;
         }
         let kept: Vec<&String> = q.iter().filter(|t| !gone.contains(t.as_str())).collect();
         let cur = current.filter(|t| !gone.contains(t.as_str()));
-        sqlx::query("UPDATE play_queue SET track_ids = ?, current = ? WHERE user_id = ?")
+        // the current song's place moves back by the songs gone before it (no place when it's gone itself)
+        let index = index
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| q.get(*i).is_some_and(|t| !gone.contains(t.as_str())))
+            .map(|i| q[..i].iter().filter(|t| !gone.contains(t.as_str())).count() as i64);
+        sqlx::query("UPDATE play_queue SET track_ids = ?, current = ?, current_index = ? WHERE user_id = ?")
             .bind(serde_json::to_string(&kept).unwrap_or_else(|_| "[]".into()))
             .bind(cur)
+            .bind(index)
             .bind(user)
             .execute(&mut *tx)
             .await?;

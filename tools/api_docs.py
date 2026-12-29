@@ -131,7 +131,8 @@ EXTENSIONS = {
                        ("getLinkedPlaylists", "Your playlists that came from a link (id: only that playlist), each "
                         "with where from, how many songs it has there and here, and how many are on their way; the "
                         "services whose links this server reads (ready, or a note saying what's missing); canAsk: "
-                        "songs you don't have can be asked for. Version 2."),
+                        "songs you don't have can be asked for. `synced`: when it was last read, in milliseconds. "
+                        "Version 2."),
                        ("updateLinkedPlaylist", "id (the playlist), keepSynced: keep it up to date, or stop; sync = "
                         "true: read it again now (the import doing it is in the answer). Version 2."),
                        ("unlinkPlaylist", "id: forget where the playlist came from (it stays as it is). Version 2.")],
@@ -271,8 +272,8 @@ EXTENSIONS = {
                         "Songs come from Soulseek, YouTube Music and TIDAL, whichever the server has turned on: "
                         "`sources` lists them in the order they're asked (soulseek, youtube, tidal), and each "
                         "request's `source` says where its file is from (\"\" while it's still looked for).",
-                        [("getRequests", "Newest first (songs by when they were asked for, Lidarr albums by their last "
-                          "search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
+                        [("getRequests", "Newest first (songs by when they were asked for, or, with `state=done` alone, by "
+                          "when they arrived; Lidarr albums by their last search or download). `state`: only these (repeat it, or comma-separate): searching, queued, "
                           "downloading, done, notfound, failed, setAside. `type`: song or album. `username`: only what "
                           "this user asked for (an admin; anyone else only their own). `offset`, `count` (default 50, "
                           "at most 500, 0 for the counts alone). `counts` and `onTrial` are of everything the filters "

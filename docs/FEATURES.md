@@ -26,7 +26,7 @@ The detailed list. The [README](../README.md) has the short version.
   artists that go with it, closest first, then the genre), `getArtistInfo(2)` (Wikipedia biography through MusicBrainz and
   Wikidata, pictures and similar artists from Deezer), `getAlbumInfo(2)` (Wikipedia notes, Cover Art Archive
   pictures; both looked up once when first asked, then kept; `info_online`, `info_lang`),
-  playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, internet radio (all), `getScanStatus`, `startScan`, `stream`
+  playlists (all; an admin may list another user's with `getPlaylists?username=`), play queue, `getUser`, `tokenInfo` (whose API key it is), internet radio (all), `getScanStatus`, `startScan`, `stream`
   (direct with HTTP Range, or transcoded to mp3/opus/ogg/aac with `maxBitRate`, `format`, `timeOffset`),
   `download` (a song's file; an album's or artist's files as a zip, made as it's sent), `getCoverArt` (folder images, then embedded; resized and cached), `getLyrics`, `getLyricsBySongId`
   (`.lrc` files next to the song, embedded lyrics, else **LRCLIB** online, remembered; synced when timed).
@@ -273,8 +273,9 @@ The detailed list. The [README](../README.md) has the short version.
   Set `lidarr_url`, `lidarr_api_key`, and `lidarr_downloads` when Lidarr sees the downloads folder at another path.
 - **AudioMuse-AI** (optional; set `audiomuse_url` / `audiomuse_token`): `getSonicSimilarTracks` and `findSonicPath`
   from AudioMuse's analysis, and Encore's read-only recommendation calls at `/rest/audiomuse/<endpoint>` (an
-  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know) Conductor's
-  own analysis answers, and only for a song not analysed yet do these say "not available" (apps fall back).
+  allow-list, logins never passed on). AudioMuse comes first; without it (or for a song it doesn't know, or when it
+  hasn't answered in 8 seconds, and then for the next two minutes) Conductor's own analysis answers, and only for a
+  song not analysed yet do these say "not available" (apps fall back).
 - **Scrobbling, for everyone** (`encore.scrobbling`): each user links their own **ListenBrainz** (their token,
   checked with ListenBrainz) and **Last.fm** (approved on Last.fm's own page; the server needs `lastfm_api_key` and
   `lastfm_secret`), in Encore's settings. Plays and "playing now" go to every service they linked; plays a service

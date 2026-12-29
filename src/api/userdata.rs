@@ -131,7 +131,8 @@ fn now_playing_changed(c: &Ctx) {
 pub async fn report_playback(c: &Ctx) -> Result<Reply, ApiError> {
     let id = c.p.req("mediaId")?;
     match c.p.get("state").unwrap_or("playing") {
-        "stopped" => {
+        // (a paused song isn't playing: getNowPlaying has no way to say it's paused)
+        "stopped" | "paused" => {
             if c.st.now_playing.lock().await.remove(&(c.user.id.clone(), c.client.clone())).is_some() {
                 now_playing_changed(c);
             }
@@ -174,6 +175,7 @@ struct PlaylistRow {
     public: bool,
     created_at: i64,
     updated_at: i64,
+    songs_changed_at: Option<i64>,
     song_count: i64,
     duration_ms: i64,
     cover: Option<String>,
@@ -181,7 +183,7 @@ struct PlaylistRow {
     smart: bool,
 }
 
-const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at,
+const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.name, p.comment, p.public, p.created_at, p.updated_at, p.songs_changed_at,
     (SELECT COUNT(*) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS song_count,
     (SELECT COALESCE(SUM(t.duration_ms), 0) FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id AND t.missing_since IS NULL) AS duration_ms,
     (SELECT t.album_id FROM playlist_entry e JOIN track t ON t.id = e.track_id WHERE e.playlist_id = p.id ORDER BY e.position LIMIT 1) AS cover,
@@ -191,7 +193,7 @@ const PLAYLIST_SELECT: &str = "SELECT p.id, p.owner_id, u.name AS owner_name, p.
 fn playlist_json(p: &PlaylistRow) -> Value {
     let mut v = json!({
         "id": p.id, "name": p.name, "comment": p.comment, "owner": p.owner_name, "public": p.public,
-        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at),
+        "songCount": p.song_count, "readonly": p.smart, "duration": p.duration_ms / 1000, "created": iso(p.created_at), "changed": iso(p.updated_at.max(p.songs_changed_at.unwrap_or(0))),
     });
     // a playlist's own picture: the id changes with the playlist, so apps fetch a new picture after a change
     if p.image_path.is_some() {
@@ -282,6 +284,14 @@ pub async fn playlist(c: &Ctx) -> Result<Reply, ApiError> {
 
 async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError> {
     let mut tx = c.st.db.begin().await?;
+    write_entries(&mut tx, pid, ids).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The playlist's songs are these from now on. To change the ones it has, they're read in the same transaction, begun
+/// with `BEGIN IMMEDIATE`: a change made between the reading and the writing would be lost.
+pub(crate) async fn write_entries(tx: &mut sqlx::SqliteConnection, pid: &str, ids: &[String]) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
     for (i, id) in ids.iter().enumerate() {
         sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
@@ -292,7 +302,6 @@ async fn set_entries(c: &Ctx, pid: &str, ids: &[String]) -> Result<(), ApiError>
             .await?;
     }
     sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -349,10 +358,11 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
     let add: Vec<&str> = c.p.all("songIdToAdd");
     if !remove.is_empty() || !add.is_empty() {
         not_smart(&p)?;
+        let mut tx = c.st.db.begin_with("BEGIN IMMEDIATE").await?;
         let mut ids: Vec<String> =
             sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
                 .bind(&p.id)
-                .fetch_all(&c.st.db)
+                .fetch_all(&mut *tx)
                 .await?;
         // the places are those getPlaylist shows: songs that are missing (or gone) aren't counted, and stay
         let shown: std::collections::HashSet<String> = sqlx::query_scalar(
@@ -360,7 +370,7 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
              AND id IN (SELECT track_id FROM playlist_entry WHERE playlist_id = ?)",
         )
         .bind(&p.id)
-        .fetch_all(&c.st.db)
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .collect();
@@ -377,7 +387,8 @@ pub async fn update_playlist(c: &Ctx) -> Result<Reply, ApiError> {
             place += 1;
         }
         keep.extend(add.iter().map(|s| s.to_string()));
-        set_entries(c, &p.id, &keep).await?;
+        write_entries(&mut tx, &p.id, &keep).await?;
+        tx.commit().await?;
         // songs added to a playlist are in its owner's library
         let added: Vec<String> = add.into_iter().map(String::from).collect();
         crate::shelf::add_and_tell(&c.st, &p.owner_id, &added).await?;

@@ -50,6 +50,12 @@ fn user_json(c: &Ctx, u: &Person) -> Value {
     })
 }
 
+/// tokenInfo (OpenSubsonic, with apiKeyAuthentication): whose API key the app signed in with.
+pub async fn token_info(c: &Ctx) -> Result<Reply, ApiError> {
+    c.p.req("apiKey")?;
+    ok(json!({ "tokenInfo": { "username": c.user.name } }))
+}
+
 fn need_admin(c: &Ctx) -> Result<(), ApiError> {
     if c.user.is_admin { Ok(()) } else { Err(ApiError::new(50, "Only admins can manage users")) }
 }

@@ -443,8 +443,8 @@ fn song_state(status: &str, found: bool, live: Option<&(String, f64)>) -> (&'sta
     }
 }
 
-/// The list as `encore.requests` gives it, newest first (songs by when they were asked for, Lidarr's albums by their
-/// last search or download), and a page of it. `viewer` decides what's in it: an admin sees everything (and who
+/// The list as `encore.requests` gives it, newest first (songs by when they were asked for, or by when they arrived
+/// when only the arrived ones are asked for; Lidarr's albums by their last search or download), and a page of it. `viewer` decides what's in it: an admin sees everything (and who
 /// asked, the peers, the files); anyone else only what they asked for, and only their own name.
 pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, count: usize) -> Result<Value> {
     let admin = viewer.is_admin;
@@ -492,6 +492,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
     let can_pick = admin && slskd(st).is_some() && !st.cfg.read_only;
     let can_file = admin && !st.cfg.read_only && acquire::import_root(st).is_some();
 
+    let arrivals = !f.states.is_empty() && f.states.iter().all(|s| *s == "done");
     // (sort key, state, item)
     let mut all: Vec<(i64, &'static str, Value)> = vec![];
     for r in songs {
@@ -582,7 +583,7 @@ pub async fn list(st: &AppState, viewer: &User, f: &Filter<'_>, offset: usize, c
             v["file"] = file.as_deref().map(file_name).unwrap_or_default().into();
             v["path"] = r.rel.clone().unwrap_or_default().into();
         }
-        all.push((r.asked_at, state, v));
+        all.push((r.arrived_at.filter(|_| arrivals).unwrap_or(r.asked_at), state, v));
     }
     for a in albums {
         let files: Vec<String> = serde_json::from_str(&a.files_json).unwrap_or_default();

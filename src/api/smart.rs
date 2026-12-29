@@ -106,10 +106,6 @@ fn text(v: &Value) -> String {
     }
 }
 
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
-
 /// One condition like `{"contains": {"title": "love"}}`, or a nested group.
 fn condition(c: &Value, out: &mut Vec<Bind>) -> Result<String> {
     let o = c.as_object().ok_or_else(|| anyhow!("a rule must be an object"))?;
@@ -133,32 +129,29 @@ fn condition(c: &Value, out: &mut Vec<Bind>) -> Result<String> {
     let b = body.as_object().filter(|b| b.len() == 1).ok_or_else(|| anyhow!("{op} needs one field"))?;
     let (fname, v) = b.iter().next().unwrap();
     let (col, kind) = field(fname).ok_or_else(|| anyhow!("unknown field: {fname}"))?;
-    let text_col = format!("{col} COLLATE NOCASE");
     let sql = match (op.as_str(), kind) {
-        // a song with several genres "is" each of them
-        ("is" | "isNot", Kind::Text) if fname.eq_ignore_ascii_case("genre") => {
-            out.push(Bind::Text(text(v)));
-            let has = crate::library::has_genre_sql("t.genre");
-            if op == "is" { has } else { format!("NOT ({has})") }
-        }
-        ("is", Kind::Text) => {
-            out.push(Bind::Text(text(v)));
-            format!("{text_col} = ?")
-        }
-        ("isNot", Kind::Text) => {
-            out.push(Bind::Text(text(v)));
-            format!("{text_col} != ?")
-        }
-        ("contains" | "notContains" | "startsWith" | "endsWith", Kind::Text) => {
-            let s = like_escape(&text(v));
-            let pat = match op.as_str() {
-                "startsWith" => format!("{s}%"),
-                "endsWith" => format!("%{s}"),
-                _ => format!("%{s}%"),
+        // in any case, in any alphabet (SQLite's own comparisons only know A-Z)
+        (_, Kind::Text) => {
+            let (word, not) = match op.as_str() {
+                "isNot" => ("is", "NOT "),
+                "notContains" => ("contains", "NOT "),
+                o => (o, ""),
             };
-            out.push(Bind::Text(pat));
-            let not = if op == "notContains" { "NOT " } else { "" };
-            format!("{col} {not}LIKE ? ESCAPE '\\'")
+            let mut value = text(v);
+            let (before, after) = match word {
+                // a song with several genres ("Pop; Rock") "is" each of them
+                "is" if fname.eq_ignore_ascii_case("genre") => {
+                    value = value.trim().to_string();
+                    (r"(?:\A|;)\s*", r"\s*(?:;|\z)")
+                }
+                "is" => (r"\A", r"\z"),
+                "startsWith" => (r"\A", ""),
+                "endsWith" => ("", r"\z"),
+                "contains" => ("", ""),
+                _ => bail!("{op} doesn't work with {fname}"),
+            };
+            out.push(Bind::Text(format!("(?i){before}{}{after}", regex::escape(&value))));
+            format!("{not}({col} REGEXP ?)")
         }
         ("is" | "isNot", Kind::Bool) => {
             let want = matches!(v, Value::Bool(true)) || matches!(v, Value::String(s) if s == "true") || v.as_i64() == Some(1);
@@ -279,6 +272,17 @@ pub async fn evaluate(st: &AppState, owner: &str, rules: &Value) -> Result<Vec<S
     Ok(q.fetch_all(&st.db).await?)
 }
 
+/// Whether the rules picked the same songs again. A shuffled playlist is in another order each time, and with a limit
+/// it's another draw each time: neither is a change (an app would fetch it again at every look).
+fn same_songs(rules: &Value, before: &[String], after: &[String]) -> bool {
+    if !compile(rules).is_ok_and(|(_, tail, _)| tail.contains("RANDOM()")) {
+        return before == after;
+    }
+    let drawn = |ids: &[String]| rules.get("limit").and_then(Value::as_i64) == Some(ids.len() as i64);
+    let set = |ids: &[String]| ids.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+    (drawn(before) && drawn(after)) || set(before) == set(after)
+}
+
 /// Re-fill a smart playlist's songs when they're older than `max_age` seconds (0: always).
 pub async fn refresh(st: &AppState, pid: &str, max_age: i64) -> Result<()> {
     let row: Option<(String, Option<String>, Option<i64>)> =
@@ -292,7 +296,14 @@ pub async fn refresh(st: &AppState, pid: &str, max_age: i64) -> Result<()> {
     }
     let rules: Value = serde_json::from_str(&rules)?;
     let ids = evaluate(st, &owner, &rules).await?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = st.db.begin_with("BEGIN IMMEDIATE").await?;
+    let before: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await?;
+    if !same_songs(&rules, &before, &ids) {
+        sqlx::query("UPDATE playlist SET songs_changed_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
+    }
     sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
     for (i, id) in ids.iter().enumerate() {
         sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
@@ -316,6 +327,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_new_draw_is_not_a_change() {
+        let ids = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let same = |rules: Value, a: &str, b: &str| same_songs(&rules, &ids(a), &ids(b));
+        assert!(same(json!({"sort": "title"}), "a b", "a b"));
+        assert!(!same(json!({"sort": "title"}), "a b", "b a"));
+        assert!(same(json!({"sort": "random"}), "a b", "b a"));
+        assert!(!same(json!({}), "a b", "b c"));
+        assert!(same(json!({"sort": "random", "limit": 2}), "a b", "c d"));
+        assert!(!same(json!({"sort": "random", "limit": 3}), "a b c", "a b"));
+    }
+
+    #[test]
     fn compiles_encore_presets() {
         let (w, t, b) = compile(&json!({
             "all": [{"is": {"loved": true}}, {"notInTheLast": {"lastplayed": 180}}, {"any": [{"contains": {"title": "50%"}}, {"gt": {"playcount": "3"}}]}],
@@ -324,12 +347,12 @@ mod tests {
         .unwrap();
         assert!(
             w.starts_with(
-                "(((an.starred_at IS NOT NULL)) = 1 AND (an.last_played IS NULL OR an.last_played < ?) AND (t.title LIKE ? ESCAPE"
+                "(((an.starred_at IS NOT NULL)) = 1 AND (an.last_played IS NULL OR an.last_played < ?) AND ((t.title REGEXP ?)"
             ),
             "{w}"
         );
         assert_eq!(t, "ORDER BY COALESCE(an.play_count, 0) DESC LIMIT 100 OFFSET 0");
-        assert_eq!(b[1], Bind::Text("%50\\%%".into()));
+        assert_eq!(b[1], Bind::Text("(?i)50%".into()));
         assert_eq!(b[2], Bind::Int(3));
         assert!(compile(&json!({"all": [{"is": {"nope": 1}}]})).is_err());
         let (_, t, _) = compile(&json!({"sort": "-year,title"})).unwrap();

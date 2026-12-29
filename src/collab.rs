@@ -326,19 +326,20 @@ async fn cover(State(st): State<Shared>, Path((token, id)): Path<(String, String
     }
 }
 
-async fn set_entries(st: &Shared, pid: &str, ids: &[String]) -> Result<(), sqlx::Error> {
-    let mut tx = st.db.begin().await?;
-    sqlx::query("DELETE FROM playlist_entry WHERE playlist_id = ?").bind(pid).execute(&mut *tx).await?;
-    for (i, id) in ids.iter().enumerate() {
-        sqlx::query("INSERT INTO playlist_entry (playlist_id, position, track_id) VALUES (?, ?, ?)")
-            .bind(pid)
-            .bind(i as i64)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+/// Take the song at this place out, if it's still there (Ok(false) when it isn't).
+async fn take_out(st: &Shared, pid: &str, index: usize, song: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = st.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut ids: Vec<String> = sqlx::query_scalar("SELECT track_id FROM playlist_entry WHERE playlist_id = ? ORDER BY position")
+        .bind(pid)
+        .fetch_all(&mut *tx)
+        .await?;
+    if ids.get(index).is_none_or(|id| id != song) {
+        return Ok(false);
     }
-    sqlx::query("UPDATE playlist SET updated_at = ? WHERE id = ?").bind(now()).bind(pid).execute(&mut *tx).await?;
-    tx.commit().await
+    ids.remove(index);
+    crate::api::write_entries(&mut tx, pid, &ids).await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 async fn action(
@@ -438,10 +439,10 @@ async fn action(
     if guest.is_empty() || theirs.as_deref() != Some(guest.as_str()) {
         return err(StatusCode::FORBIDDEN, "You can only take out songs you added");
     }
-    let mut keep = ids;
-    keep.remove(index as usize);
-    if set_entries(&st, &pid, &keep).await.is_err() {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong");
+    match take_out(&st, &pid, index as usize, &sid).await {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::CONFLICT, "The playlist changed: try again"),
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong"),
     }
     st.live.playlist_changed(&owner, &pid, false);
     let _ = sqlx::query("DELETE FROM playlist_share_add WHERE token = ? AND track_id = ? AND guest = ?")
