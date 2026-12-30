@@ -538,7 +538,7 @@ async fn synced(liked: Arc<std::sync::Mutex<Vec<Value>>>, songs: &[T], gate: Arc
             let wanted = json!({ "id": 7, "title": "Wanted", "artist": { "name": "Nobody" }, "album": { "title": "Y" }, "duration": 100 });
             match path.as_str() {
                 "/api/token" => (200, json!({ "access_token": "acc" })),
-                "/me/tracks" => (200, json!({ "items": liked, "next": null })),
+                "/me/tracks" => (200, json!({ "items": liked, "total": liked.len(), "next": null })),
                 "/track/isrc:WANTED" | "/track/7" => (200, wanted),
                 "/track/isrc:SLOW" => {
                     asked.store(true, Ordering::SeqCst);
@@ -602,6 +602,128 @@ async fn a_song_unhearted_here_stays_so_after_the_next_sync() {
     spotify::sync_once(&s.st).await.unwrap();
     assert_eq!(s.starred("One").await, db::parse_iso("2020-01-01T00:00:00Z"));
     assert_eq!(s.starred("The file that came").await, None);
+}
+
+#[tokio::test]
+async fn a_song_unliked_on_spotify_loses_the_heart_sync_gave_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let one = liked("One", "Alpha", None, "2015-01-01T00:00:00Z");
+    let two = liked("Two", "Beta", None, "2016-01-01T00:00:00Z");
+    let songs = Arc::new(std::sync::Mutex::new(vec![two.clone(), one.clone()]));
+    let mine = ("Only here", "Gamma", "Z", 100);
+    let s = synced(songs.clone(), &[AB[0], ("Two", "Beta", "Y", 100), mine], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    sqlx::query("INSERT INTO annotation (user_id, item_kind, item_id, starred_at) SELECT id, 'track', ?, 5 FROM user")
+        .bind(s.track("Only here").await)
+        .execute(&s.st.db)
+        .await
+        .unwrap();
+    let hearts = async || (s.starred("One").await.is_some(), s.starred("Two").await.is_some(), s.starred("Only here").await.is_some());
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(hearts().await, (true, true, true));
+    // answers that don't say it was unliked: nothing at all, and a song Spotify can't show now
+    for odd in [vec![], vec![two.clone(), json!({ "added_at": "2015-01-01T00:00:00Z", "track": null })]] {
+        *songs.lock().unwrap() = odd;
+        spotify::sync_once(&s.st).await.unwrap();
+        assert_eq!(hearts().await, (true, true, true));
+    }
+    // still liked, under another id and with a length that's no longer this file's: it isn't found, but may be it
+    let mut other = one.clone();
+    other["track"]["id"] = json!("sp-other");
+    other["track"]["artists"][0]["name"] = json!("Someone else");
+    *songs.lock().unwrap() = vec![two.clone(), other];
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(s.songs_of("Liked Songs").await, ["Two"]);
+    assert_eq!(hearts().await, (true, true, true));
+    // unliked there
+    *songs.lock().unwrap() = vec![two];
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(hearts().await, (false, true, true), "the one hearted only here stays");
+    // hearted here since: that's yours
+    sqlx::query("UPDATE annotation SET starred_at = 9 WHERE item_kind = 'track' AND item_id = ?").bind(s.track("One").await).execute(&s.st.db).await.unwrap();
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(s.starred("One").await, Some(9));
+}
+
+#[tokio::test]
+async fn a_liked_song_arrives_in_its_place_in_spotifys_order() {
+    if !have_ffmpeg() {
+        return;
+    }
+    // liked in the same second as the one above it
+    let at = "2015-01-01T00:00:00Z";
+    let songs = Arc::new(std::sync::Mutex::new(vec![liked("One", "Alpha", None, at), liked("Wanted", "Nobody", Some("WANTED"), at)]));
+    let s = synced(songs, &[AB[0], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    spotify::sync_once(&s.st).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    let place = db::parse_iso(at).map(|t| t - 1);
+    assert_eq!(s.starred("The file that came").await, place, "at once");
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!((s.starred("One").await, s.starred("The file that came").await), (db::parse_iso(at), place), "and after the next sync");
+}
+
+#[tokio::test]
+async fn liked_songs_an_older_version_put_at_the_top_go_back_to_their_place() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = Arc::new(std::sync::Mutex::new(vec![
+        liked("Two", "Alpha", None, "2016-01-01T00:00:00Z"),
+        liked("Wanted", "Nobody", Some("WANTED"), "2015-01-01T00:00:00Z"),
+        liked("One", "Alpha", None, "2014-01-01T00:00:00Z"),
+    ]));
+    let s = synced(songs, &[AB[0], AB[1], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    let order = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT t.title FROM annotation a JOIN track t ON t.id = a.item_id WHERE a.item_kind = 'track' AND a.starred_at IS NOT NULL ORDER BY a.starred_at DESC")
+            .fetch_all(&s.st.db)
+            .await
+            .unwrap()
+    };
+    spotify::sync_once(&s.st).await.unwrap();
+    // asked for by a version that didn't note when it was liked, and here before the next sync
+    sqlx::query("UPDATE request_want SET starred_at = NULL").execute(&s.st.db).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    // (which also left it out of the playlist, as its file is called something else)
+    sqlx::query("DELETE FROM playlist_entry WHERE track_id = ?").bind(s.track("The file that came").await).execute(&s.st.db).await.unwrap();
+    assert_eq!(order().await, ["The file that came", "Two", "One"], "at the top");
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(order().await, ["Two", "The file that came", "One"]);
+    assert_eq!(s.songs_of("Liked Songs").await, order().await);
+}
+
+#[tokio::test]
+async fn a_song_asked_for_by_an_older_version_still_arrives_in_its_place() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = Arc::new(std::sync::Mutex::new(vec![liked("Wanted", "Nobody", Some("WANTED"), "2015-01-01T00:00:00Z")]));
+    let s = synced(songs, &[AB[0], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    spotify::sync_once(&s.st).await.unwrap();
+    sqlx::query("UPDATE request_want SET starred_at = NULL").execute(&s.st.db).await.unwrap();
+    spotify::sync_once(&s.st).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-01-01T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn liked_songs_are_synced_again_once_they_change_on_spotify() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let one = liked("One", "Alpha", None, "2015-01-01T00:00:00Z");
+    let songs = Arc::new(std::sync::Mutex::new(vec![one.clone()]));
+    let s = synced(songs.clone(), AB, Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    let mut r = spotify::Rounds::default();
+    assert_eq!(spotify::round(&s.st, &mut r).await.unwrap(), Some((1, 1, 0)), "the first round syncs");
+    assert_eq!(spotify::round(&s.st, &mut r).await.unwrap(), None, "nothing changed");
+    songs.lock().unwrap().insert(0, liked("Two", "Alpha", None, "2016-01-01T00:00:00Z"));
+    assert_eq!(spotify::round(&s.st, &mut r).await.unwrap(), Some((1, 2, 0)), "one was liked");
+    assert_eq!(s.songs_of("Liked Songs").await, ["Two", "One"]);
+    assert_eq!(spotify::round(&s.st, &mut r).await.unwrap(), None);
+    *songs.lock().unwrap() = vec![one];
+    assert!(spotify::round(&s.st, &mut r).await.unwrap().is_some(), "one was unliked");
+    assert_eq!(s.starred("Two").await, None);
 }
 
 #[tokio::test]

@@ -164,6 +164,9 @@ pub struct Config {
     /// you don't have are asked for. The login and choices come from `import-music-lookup` (spotify/ folder).
     pub spotify_sync: bool,
     pub spotify_interval_hours: u64,
+    /// Between syncs, Spotify is asked this often whether your Liked Songs changed (one small request), and only they
+    /// are synced when they did. 0: only every `spotify_interval_hours`.
+    pub spotify_check_minutes: u64,
     pub spotify_api_url: String,
     pub spotify_accounts_url: String,
     /// Playlists and albums brought in by pasting their link (Spotify, Apple Music, Deezer, TIDAL): where each
@@ -334,6 +337,7 @@ impl Default for Config {
             listenbrainz_url: "https://api.listenbrainz.org".into(),
             spotify_sync: true,
             spotify_interval_hours: 6,
+            spotify_check_minutes: 10,
             spotify_api_url: "https://api.spotify.com/v1".into(),
             spotify_accounts_url: "https://accounts.spotify.com".into(),
             spotify_web_url: "https://open.spotify.com".into(),

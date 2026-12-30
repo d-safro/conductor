@@ -168,7 +168,7 @@ async fn on_deezer(st: &AppState, title: &str, artist: &str) -> LookedUp {
 /// Ask for a list's song. False: Deezer doesn't answer about it (to be asked again).
 async fn ask(st: &AppState, key: &str, owner: &str, pid: &str) -> Result<bool> {
     // filed into Discovery/ from the start (set afterwards, a quick download could land in Songs/ and stay)
-    Ok(catalog::ask_synced(st, key, owner, false, Some(pid), Some(FOLDER)).await? || catalog::can_ask(st, key).await?)
+    Ok(catalog::ask_synced(st, key, owner, false, None, Some(pid), Some(FOLDER)).await? || catalog::can_ask(st, key).await?)
 }
 
 /// The songs of a list filled earlier that Deezer couldn't be asked about then: they join it now. (The rest of the

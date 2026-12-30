@@ -1715,11 +1715,11 @@ async fn a_sync_doesnt_refile_or_search_again_soon() {
     };
     // a discovery playlist wants them too: they stay where they're filed, and nothing is searched again yet
     for key in ["dz-t-5", "dz-t-6"] {
-        assert!(conductor::catalog::ask_synced(&s.st, key, &me, false, Some("pl-x"), Some("Discovery")).await.unwrap());
+        assert!(conductor::catalog::ask_synced(&s.st, key, &me, false, None, Some("pl-x"), Some("Discovery")).await.unwrap());
     }
     assert_eq!(row("dz-t-5").await, ("Songs".into(), "retry".into()));
     assert_eq!(row("dz-t-6").await, ("Songs".into(), "notfound".into()));
-    assert!(conductor::catalog::ask_synced(&s.st, "dz-t-6", &me, true, None, None).await.unwrap());
+    assert!(conductor::catalog::ask_synced(&s.st, "dz-t-6", &me, true, None, None, None).await.unwrap());
     assert_eq!(row("dz-t-6").await.1, "notfound", "a Spotify sync doesn't either");
     // someone asking for it now: looked for again
     assert!(conductor::catalog::ask(&s.st, "dz-t-6", &me, true, None, false).await.unwrap());

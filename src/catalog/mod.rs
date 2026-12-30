@@ -772,16 +772,17 @@ pub async fn ask_for_album(st: &AppState, key: &str, user_id: &str) -> Result<bo
 /// `ask` for a sync that runs by itself (Spotify, ListenBrainz). A new request is filed into `folder` (Discovery/)
 /// instead of Songs/, set before the download worker can see it, so it can't be filed anywhere else; one asked for
 /// before stays where it is filed (someone else may want it). A song Soulseek didn't have is looked for again only
-/// after a week (each sync asks again).
+/// after a week (each sync asks again). `at`: when it was liked there, the date of its heart here.
 pub async fn ask_synced(
     st: &AppState,
     key: &str,
     user_id: &str,
     star: bool,
+    at: Option<i64>,
     playlist: Option<&str>,
     folder: Option<&str>,
 ) -> Result<bool> {
-    ask_into(st, key, user_id, Want { star, album: false, at: None }, playlist, false, By::Sync(folder)).await
+    ask_into(st, key, user_id, Want { star, album: false, at }, playlist, false, By::Sync(folder)).await
 }
 
 /// What to do for you once the song is here: heart it, and/or heart the album it lands on.
@@ -1003,9 +1004,9 @@ pub async fn library_album(st: &AppState, artist: &str, title: &str) -> Option<S
     st.catalog.lib.lock().unwrap().albums.get(&(ak(artist), alk(title))).cloned()
 }
 
-/// Songs asked for to go into this playlist that haven't arrived yet.
+/// Songs asked for to go into this playlist that haven't arrived yet (Spotify's Liked Songs: newest liked first).
 pub async fn pending_for_playlist(st: &AppState, pid: &str) -> Vec<String> {
-    sqlx::query_scalar("SELECT w.key FROM request_want w JOIN request r ON r.key = w.key WHERE w.playlist_id = ? AND r.local_id IS NULL ORDER BY r.asked_at")
+    sqlx::query_scalar("SELECT w.key FROM request_want w JOIN request r ON r.key = w.key WHERE w.playlist_id = ? AND r.local_id IS NULL ORDER BY w.starred_at IS NULL, w.starred_at DESC, r.asked_at")
         .bind(pid)
         .fetch_all(&st.db)
         .await

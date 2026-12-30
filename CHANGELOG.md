@@ -4,6 +4,22 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.17.0 (2026-12-30)
+
+Your liked songs follow Spotify's, in the same order.
+
+### Changed
+- **A song you like on Spotify comes over within about 10 minutes,** not at the next sync up to six hours later. Spotify is
+  asked every 10 minutes whether your Liked Songs changed (`spotify_check_minutes`; 0 turns it off).
+- **A song you unlike on Spotify loses its heart here too,** at the next Spotify sync. Until now it left the "Liked Songs"
+  playlist but kept its heart. A song you hearted only here keeps it.
+
+### Fixed
+- **A liked song that arrives later goes to its place in Spotify's order at once.** Its heart had the time it arrived
+  until the next sync, up to six hours later, so new downloads were at the top of Liked songs. The ones still being looked for are listed in Spotify's order as well.
+- **Spotify sync no longer stands still when Spotify asks it to wait for hours,** and one that failed is tried again after
+  an hour, not after six.
+
 ## 1.16.0 (2026-12-29)
 
 The moderate and minor bugs of the bug hunt: 112 fixes.

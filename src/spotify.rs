@@ -1,12 +1,16 @@
 //! Spotify sync (what spotify-sync + music-download did, in "songs" mode): every few hours your Spotify Liked Songs
 //! and chosen playlists are read, and playlists of the same names here (marked "Synced from Spotify") are filled with
-//! the songs you have, in Spotify's order; Liked Songs are hearted. Songs you don't have are asked for (matched on
-//! Deezer by ISRC, then by name) and join their playlists when they arrive.
+//! the songs you have, in Spotify's order; Liked Songs are hearted, until they're unliked there. Songs
+//! you don't have are asked for (matched on Deezer by ISRC, then by name) and join their playlists when they arrive.
 //!
 //! The Spotify login (a public app's client id + refresh token; no secret) and the choices (Liked Songs on/off, which
 //! playlists) come from spotify.py's files through `import-music-lookup`, and are kept in the `setting` table.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -118,6 +122,10 @@ impl Client {
             if r.status().as_u16() == 429 {
                 let wait =
                     r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(5u64);
+                // (Spotify can say a day: that's not waited out in here, with the sync standing still)
+                if wait > 300 {
+                    bail!("Spotify says to ask again in {} minutes", wait / 60);
+                }
                 tokio::time::sleep(Duration::from_secs(wait + 1)).await;
                 continue;
             }
@@ -167,6 +175,34 @@ fn song(t: &Value) -> Option<Song> {
         ms: t["duration_ms"].as_i64().unwrap_or(0),
         liked_at: None,
     })
+}
+
+/// Songs liked in the same second (an album's, together) would tie, and a tie has no order: each one gets a second
+/// before the one above it, so the hearts run newest first exactly as Spotify lists them. Over all of them, also the
+/// ones not here yet: such a song arrives with the time it will keep.
+fn untie(liked: &mut [Song]) {
+    let mut above: Option<i64> = None;
+    for s in liked {
+        if let (Some(a), Some(p)) = (s.liked_at, above)
+            && a >= p
+        {
+            s.liked_at = Some(p - 1);
+        }
+        above = s.liked_at.or(above);
+    }
+}
+
+/// Is a song sync has hearted no longer in Spotify's Liked Songs? Not when a liked song is known to be it, nor when one
+/// that wasn't found here just now (`lost`, their title keys) may be it.
+async fn unliked(db: impl sqlx::SqliteExecutor<'_>, id: &str, liked: &HashSet<&str>, lost: &HashSet<String>) -> Result<bool> {
+    let known: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT t.title, m.spotify_id FROM track t LEFT JOIN spotify_map m ON m.track_id = t.id WHERE t.id = ? AND t.missing_since IS NULL")
+            .bind(id)
+            .fetch_all(db)
+            .await?;
+    // (no row: its file is away now)
+    Ok(!known.is_empty()
+        && known.iter().all(|(title, sid)| !sid.as_deref().is_some_and(|s| liked.contains(s)) && !lost.contains(&catalog::text::tk(title))))
 }
 
 /// Your copy of a Spotify song: the file it became before, else title + artist (+ length).
@@ -278,6 +314,11 @@ enum Slot {
 
 /// One sync. Returns (lists, songs you have, songs asked for).
 pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
+    sync(st, false).await
+}
+
+/// `only_liked`: Liked Songs, and not the playlists.
+async fn sync(st: &AppState, only_liked: bool) -> Result<(usize, usize, usize)> {
     let Some(tok) = setting(st, "spotify_token").await else { return Ok((0, 0, 0)) };
     let choices = setting(st, "spotify_settings").await.unwrap_or(json!({ "liked": true, "playlists": [] }));
     let Some(owner) = crate::listenbrainz::owner(st).await else { return Ok((0, 0, 0)) };
@@ -285,17 +326,20 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     let wanted: Vec<String> =
         choices["playlists"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut lists: Vec<(String, Vec<Song>)> = vec![];
+    let mut whole = true; // every liked song could be read
     if choices["liked"].as_bool().unwrap_or(true) {
         // newest liked at the top, each with when it was liked
-        let liked: Vec<Song> = c
-            .pages("/me/tracks?limit=50")
-            .await?
+        let items = c.pages("/me/tracks?limit=50").await?;
+        whole = !items.is_empty() && items.iter().all(|i| i["track"].is_object());
+        let mut liked: Vec<Song> = items
             .iter()
             .filter_map(|i| song(&i["track"]).map(|s| Song { liked_at: i["added_at"].as_str().and_then(db::parse_iso), ..s }))
             .collect();
+        untie(&mut liked);
         lists.push((LIKED.into(), liked));
     }
-    for p in c.pages("/me/playlists?limit=50").await? {
+    let theirs = if only_liked { vec![] } else { c.pages("/me/playlists?limit=50").await? };
+    for p in theirs {
         let name = p["name"].as_str().unwrap_or("").to_string();
         if !wanted.contains(&name) {
             continue;
@@ -319,12 +363,14 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     let (mut have_n, mut asked_n) = (0, 0);
     for (name, songs) in &lists {
         let pid = playlist(st, &owner, name).await?;
-        let mut slots: Vec<(Slot, Option<i64>)> = vec![]; // each with when Spotify says it was liked
+        let mut slots: Vec<(Slot, &Song)> = vec![];
+        let mut lost: HashSet<String> = HashSet::new(); // the titles of those not here
         let failed = st.catalog.dz.failures();
         for s in songs {
             match find_local(st, s).await {
-                Some(t) => slots.push((Slot::Here(t), s.liked_at)),
+                Some(t) => slots.push((Slot::Here(t), s)),
                 None => {
+                    lost.insert(catalog::text::tk(&s.name)); // (until it turns out to be here)
                     if st.cfg.read_only {
                         continue;
                     }
@@ -334,9 +380,9 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                     if let Some(t) = arrived(&st.db, &key).await {
                         // (found by itself from now on, without Deezer)
                         sqlx::query("INSERT OR REPLACE INTO spotify_map (spotify_id, track_id) VALUES (?, ?)").bind(&s.id).bind(&t).execute(&st.db).await?;
-                        slots.push((Slot::Here(t), s.liked_at));
-                    } else if catalog::ask_synced(st, &key, &owner, name == LIKED, Some(&pid), None).await? {
-                        slots.push((Slot::Coming(key), s.liked_at));
+                        slots.push((Slot::Here(t), s));
+                    } else if catalog::ask_synced(st, &key, &owner, name == LIKED, s.liked_at, Some(&pid), None).await? {
+                        slots.push((Slot::Coming(key), s));
                     }
                 }
             }
@@ -347,7 +393,7 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
         // (from here on nothing else writes: one that arrives next is added after this)
         let mut ids: Vec<String> = vec![];
         let mut liked_at: Vec<Option<i64>> = vec![]; // beside ids
-        for (slot, at) in slots {
+        for (slot, s) in slots {
             let here = match slot {
                 Slot::Here(t) => Some(t),
                 Slot::Coming(key) => arrived(&mut *tx, &key).await,
@@ -355,7 +401,7 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
             match here {
                 Some(t) if !ids.contains(&t) => {
                     ids.push(t);
-                    liked_at.push(at);
+                    liked_at.push(s.liked_at);
                 }
                 Some(_) => {}
                 None => asked_n += 1,
@@ -385,20 +431,9 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
             .await?;
         }
         if name == LIKED {
-            // songs liked in the same second (an album's, together) would tie, and a tie has no order: each one
-            // gets a second before the one above it, so the hearts run newest first exactly as Spotify lists them
-            let mut above: Option<i64> = None;
-            for at in liked_at.iter_mut() {
-                if let (Some(a), Some(p)) = (*at, above)
-                    && a >= p
-                {
-                    *at = Some(p - 1);
-                }
-                above = at.or(above);
-            }
-            let given: std::collections::HashSet<String> =
+            let given: HashSet<String> =
                 sqlx::query_scalar("SELECT track_id FROM spotify_heart WHERE user_id = ?").bind(&owner).fetch_all(&mut *tx).await?.into_iter().collect();
-            let hearted: std::collections::HashSet<String> =
+            let hearted: HashSet<String> =
                 sqlx::query_scalar("SELECT item_id FROM annotation WHERE user_id = ? AND item_kind = 'track' AND starred_at IS NOT NULL")
                     .bind(&owner)
                     .fetch_all(&mut *tx)
@@ -425,15 +460,26 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
                     .execute(&mut *tx)
                     .await?;
             }
-            // no longer liked on Spotify: liked there again, it's a new heart (not one whose file is only away now, nor
-            // when Deezer didn't answer: one it's known by may only not have been found)
-            let sure = st.catalog.dz.failures() == failed;
+            // no longer liked on Spotify: its heart goes here too, and liked there again it's a new one (not one whose
+            // file is only away now, nor when Deezer or Spotify didn't answer in full: it may only not have been found).
+            // A heart sync didn't give is yours, and stays
+            let sure = whole && st.catalog.dz.failures() == failed;
+            let liked: HashSet<&str> = songs.iter().map(|s| s.id.as_str()).collect();
+            let mut off = 0;
             for id in given.iter().filter(|id| sure && !ids.contains(id)) {
-                sqlx::query("DELETE FROM spotify_heart WHERE user_id = ?1 AND track_id = ?2 AND EXISTS (SELECT 1 FROM track WHERE id = ?2 AND missing_since IS NULL)")
+                if !unliked(&mut *tx, id, &liked, &lost).await? {
+                    continue;
+                }
+                sqlx::query("DELETE FROM spotify_heart WHERE user_id = ? AND track_id = ?").bind(&owner).bind(id).execute(&mut *tx).await?;
+                off += sqlx::query("UPDATE annotation SET starred_at = NULL WHERE user_id = ? AND item_kind = 'track' AND item_id = ? AND starred_at IS NOT NULL")
                     .bind(&owner)
                     .bind(id)
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                    .rows_affected();
+            }
+            if off > 0 {
+                info!(songs = off, "no longer liked on Spotify: their hearts are taken off here");
             }
         }
         tx.commit().await?;
@@ -443,23 +489,76 @@ pub async fn sync_once(st: &AppState) -> Result<(usize, usize, usize)> {
     Ok((lists.len(), have_n, asked_n))
 }
 
-/// Every `spotify_interval_hours`.
+/// The top of Liked Songs (how many there are, the newest ones): another one than before when a song was liked, or one
+/// was unliked. None: nothing to sync them for.
+async fn liked_top(st: &AppState, login: &mut Option<(Client, Instant)>) -> Result<Option<Value>> {
+    let choices = setting(st, "spotify_settings").await;
+    if choices.is_some_and(|c| c["liked"] == false) || crate::listenbrainz::owner(st).await.is_none() {
+        return Ok(None);
+    }
+    // (an access token is good for an hour)
+    if login.as_ref().is_none_or(|(_, since)| since.elapsed() > Duration::from_secs(45 * 60)) {
+        *login = client(st).await?.map(|c| (c, Instant::now()));
+    }
+    let Some((c, _)) = login else { return Ok(None) };
+    let page = c.get("/me/tracks?limit=50").await?;
+    let ids: Vec<&Value> = page["items"].as_array().into_iter().flatten().map(|i| &i["track"]["id"]).collect();
+    Ok(Some(json!([page["total"], ids])))
+}
+
+/// What the worker knows between its rounds.
+#[derive(Default)]
+pub struct Rounds {
+    login: Option<(Client, Instant)>,
+    /// when everything was last synced
+    full: Option<Instant>,
+    /// the top of Liked Songs when they were last synced
+    top: Option<Value>,
+}
+
+/// One round: everything when it's time for it, else your Liked Songs when they changed on Spotify. Returns what was
+/// synced, if anything.
+pub async fn round(st: &AppState, r: &mut Rounds) -> Result<Option<(usize, usize, usize)>> {
+    let every = if st.cfg.slskd_fast_test { 2 } else { st.cfg.spotify_interval_hours.max(1) * 3600 };
+    let due = r.full.is_none_or(|t| t.elapsed() >= Duration::from_secs(every));
+    if st.cfg.spotify_check_minutes == 0 && !due {
+        return Ok(None);
+    }
+    // read before the sync: what's liked while it runs is another top than this one
+    let top = if st.cfg.spotify_check_minutes == 0 { None } else { liked_top(st, &mut r.login).await? };
+    if !due && (top.is_none() || top == r.top) {
+        return Ok(None);
+    }
+    let done = sync(st, !due).await?;
+    r.top = top;
+    if due {
+        r.full = Some(Instant::now());
+    }
+    Ok(Some(done))
+}
+
+/// Every `spotify_interval_hours`, and for Liked Songs soon after they change (`spotify_check_minutes`).
 pub async fn worker(st: Arc<AppState>) {
     if !st.cfg.spotify_sync {
         return;
     }
-    tokio::time::sleep(Duration::from_secs(if st.cfg.slskd_fast_test { 0 } else { 300 })).await;
+    let fast = st.cfg.slskd_fast_test;
+    tokio::time::sleep(Duration::from_secs(if fast { 0 } else { 300 })).await;
+    let mut rounds = Rounds::default();
     loop {
-        match sync_once(&st).await {
-            Ok((0, _, _)) => {}
-            Ok((lists, have, asked)) => info!(lists, have, asked, "Spotify sync done"),
-            Err(e) => warn!("Spotify sync: {e:#}"),
+        let mut wait = match st.cfg.spotify_check_minutes {
+            0 => 600,
+            m => m * 60,
+        };
+        match round(&st, &mut rounds).await {
+            Ok(None | Some((0, _, _))) => {}
+            Ok(Some((lists, have, asked))) => info!(lists, have, asked, "Spotify sync done"),
+            Err(e) => {
+                warn!("Spotify sync: {e:#} (trying again in an hour)");
+                rounds.login = None;
+                wait = wait.max(3600);
+            }
         }
-        tokio::time::sleep(Duration::from_secs(if st.cfg.slskd_fast_test {
-            2
-        } else {
-            st.cfg.spotify_interval_hours.max(1) * 3600
-        }))
-        .await;
+        tokio::time::sleep(Duration::from_secs(if fast { 2 } else { wait })).await;
     }
 }
