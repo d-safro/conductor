@@ -664,6 +664,49 @@ async fn a_liked_song_arrives_in_its_place_in_spotifys_order() {
 }
 
 #[tokio::test]
+async fn liked_songs_an_older_version_put_at_the_top_go_back_to_their_place() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = Arc::new(std::sync::Mutex::new(vec![
+        liked("Two", "Alpha", None, "2016-01-01T00:00:00Z"),
+        liked("Wanted", "Nobody", Some("WANTED"), "2015-01-01T00:00:00Z"),
+        liked("One", "Alpha", None, "2014-01-01T00:00:00Z"),
+    ]));
+    let s = synced(songs, &[AB[0], AB[1], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    let order = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT t.title FROM annotation a JOIN track t ON t.id = a.item_id WHERE a.item_kind = 'track' AND a.starred_at IS NOT NULL ORDER BY a.starred_at DESC")
+            .fetch_all(&s.st.db)
+            .await
+            .unwrap()
+    };
+    spotify::sync_once(&s.st).await.unwrap();
+    // asked for by a version that didn't note when it was liked, and here before the next sync
+    sqlx::query("UPDATE request_want SET starred_at = NULL").execute(&s.st.db).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    // (which also left it out of the playlist, as its file is called something else)
+    sqlx::query("DELETE FROM playlist_entry WHERE track_id = ?").bind(s.track("The file that came").await).execute(&s.st.db).await.unwrap();
+    assert_eq!(order().await, ["The file that came", "Two", "One"], "at the top");
+    spotify::sync_once(&s.st).await.unwrap();
+    assert_eq!(order().await, ["Two", "The file that came", "One"]);
+    assert_eq!(s.songs_of("Liked Songs").await, order().await);
+}
+
+#[tokio::test]
+async fn a_song_asked_for_by_an_older_version_still_arrives_in_its_place() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let songs = Arc::new(std::sync::Mutex::new(vec![liked("Wanted", "Nobody", Some("WANTED"), "2015-01-01T00:00:00Z")]));
+    let s = synced(songs, &[AB[0], ("The file that came", "Nobody", "Y", 100)], Arc::new(tokio::sync::Semaphore::new(9)), Default::default()).await;
+    spotify::sync_once(&s.st).await.unwrap();
+    sqlx::query("UPDATE request_want SET starred_at = NULL").execute(&s.st.db).await.unwrap();
+    spotify::sync_once(&s.st).await.unwrap();
+    s.arrives("dz-t-7", "The file that came").await;
+    assert_eq!(s.starred("The file that came").await, db::parse_iso("2015-01-01T00:00:00Z"));
+}
+
+#[tokio::test]
 async fn liked_songs_are_synced_again_once_they_change_on_spotify() {
     if !have_ffmpeg() {
         return;
