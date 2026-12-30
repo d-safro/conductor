@@ -945,7 +945,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
             let asked = if m.of_album && !m.liked && pl.is_none() {
                 crate::catalog::ask_for_album(st, &key, user).await?
             } else if opts.auto {
-                crate::catalog::ask_synced(st, &key, user, m.liked, pl, None).await?
+                crate::catalog::ask_synced(st, &key, user, m.liked, m.liked_at, pl, None).await?
             } else if m.liked {
                 crate::catalog::ask_liked(st, &key, user, m.liked_at, pl).await?
             } else {
@@ -955,7 +955,7 @@ pub async fn apply(st: &AppState, batch: &str, user: &str, plan: &Plan, opts: &O
                 // it joins each of its playlists when it arrives
                 for pl in lists {
                     if opts.auto {
-                        crate::catalog::ask_synced(st, &key, user, false, Some(pl), None).await?;
+                        crate::catalog::ask_synced(st, &key, user, false, None, Some(pl), None).await?;
                     } else {
                         crate::catalog::ask(st, &key, user, false, Some(pl), false).await?;
                     }

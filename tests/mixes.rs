@@ -480,7 +480,7 @@ async fn a_discovery_song_only_a_mix_picked_goes_with_its_list() {
     let pid = s.text("SELECT playlist_id FROM discovery").await;
     // three songs of the list you didn't have: one is only in a mix, one in a playlist of yours too, one hearted
     for (i, key) in ["dz-t-101", "dz-t-201", "dz-t-301"].into_iter().enumerate() {
-        assert!(catalog::ask_synced(&s.st, key, &s.me, false, Some(&pid), Some("Discovery")).await.unwrap());
+        assert!(catalog::ask_synced(&s.st, key, &s.me, false, None, Some(&pid), Some("Discovery")).await.unwrap());
         let t = format!("Find {}", i + 1);
         s.arrives(key, &format!("Discovery/Newband/{t}.flac"), &t, "Newband", "Finds", 0).await;
     }
