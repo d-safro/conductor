@@ -4,6 +4,51 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
+## 1.16.0 (2026-12-29)
+
+The moderate and minor bugs of the bug hunt: 112 fixes.
+
+### Changed
+- After most of the music goes missing, Podium asks before it takes it as deleted ("I deleted them").
+- Folders named `.Trash*`, `$RECYCLE.BIN`, `#recycle`, `.stversions`, `.snapshots` and the like are no longer read as
+  music.
+- Torrents tagged `conductor` that nobody plays from are removed from qBittorrent. Two Conductors shouldn't share one
+  qBittorrent.
+- An Ensemble started on a second device moves there. One whose host's app went away without End closes after 12 hours.
+- Hearting a song you don't have while Deezer is away gives an error instead of "ok".
+- A blank line in Docker's `.env` counts as not set, and no longer hides what's saved in Podium.
+- `getNowPlaying` says where in the song each listener is, and a paused song no longer shows as playing.
+
+### Fixed
+- **Library:** WMA, .oga, .alac and DSF files, Opus saved as .ogg and files with the wrong ending show with their names
+  and length. A song tagged with several artists shows all of them, and a search for any of them finds it. Songs keep
+  their details when the music drive drops during a scan, and deleted songs no longer come back from a trash folder.
+- **Changing details:** other tags stay in an MP3, Undo gives back every artist, genre and the full date, and a change to
+  an album goes on to its last song when the app is closed meanwhile.
+- **Playing:** a song converted while the drive failed isn't cut short from then on, an Opus song over the asked bitrate is
+  sent as Opus, and a download that goes on after the file changed starts again instead of joining two files.
+- **Songs you don't have:** half a song from YouTube Music is no longer kept, a song you heart and then play is
+  downloaded once, a cancelled one isn't downloaded, and Retry no longer gives it twice. Failed downloads no longer pile
+  up in slskd, and a Lidarr album still arriving isn't given up after six hours.
+- **Playlists:** two changes at the same moment are both kept, friends can add songs to one of 500 songs or more, and
+  smart playlist rules match names in any alphabet whatever the capitals.
+- **Imports and Spotify:** a song you un-heart here stays un-hearted, a linked playlist isn't cut to 100 songs when its
+  service has a bad moment, and undoing an import gives back play counts and dates. Moving from Navidrome works from
+  0.53 on. YouTube Music history in any language is read.
+- **Mixes:** Daily Mixes are different every day, Release Radar shows this week's songs, and mixes are made later when
+  Deezer can't be reached instead of not until next week.
+- **Ensemble and friends:** friends keep hearing the music when Conductor restarts, stop when you pause, and can search
+  together without "Slow down a little".
+- **Podcasts:** loosely written feeds can be followed, an episode you hear again goes on where you stopped, and finished
+  ones aren't fetched and deleted every 10 minutes.
+- **Web pages:** Recital and share links play Apple Lossless and other songs the browser can't, and pass over broken ones.
+- **Lyrics:** your own files from other programs show whole and at the right time. Romanize works for Bulgarian, Serbian,
+  Persian, Urdu and every other language in another alphabet.
+- **Setup:** "No" turns ListenBrainz, Last.fm, Jam's public address and the proxy off. A backup can be restored with
+  `config.toml` on another disk than the data. A wrong qBittorrent password no longer locks you out of it every hour.
+- **Security:** the debug log no longer shows your password when you sign in a computer with a code, and a feed or library
+  file made to do harm can't end the server.
+
 ## 1.15.0 (2026-12-28)
 
 ### Changed

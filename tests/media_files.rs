@@ -338,7 +338,12 @@ async fn a_song_converts_to_the_same_bytes_each_time() {
         // (the first is over a moment after its last byte is sent)
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let again = s.get("stream", &ask, &[]).await.body.unwrap();
-        assert!(!first.is_empty() && first == again, "{format}: not the same");
+        // An MP3 begins with a frame that holds no sound, only how long the song is. ffmpeg fills it in at the very end, so
+        // an app that's sent the start before that gets it still empty. What another conversion goes on with is after it.
+        let from = if format == "mp3" { 1000 } else { 0 };
+        assert!(first.len() > from && first.len() == again.len(), "{format}: {} and {} bytes", first.len(), again.len());
+        let differ = (from..first.len()).find(|&i| first[i] != again[i]);
+        assert_eq!(differ, None, "{format}: not the same, from this byte on");
     }
     assert_eq!(s.st.transcode_slots.started(), 8);
 }
