@@ -4,7 +4,9 @@ What changed in each release, newest first. The full notes for each are on the
 [releases page](https://github.com/d-safro/conductor/releases); what stays the same from 1.0 on is in
 [docs/STABILITY.md](docs/STABILITY.md).
 
-## Unreleased
+## 1.17.0 (2026-12-30)
+
+Your liked songs follow Spotify's, in the same order.
 
 ### Changed
 - **A song you like on Spotify comes over within about 10 minutes,** not at the next sync up to six hours later. Spotify is
